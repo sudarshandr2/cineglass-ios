@@ -1,0 +1,284 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Photos
+import UniformTypeIdentifiers
+
+/// Typed failures from the PhotoKit save / EXIF export path.
+enum PhotoKitSaveError: Error, LocalizedError, Sendable, Equatable {
+    case permissionDenied
+    case encodingFailed
+    case saveFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .permissionDenied:
+            "Photos add-only access was denied. Allow CineGlass to add photos in Settings to save captures."
+        case .encodingFailed:
+            "CineGlass could not encode the rendered film image."
+        case .saveFailed:
+            "Photos could not save the rendered capture."
+        }
+    }
+}
+
+/// PhotoKit saver + custom cinema EXIF encoder for Film V2 renders.
+///
+/// Off-MainActor actor: requests add-only Photos authorization, embeds lens/film metadata
+/// (`ExifLensModel`, 35mm focal length, aperture, shutter, ISO, `TIFFSoftware == "CineGlass"`,
+/// structured JSON `ExifUserComment`) and saves the encoded HEIC / JPEG bytes through
+/// `PHAssetCreationRequest` so the embedded EXIF survives intact in Apple Photos.
+actor PhotoKitSaver {
+    static let shared = PhotoKitSaver()
+
+    // MARK: Save
+
+    /// Saves encoded image bytes (HEIC with JPEG fallback) to the Photos library.
+    func save(encodedData: Data) async throws {
+        guard !encodedData.isEmpty else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        let status = await Self.requestAddAuthorization()
+        guard status == .authorized || status == .limited else {
+            throw PhotoKitSaveError.permissionDenied
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: encodedData, options: nil)
+            }
+        } catch {
+            throw PhotoKitSaveError.saveFailed
+        }
+    }
+
+    private static func requestAddAuthorization() async -> PHAuthorizationStatus {
+        let current = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if current != .notDetermined {
+            return current
+        }
+        return await withCheckedContinuation { continuation in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    // MARK: Encoding with custom EXIF
+
+    /// Encodes display-encoded sRGB pixels into 10-bit HEIC (16-bit source) with automatic
+    /// fallback to 8-bit HEIC and finally high-quality JPEG, always embedding custom EXIF.
+    static func encodeImageWithMetadata(
+        displayRGB: [Float],
+        width: Int,
+        height: Int,
+        metadata: CaptureMetadata,
+        filmTag: FilmExifTag
+    ) throws -> Data {
+        let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        if let deepImage = makeDeepSRGBImage(fromRGB: displayRGB, width: width, height: height),
+           let heic = encode(
+               deepImage,
+               typeIdentifier: UTType.heic.identifier as CFString,
+               properties: properties,
+               quality: 0.95
+           ) {
+            return heic
+        }
+        let flatImage = try makeSRGBImage(fromRGB: displayRGB, width: width, height: height)
+        if let heic = encode(
+            flatImage,
+            typeIdentifier: UTType.heic.identifier as CFString,
+            properties: properties,
+            quality: 0.95
+        ) {
+            return heic
+        }
+        if let jpeg = encode(
+            flatImage,
+            typeIdentifier: UTType.jpeg.identifier as CFString,
+            properties: properties,
+            quality: 0.95
+        ) {
+            return jpeg
+        }
+        throw PhotoKitSaveError.encodingFailed
+    }
+
+    /// Encodes an existing `CGImage` into HEIC with JPEG fallback and custom EXIF metadata.
+    static func encodeImageWithMetadata(
+        _ image: CGImage,
+        metadata: CaptureMetadata,
+        filmTag: FilmExifTag
+    ) throws -> Data {
+        let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        if let heic = encode(
+            image,
+            typeIdentifier: UTType.heic.identifier as CFString,
+            properties: properties,
+            quality: 0.95
+        ) {
+            return heic
+        }
+        if let jpeg = encode(
+            image,
+            typeIdentifier: UTType.jpeg.identifier as CFString,
+            properties: properties,
+            quality: 0.95
+        ) {
+            return jpeg
+        }
+        throw PhotoKitSaveError.encodingFailed
+    }
+
+    // MARK: CGImage creation from Film V2 display pixels
+
+    /// Converts display-encoded sRGB floats `[0, 1]` into an 8-bit opaque sRGB `CGImage`.
+    static func makeSRGBImage(fromRGB rgb: [Float], width: Int, height: Int) throws -> CGImage {
+        guard width > 0, height > 0, rgb.count == width * height * 3 else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for index in 0..<(width * height) {
+            let source = index * 3
+            let target = index * 4
+            bytes[target] = Self.quantize8(rgb[source])
+            bytes[target + 1] = Self.quantize8(rgb[source + 1])
+            bytes[target + 2] = Self.quantize8(rgb[source + 2])
+            bytes[target + 3] = 255
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let image = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        return image
+    }
+
+    /// Converts display-encoded sRGB floats into a 16-bit-per-component sRGB `CGImage`
+    /// (used for the 10-bit HEIC encode attempt; returns `nil` if 64-bpp is unavailable).
+    static func makeDeepSRGBImage(fromRGB rgb: [Float], width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0, rgb.count == width * height * 3,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return nil
+        }
+        var words = [UInt16](repeating: 65535, count: width * height * 4)
+        for index in 0..<(width * height) {
+            let source = index * 3
+            let target = index * 4
+            words[target] = Self.quantize16(rgb[source])
+            words[target + 1] = Self.quantize16(rgb[source + 1])
+            words[target + 2] = Self.quantize16(rgb[source + 2])
+            words[target + 3] = 65535
+        }
+        let data = words.withUnsafeBytes { raw -> Data in
+            guard let base = raw.baseAddress else { return Data() }
+            return Data(bytes: base, count: raw.count)
+        }
+        guard let provider = CGDataProvider(data: data as CFData) else {
+            return nil
+        }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: width * 8,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    // MARK: EXIF metadata
+
+    /// Builds the ImageIO property dictionary with custom CineGlass cinema EXIF.
+    static func metadataProperties(
+        metadata: CaptureMetadata,
+        filmTag: FilmExifTag
+    ) throws -> [CFString: Any] {
+        let comment = try filmTag.jsonString()
+        let dateText = exifDateString(metadata.timestamp)
+        let exif: [CFString: Any] = [
+            kCGImagePropertyExifLensModel: metadata.lensEngraving,
+            kCGImagePropertyExifFocalLenIn35mmFilm: metadata.exifFocalLength35mm,
+            kCGImagePropertyExifFNumber: metadata.aperture,
+            kCGImagePropertyExifExposureTime: metadata.shutterSeconds,
+            kCGImagePropertyExifISOSpeedRatings: [Int(metadata.iso.rounded())],
+            kCGImagePropertyExifUserComment: comment,
+            kCGImagePropertyExifDateTimeOriginal: dateText,
+            kCGImagePropertyExifDateTimeDigitized: dateText
+        ]
+        let tiff: [CFString: Any] = [
+            kCGImagePropertyTIFFSoftware: "CineGlass",
+            kCGImagePropertyTIFFMake: "CineGlass",
+            kCGImagePropertyTIFFModel: metadata.lensEngraving
+        ]
+        return [
+            kCGImagePropertyExifDictionary: exif,
+            kCGImagePropertyTIFFDictionary: tiff,
+            kCGImagePropertyOrientation: 1
+        ]
+    }
+
+    // MARK: Private helpers
+
+    private static func encode(
+        _ image: CGImage,
+        typeIdentifier: CFString,
+        properties: [CFString: Any],
+        quality: Double
+    ) -> Data? {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, typeIdentifier, 1, nil) else {
+            return nil
+        }
+        var options = properties
+        options[kCGImageDestinationLossyCompressionQuality] = quality
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return output as Data
+    }
+
+    private static func quantize8(_ value: Float) -> UInt8 {
+        let clamped = min(max(value, 0.0), 1.0)
+        return UInt8(clamping: Int((clamped * 255.0).rounded()))
+    }
+
+    private static func quantize16(_ value: Float) -> UInt16 {
+        let clamped = min(max(value, 0.0), 1.0)
+        return UInt16(clamping: Int((clamped * 65535.0).rounded()))
+    }
+
+    private static func exifDateString(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+}

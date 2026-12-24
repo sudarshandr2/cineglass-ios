@@ -55,6 +55,10 @@ struct CaptureInspectorSheet: View {
             VStack(alignment: .leading, spacing: ThemeTokens.Spacing.lg) {
                 previewCard
 
+                if summary.hasFilmV2Render {
+                    filmV2Card(for: summary)
+                }
+
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack(spacing: ThemeTokens.Spacing.sm) {
                         fileTiles(for: summary)
@@ -163,6 +167,130 @@ struct CaptureInspectorSheet: View {
         }
     }
 
+    // MARK: - Film V2 telemetry (Stage 4)
+
+    private func filmV2Card(for summary: CaptureSummary) -> some View {
+        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
+            filmV2Header(for: summary)
+
+            VStack(spacing: 0) {
+                filmV2Row(label: "Film stock", value: summary.filmStockName ?? "—")
+                filmV2Divider
+                filmV2Row(label: "Print curve", value: printCurveText(for: summary))
+                if let lights = summary.printerLightsRGB, lights.count == 3 {
+                    filmV2Divider
+                    filmV2Row(label: "Printer lights", value: printerLightsText(lights))
+                }
+                filmV2Divider
+                filmV2Row(label: "Film V2 render", value: renderTimeText(for: summary))
+            }
+        }
+        .padding(ThemeTokens.Spacing.md)
+        .background(
+            ThemeTokens.obsidianElevated,
+            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func filmV2Header(for summary: CaptureSummary) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: ThemeTokens.Spacing.xs) {
+                filmV2Title
+                saveStatusBadge(summary.photoSaveStatus)
+            }
+        } else {
+            HStack(alignment: .center, spacing: ThemeTokens.Spacing.sm) {
+                filmV2Title
+                Spacer(minLength: ThemeTokens.Spacing.xs)
+                saveStatusBadge(summary.photoSaveStatus)
+            }
+        }
+    }
+
+    private var filmV2Title: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "film.stack")
+                .font(.footnote.weight(.semibold))
+            Text("FILM V2 · PHYSICAL PRINT")
+                .font(ThemeTokens.monoDigits(.caption, weight: .bold))
+        }
+        .foregroundStyle(ThemeTokens.tungstenAmber)
+    }
+
+    private func saveStatusBadge(_ status: CaptureSummary.PhotoSaveStatus) -> some View {
+        let tint: Color = status == .saved ? ThemeTokens.tungstenAmber : ThemeTokens.secondaryInk
+        return HStack(spacing: 4) {
+            if status == .saving {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(ThemeTokens.opticalWhite)
+            } else {
+                Image(systemName: status.systemImage)
+                    .font(.caption2.weight(.semibold))
+            }
+            Text(status.badgeLabel)
+                .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(ThemeTokens.subtleFill, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(status == .saved ? 0.55 : 0.25), lineWidth: 1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Photos save status")
+        .accessibilityValue(status.accessibleLabel)
+    }
+
+    private func filmV2Row(label: String, value: String) -> some View {
+        LabeledContent {
+            Text(value)
+                .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+                .multilineTextAlignment(.trailing)
+        } label: {
+            Text(label)
+                .font(.footnote)
+                .foregroundStyle(ThemeTokens.secondaryInk)
+        }
+        .padding(.vertical, 7)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var filmV2Divider: some View {
+        Divider()
+            .overlay { ThemeTokens.opticalWhite.opacity(0.08) }
+    }
+
+    private func printCurveText(for summary: CaptureSummary) -> String {
+        guard let curve = summary.printCurveLabel else { return "—" }
+        if let name = summary.printStockName, !name.isEmpty {
+            return "\(curve) · \(name)"
+        }
+        return curve
+    }
+
+    private func printerLightsText(_ lights: [Float]) -> String {
+        lights
+            .map { "\(Int($0.rounded()))" }
+            .joined(separator: " / ")
+    }
+
+    private func renderTimeText(for summary: CaptureSummary) -> String {
+        guard let milliseconds = summary.renderMilliseconds else { return "—" }
+        return "\(Int(milliseconds.rounded())) ms"
+    }
+
     private var darkroomFooter: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -173,7 +301,7 @@ struct CaptureInspectorSheet: View {
             }
             .foregroundStyle(ThemeTokens.tungstenAmber)
 
-            Text("Lens swapping, retroactive tap-to-focus, and the Film V2 lab arrive in Stage 7. Your capture stays on this device.")
+            Text("This capture was graded through the Film V2 physical film pipeline. Lens swapping, retroactive tap-to-focus, and the Darkroom editor arrive in Stage 7. Your capture stays on this device.")
                 .font(.footnote)
                 .foregroundStyle(ThemeTokens.secondaryInk)
                 .fixedSize(horizontal: false, vertical: true)

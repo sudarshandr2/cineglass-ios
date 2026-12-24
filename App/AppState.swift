@@ -13,8 +13,11 @@ import UIKit
 @Observable
 final class AppState {
     let lenses: [LensProfile]
+    /// Four real Stage 3 Film V2 profiles (`Resources/FilmStocks/*.json`) in deterministic roster order.
+    let filmStocks: [FilmStockProfile]
     let camera: CameraActor
     let haptics: HapticsEngine
+    let photoSaver: PhotoKitSaver
 
     // MARK: Camera & control state
 
@@ -31,6 +34,8 @@ final class AppState {
     /// Companion HEIF/JPEG bytes from the last capture (source for the thumbnail + inspector).
     var lastThumbnailData: Data?
     var captureError: String?
+    /// Transient non-blocking PhotoKit notice (e.g. add-only Photos permission denied).
+    var photoSaveNotice: String?
 
     // MARK: Stage 2 viewfinder UI state
 
@@ -47,12 +52,19 @@ final class AppState {
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomDismissTask: Task<Void, Never>?
     @ObservationIgnored private var focusLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var photoSaveNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomToken = 0
     @ObservationIgnored private var focusToken = 0
     @ObservationIgnored private var lensSwitchGeneration = 0
 
-    init(camera: CameraActor = CameraActor(), bundle: Bundle = .main, haptics: HapticsEngine = .shared) {
+    init(
+        camera: CameraActor = CameraActor(),
+        bundle: Bundle = .main,
+        haptics: HapticsEngine = .shared,
+        photoSaver: PhotoKitSaver = .shared
+    ) {
         let loadedLenses = LensProfileLoader.loadAll(from: bundle)
+        let loadedFilmStocks = FilmStockLoader.loadAll(from: bundle)
         let initialLens = loadedLenses.first
         let initialControlState = initialLens.map { CameraControlState.auto(for: $0) } ?? .neutral
         let initialGeometry = HardwareCameraGeometry.iphoneProTriple
@@ -75,7 +87,9 @@ final class AppState {
 
         self.camera = camera
         self.haptics = haptics
+        self.photoSaver = photoSaver
         self.lenses = loadedLenses
+        self.filmStocks = loadedFilmStocks
         self.selectedLens = initialLens
         self.controlState = initialControlState
         self.geometry = initialGeometry
@@ -117,6 +131,8 @@ final class AppState {
         telemetryTask = nil
         autoZoomDismissTask?.cancel()
         focusLifecycleTask?.cancel()
+        photoSaveNoticeTask?.cancel()
+        photoSaveNotice = nil
         hasStarted = false
         await camera.stop()
         isCameraAvailable = false
@@ -139,11 +155,17 @@ final class AppState {
         return value > 0 ? value : controlState.iso
     }
 
-    /// Transient amber notice shown under the top bar (capture failure or live camera error).
+    /// Transient amber notice shown under the top bar (capture failure, live camera error, or save notice).
     var statusNoticeMessage: String? {
         if let captureError { return captureError }
         if isCameraAvailable, let cameraError { return cameraError.errorDescription }
+        if let photoSaveNotice { return photoSaveNotice }
         return nil
+    }
+
+    /// Active Film V2 profile bound 1:1 to the Stage 2 `FilmStockOption` roster identifier.
+    var selectedFilmStockProfile: FilmStockProfile? {
+        FilmStockLoader.profile(for: selectedFilmStock, in: filmStocks) ?? filmStocks.first
     }
 
     // MARK: - Lens & focal length
@@ -451,6 +473,8 @@ final class AppState {
         guard !isCapturing else { return }
         activePopover = nil
         captureError = nil
+        photoSaveNotice = nil
+        photoSaveNoticeTask?.cancel()
         guard isCameraAvailable else {
             if let cameraError, cameraError != .cameraUnavailable {
                 captureError = cameraError.errorDescription ?? "The camera is unavailable."
@@ -464,13 +488,83 @@ final class AppState {
             defer { isCapturing = false }
             do {
                 let payload = try await camera.capturePhoto(state: controlState)
-                lastCapture = CaptureSummary(payload: payload)
-                lastThumbnailData = payload.heifData
                 cameraError = nil
+                await renderAndSaveFilmV2(payload: payload)
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
             }
+        }
+    }
+
+    /// Manual Film Lab state derived from active viewfinder overrides: locked manual WB feeds the
+    /// scene illuminant into CAT16; locked manual shutter/ISO is already baked into the RAW, so the
+    /// virtual negative exposure is held at 0 EV instead of applying automatic key compensation.
+    private func filmTimingOverrides() -> LabTimingOverrides {
+        var overrides = LabTimingOverrides()
+        if controlState.whiteBalanceMode == .manual {
+            overrides.sceneIlluminantKelvinOverride = Float(controlState.whiteBalanceKelvin)
+        }
+        if controlState.isExposureManual {
+            overrides.negativeExposureEV = 0
+        }
+        return overrides
+    }
+
+    /// Runs the 15-step Film V2 Metal pipeline off-MainActor, publishes the rendered preview and
+    /// summary, then saves the rendered HEIC/JPEG + custom EXIF through PhotoKit. A Film V2 or
+    /// Photos failure never drops the captured preview.
+    private func renderAndSaveFilmV2(payload: CapturedFramePayload) async {
+        guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
+            lastCapture = CaptureSummary(payload: payload)
+            lastThumbnailData = payload.heifData
+            showPhotoSaveNotice("Film V2 Metal engine unavailable · showing RAW preview.")
+            return
+        }
+        let overrides = filmTimingOverrides()
+        let render: FilmRenderOutput
+        do {
+            render = try await pipeline.render(payload: payload, stock: stock, overrides: overrides)
+        } catch {
+            lastCapture = CaptureSummary(payload: payload)
+            lastThumbnailData = payload.heifData
+            showPhotoSaveNotice("Film V2 render failed · showing RAW preview.")
+            return
+        }
+
+        lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
+        lastThumbnailData = render.encodedData ?? payload.heifData
+        guard let encodedData = render.encodedData else {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice("Film V2 rendered, but export encoding failed.")
+            return
+        }
+
+        do {
+            try await photoSaver.save(encodedData: encodedData)
+            lastCapture?.photoSaveStatus = .saved
+        } catch let error as PhotoKitSaveError {
+            switch error {
+            case .permissionDenied:
+                lastCapture?.photoSaveStatus = .permissionDenied
+                showPhotoSaveNotice("Photos access denied · film render kept in CineGlass.")
+            case .encodingFailed, .saveFailed:
+                lastCapture?.photoSaveStatus = .failed
+                showPhotoSaveNotice("Couldn't save to Photos · film render kept in CineGlass.")
+            }
+        } catch {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice("Couldn't save to Photos · film render kept in CineGlass.")
+        }
+    }
+
+    private func showPhotoSaveNotice(_ message: String) {
+        photoSaveNotice = message
+        photoSaveNoticeTask?.cancel()
+        photoSaveNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(3600))
+            guard !Task.isCancelled, let self, self.photoSaveNotice == message else { return }
+            self.photoSaveNotice = nil
         }
     }
 

@@ -69,6 +69,9 @@ targets:
       - path: Tests/CineGlassTests
         excludes:
           - "**/.DS_Store"
+      # Stage 3 golden parity vectors bundled into CineGlassTests ONLY (never the app/.ipa).
+      - path: Tests/PythonReference/golden_vectors/golden_parity_v1.json
+        buildPhase: resources
     dependencies:
       - target: CineGlass
     settings:
