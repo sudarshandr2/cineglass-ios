@@ -500,8 +500,8 @@ actor FilmPipeline {
                 throw FilmPipelineError.encoderUnavailable
             }
             let clearRange = 0..<(256 * MemoryLayout<UInt32>.stride)
-            blit.fillBuffer(countsLo, range: clearRange, value: 0)
-            blit.fillBuffer(countsHi, range: clearRange, value: 0)
+            blit.fill(buffer: countsLo, range: clearRange, value: 0)
+            blit.fill(buffer: countsHi, range: clearRange, value: 0)
             blit.endEncoding()
 
             try encode1D(radixCommandBuffer, kernel: FilmKernelName.lightRadix, groups: groups) { encoder in
