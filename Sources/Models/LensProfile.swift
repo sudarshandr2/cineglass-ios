@@ -62,6 +62,40 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
     let bladeCount: Int
     let opticalPSF: OpticalPSF
     let finishing: Finishing
+
+    /// Compact barrel marking for the lens dial: the engraving without its `mm` focal token
+    /// and aperture suffix, e.g. `"HC 80"`, `"Q 28"`, `"Q3 43"`, `"Batis 85"`.
+    var dialName: String {
+        let tokens = engravingLabel.split(separator: " ").map(String.init)
+        guard let focalIndex = tokens.firstIndex(where: { $0.contains("mm") }) else {
+            return engravingLabel
+        }
+        let prefixTokens = Array(tokens[..<focalIndex])
+        let focalDigits = tokens[focalIndex].filter(\.isNumber)
+        guard !focalDigits.isEmpty else {
+            return prefixTokens.joined(separator: " ")
+        }
+        if prefixTokens.last == focalDigits {
+            return prefixTokens.joined(separator: " ")
+        }
+        return (prefixTokens + [focalDigits]).joined(separator: " ")
+    }
+
+    /// Format micro-tag for the top HUD (`MF` for Medium Format, `FF` for Full Frame).
+    var formatTag: String {
+        switch format {
+        case .mediumFormat: "MF"
+        case .fullFrame: "FF"
+        }
+    }
+
+    /// Spoken format name for VoiceOver.
+    var formatDisplayName: String {
+        switch format {
+        case .mediumFormat: "Medium Format"
+        case .fullFrame: "Full Frame"
+        }
+    }
 }
 
 /// Loads the bundled calibrated lens profiles from `Bundle.main`.

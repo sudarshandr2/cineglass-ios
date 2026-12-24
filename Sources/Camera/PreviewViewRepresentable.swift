@@ -12,6 +12,11 @@ struct PreviewViewRepresentable: UIViewRepresentable {
     let currentZoomFactor: Double
     let onTapToFocus: @MainActor (CGPoint) -> Void
     let onPinchFocalLength: @MainActor (Double) -> Void
+    /// Optional richer tap callback receiving both the normalized device point and the tap
+    /// location in the preview view's coordinate space (used to place the focus reticle).
+    /// The memberwise initializer keeps its existing signature; callers that omit this get the
+    /// Stage 1 `onTapToFocus` behavior.
+    var onTapToFocusAtPoint: (@MainActor (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -57,7 +62,11 @@ struct PreviewViewRepresentable: UIViewRepresentable {
             guard let view = gesture.view as? PreviewLayerView, let previewLayer = view.previewLayer else { return }
             let layerPoint = gesture.location(in: view)
             let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
-            parent.onTapToFocus(devicePoint)
+            if let onTapToFocusAtPoint = parent.onTapToFocusAtPoint {
+                onTapToFocusAtPoint(devicePoint, layerPoint)
+            } else {
+                parent.onTapToFocus(devicePoint)
+            }
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {

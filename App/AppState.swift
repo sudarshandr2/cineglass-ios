@@ -1,16 +1,22 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import Observation
+import UIKit
 
-/// MainActor coordinator for the Stage 1 camera test harness.
+/// MainActor coordinator for the CineGlass viewfinder.
 ///
-/// Owns the lens roster, Auto / Manual control state, telemetry, and last capture summary, and
-/// bridges UI intent to the non-`MainActor` `CameraActor`.
+/// Owns the lens roster, Auto / Manual control state, viewfinder UI state (popover, frame guide,
+/// focus reticle, auto-zoom toast, film stock), telemetry, and last capture summary, and bridges
+/// UI intent to the non-`MainActor` `CameraActor`.
 @MainActor
 @Observable
 final class AppState {
     let lenses: [LensProfile]
     let camera: CameraActor
+    let haptics: HapticsEngine
+
+    // MARK: Camera & control state
 
     var selectedLens: LensProfile?
     var controlState: CameraControlState
@@ -18,15 +24,34 @@ final class AppState {
     var mapping: FocalMappingResult
     var geometry: HardwareCameraGeometry
     var isCameraAvailable = false
+    var isCameraStarting = true
     var cameraError: CameraError?
     var isCapturing = false
     var lastCapture: CaptureSummary?
+    /// Companion HEIF/JPEG bytes from the last capture (source for the thumbnail + inspector).
+    var lastThumbnailData: Data?
     var captureError: String?
+
+    // MARK: Stage 2 viewfinder UI state
+
+    /// Non-`nil` while a `ManualScrubberPopover` is open above the thumb deck.
+    var activePopover: ActiveParameterPopover?
+    var selectedFrameGuide: FrameGuideMode = .lensNative
+    var showsRuleOfThirds = false
+    var focusReticle: FocusReticleState?
+    /// Floating `51mm · AUTO ZOOM` pill; token-based so rapid lens switches stay cancellation-safe.
+    var autoZoomToast: AutoZoomToast?
+    var selectedFilmStock: FilmStockOption = .default
 
     @ObservationIgnored private var hasStarted = false
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var autoZoomDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var focusLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var autoZoomToken = 0
+    @ObservationIgnored private var focusToken = 0
+    @ObservationIgnored private var lensSwitchGeneration = 0
 
-    init(camera: CameraActor = CameraActor(), bundle: Bundle = .main) {
+    init(camera: CameraActor = CameraActor(), bundle: Bundle = .main, haptics: HapticsEngine = .shared) {
         let loadedLenses = LensProfileLoader.loadAll(from: bundle)
         let initialLens = loadedLenses.first
         let initialControlState = initialLens.map { CameraControlState.auto(for: $0) } ?? .neutral
@@ -49,6 +74,7 @@ final class AppState {
         )
 
         self.camera = camera
+        self.haptics = haptics
         self.lenses = loadedLenses
         self.selectedLens = initialLens
         self.controlState = initialControlState
@@ -63,6 +89,8 @@ final class AppState {
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
+        isCameraStarting = true
+        defer { isCameraStarting = false }
         do {
             try await camera.prepareAndStart()
             isCameraAvailable = true
@@ -87,10 +115,35 @@ final class AppState {
     func stop() async {
         telemetryTask?.cancel()
         telemetryTask = nil
+        autoZoomDismissTask?.cancel()
+        focusLifecycleTask?.cancel()
         hasStarted = false
         await camera.stop()
         isCameraAvailable = false
         telemetry = simulatedTelemetry()
+    }
+
+    // MARK: - Derived display state
+
+    var hasManualOverrides: Bool { controlState.hasManualOverrides }
+
+    /// Shutter shown in the HUD: manual value when locked, otherwise live hardware AE.
+    var displayedShutterSeconds: Double {
+        let seconds = controlState.isExposureManual ? controlState.shutterSeconds : telemetry.shutterSeconds
+        return seconds > 0 ? seconds : controlState.shutterSeconds
+    }
+
+    /// ISO shown in the HUD: manual value when locked, otherwise live hardware AE.
+    var displayedISO: Float {
+        let value = controlState.isExposureManual ? controlState.iso : telemetry.iso
+        return value > 0 ? value : controlState.iso
+    }
+
+    /// Transient amber notice shown under the top bar (capture failure or live camera error).
+    var statusNoticeMessage: String? {
+        if let captureError { return captureError }
+        if isCameraAvailable, let cameraError { return cameraError.errorDescription }
+        return nil
     }
 
     // MARK: - Lens & focal length
@@ -99,18 +152,28 @@ final class AppState {
         selectedLens = lens
         controlState.lensID = lens.id
         controlState.aperture = lens.defaultAperture
+        controlState.isApertureManual = false
         controlState.isFocalLengthManual = false
         controlState.targetFocalLength35mm = lens.equivalentFocalLength35mm
         mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+        activePopover = nil
+        captureError = nil
+        showAutoZoomToast(focalLength35mm: lens.equivalentFocalLength35mm)
 
+        lensSwitchGeneration += 1
+        let generation = lensSwitchGeneration
         guard isCameraAvailable else {
             telemetry = simulatedTelemetry()
             return
         }
         Task {
             do {
-                telemetry = try await camera.selectLens(lens, autoZoom: true)
+                let result = try await camera.selectLens(lens, autoZoom: true)
+                guard generation == lensSwitchGeneration else { return }
+                telemetry = result
+                cameraError = nil
             } catch {
+                guard generation == lensSwitchGeneration else { return }
                 handle(error)
             }
         }
@@ -123,9 +186,7 @@ final class AppState {
     }
 
     func setManualFocalLength(_ focalLength35mm: Double) {
-        let clamped = FocalLengthMapper.clampFocalLength35mm(focalLength35mm)
-        controlState.isFocalLengthManual = true
-        controlState.targetFocalLength35mm = clamped
+        let clamped = controlState.setManualFocal(focalLength35mm)
         mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: clamped)
 
         guard isCameraAvailable else {
@@ -135,6 +196,7 @@ final class AppState {
         Task {
             do {
                 telemetry = try await camera.setManualFocalLength(clamped)
+                cameraError = nil
             } catch {
                 handle(error)
             }
@@ -142,31 +204,243 @@ final class AppState {
     }
 
     func resetAutoFocal() {
-        guard let lens = selectedLens else { return }
-        controlState.isFocalLengthManual = false
-        controlState.targetFocalLength35mm = lens.equivalentFocalLength35mm
+        controlState.resetFocalToAuto(for: selectedLens)
+        guard let lens = selectedLens else {
+            telemetry = simulatedTelemetry()
+            return
+        }
         mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
 
+        lensSwitchGeneration += 1
+        let generation = lensSwitchGeneration
         guard isCameraAvailable else {
             telemetry = simulatedTelemetry()
             return
         }
         Task {
             do {
-                telemetry = try await camera.selectLens(lens, autoZoom: true)
+                let result = try await camera.selectLens(lens, autoZoom: true)
+                guard generation == lensSwitchGeneration else { return }
+                telemetry = result
+                cameraError = nil
+            } catch {
+                guard generation == lensSwitchGeneration else { return }
+                handle(error)
+            }
+        }
+    }
+
+    // MARK: - Manual optical & exposure parameters
+
+    func isParameterManual(_ parameter: ActiveParameterPopover) -> Bool {
+        switch parameter {
+        case .aperture: controlState.isApertureManual
+        case .focal: controlState.isFocalLengthManual
+        case .shutter, .iso: controlState.isExposureManual
+        case .whiteBalance: controlState.whiteBalanceMode == .manual
+        case .filmStock: false
+        }
+    }
+
+    func setManualAperture(_ aperture: Double) {
+        let applied = controlState.setManualAperture(aperture, for: selectedLens)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            telemetry = await camera.setManualAperture(applied)
+        }
+    }
+
+    func setManualShutterSeconds(_ seconds: Double) {
+        let clamped = controlState.setManualShutterSeconds(seconds)
+        applyManualExposure(shutterSeconds: clamped, iso: controlState.iso)
+    }
+
+    func setManualISO(_ iso: Float) {
+        let clamped = controlState.setManualISO(iso)
+        applyManualExposure(shutterSeconds: controlState.shutterSeconds, iso: clamped)
+    }
+
+    func setManualWhiteBalance(kelvin: Double) {
+        let applied = controlState.setManualWhiteBalance(kelvin: kelvin, tint: controlState.whiteBalanceTint)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.setManualWhiteBalance(kelvin: applied.kelvin, tint: applied.tint)
+                cameraError = nil
             } catch {
                 handle(error)
             }
         }
     }
 
+    // MARK: - Thumb-deck popover & precision scrubber
+
+    func togglePopover(_ parameter: ActiveParameterPopover) {
+        if activePopover == parameter {
+            activePopover = nil
+        } else {
+            activePopover = parameter
+            haptics.play(.manualTick)
+        }
+    }
+
+    func dismissPopover() {
+        activePopover = nil
+    }
+
+    func scale(for parameter: ActiveParameterPopover) -> ParameterScale {
+        ParameterScale.scale(for: parameter, lens: selectedLens)
+    }
+
+    func currentStepIndex(for parameter: ActiveParameterPopover) -> Int {
+        switch parameter {
+        case .aperture:
+            ParameterScale.aperture(for: selectedLens).index(nearestTo: controlState.aperture)
+        case .focal:
+            ParameterScale.focal.index(nearestTo: controlState.targetFocalLength35mm)
+        case .shutter:
+            ParameterScale.shutter.index(nearestTo: displayedShutterSeconds)
+        case .iso:
+            ParameterScale.iso.index(nearestTo: Double(displayedISO))
+        case .whiteBalance:
+            ParameterScale.whiteBalance.index(nearestTo: controlState.whiteBalanceKelvin)
+        case .filmStock:
+            selectedFilmStock.rosterIndex
+        }
+    }
+
+    /// Applies a detent from the scrubber (or VoiceOver adjustable action) as a manual override.
+    func applyStep(_ stepIndex: Int, for parameter: ActiveParameterPopover) {
+        let previousIndex = currentStepIndex(for: parameter)
+        let wasManual = isParameterManual(parameter)
+        let activeScale = scale(for: parameter)
+        let index = activeScale.clampedIndex(stepIndex)
+        guard activeScale.values.indices.contains(index) else { return }
+        let value = activeScale.values[index]
+
+        switch parameter {
+        case .aperture:
+            setManualAperture(value)
+        case .focal:
+            setManualFocalLength(value)
+        case .shutter:
+            setManualShutterSeconds(value)
+        case .iso:
+            setManualISO(Float(value))
+        case .whiteBalance:
+            setManualWhiteBalance(kelvin: value)
+        case .filmStock:
+            let options = FilmStockOption.allCases
+            guard options.indices.contains(index) else { return }
+            selectedFilmStock = options[index]
+        }
+
+        let didChange = currentStepIndex(for: parameter) != previousIndex || wasManual != isParameterManual(parameter)
+        if didChange {
+            haptics.play(.manualTick)
+        }
+    }
+
+    /// Resets one parameter back to Lens Auto (or the default stock) with `.resetAuto` feedback.
+    func resetParameterToAuto(_ parameter: ActiveParameterPopover) {
+        switch parameter {
+        case .aperture:
+            controlState.resetApertureToAuto(for: selectedLens)
+            let value = controlState.aperture
+            syncApertureToCamera(value)
+        case .focal:
+            resetAutoFocal()
+        case .shutter, .iso:
+            controlState.resetExposureToAuto()
+            resetAutoExposureOnCamera()
+        case .whiteBalance:
+            controlState.resetWhiteBalanceToAuto()
+            resetAutoWhiteBalanceOnCamera()
+        case .filmStock:
+            selectedFilmStock = .default
+        }
+        haptics.play(.resetAuto)
+    }
+
+    /// Resets every manual override (focal, aperture, exposure, white balance, focus) to Auto.
+    func resetAllToAuto() {
+        guard let lens = selectedLens else { return }
+        controlState.resetAllToAuto(for: lens)
+        activePopover = nil
+        mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+
+        lensSwitchGeneration += 1
+        let generation = lensSwitchGeneration
+        haptics.play(.resetAuto)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                _ = try await camera.selectLens(lens, autoZoom: true)
+                _ = try? await camera.resetAutoExposure()
+                _ = try? await camera.resetAutoWhiteBalance()
+                let snapshot = await camera.telemetrySnapshot()
+                guard generation == lensSwitchGeneration else { return }
+                telemetry = snapshot
+                cameraError = nil
+            } catch {
+                guard generation == lensSwitchGeneration else { return }
+                handle(error)
+            }
+        }
+    }
+
+    // MARK: - Film stock, frame guides & grid
+
+    func cycleFilmStock() {
+        selectedFilmStock = selectedFilmStock.next
+        haptics.play(.manualTick)
+    }
+
+    func selectFrameGuide(_ mode: FrameGuideMode) {
+        guard selectedFrameGuide != mode else { return }
+        selectedFrameGuide = mode
+        haptics.play(.manualTick)
+    }
+
+    func toggleRuleOfThirds() {
+        showsRuleOfThirds.toggle()
+        haptics.play(.manualTick)
+    }
+
     // MARK: - Focus & capture
 
+    /// Stage 1 tap-to-focus entry point (normalized device point only).
     func focus(at devicePoint: CGPoint) {
         guard isCameraAvailable else { return }
         Task {
             do {
                 telemetry = try await camera.setFocusPoint(devicePoint)
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    /// Stage 2 tap-to-focus: moves the hardware focus/exposure point of interest and presents the
+    /// animated reticle at `viewPoint` (full-screen viewfinder coordinates).
+    func focus(at devicePoint: CGPoint, viewPoint: CGPoint) {
+        let normalized = ManualExposureController.clampedDevicePoint(devicePoint)
+        presentFocusReticle(normalizedDevicePoint: normalized, viewPoint: viewPoint)
+        guard isCameraAvailable else { return }
+        Task {
+            do {
+                telemetry = try await camera.setFocusPoint(normalized)
+                cameraError = nil
             } catch {
                 handle(error)
             }
@@ -175,22 +449,34 @@ final class AppState {
 
     func capture() {
         guard !isCapturing else { return }
+        activePopover = nil
+        captureError = nil
         guard isCameraAvailable else {
-            captureError = "Simulator · no physical camera to capture from."
+            if let cameraError, cameraError != .cameraUnavailable {
+                captureError = cameraError.errorDescription ?? "The camera is unavailable."
+            } else {
+                captureError = "Simulator · no physical camera to capture from."
+            }
             return
         }
         isCapturing = true
-        captureError = nil
         Task {
             defer { isCapturing = false }
             do {
                 let payload = try await camera.capturePhoto(state: controlState)
                 lastCapture = CaptureSummary(payload: payload)
+                lastThumbnailData = payload.heifData
+                cameraError = nil
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
             }
         }
+    }
+
+    /// Weighted mechanical snap fired on shutter button press-down.
+    func shutterPressFeedback() {
+        haptics.play(.shutterPress)
     }
 
     // MARK: - Telemetry
@@ -201,6 +487,130 @@ final class AppState {
             return
         }
         telemetry = await camera.telemetrySnapshot()
+    }
+
+    // MARK: - Private helpers
+
+    /// Stage 2 placeholder focus-distance estimate until Stage 5 depth supplies metric distance:
+    /// nearer at the bottom of the frame, approaching the horizon at the top.
+    static func estimatedFocusDistance(normalizedY: Double) -> Double {
+        let clamped = min(max(normalizedY, 0), 1)
+        let remaining = 1.0 - clamped
+        return 0.45 + remaining * remaining * 12.0
+    }
+
+    private func presentFocusReticle(normalizedDevicePoint: CGPoint, viewPoint: CGPoint) {
+        focusToken += 1
+        let token = focusToken
+        let liveEV = controlState.isExposureManual
+            ? ManualExposureController.ev100(
+                iso: Double(controlState.iso),
+                shutterSeconds: controlState.shutterSeconds,
+                aperture: controlState.aperture
+            )
+            : telemetry.ev100
+        focusReticle = FocusReticleState(
+            token: token,
+            location: viewPoint,
+            distanceMeters: Self.estimatedFocusDistance(normalizedY: Double(normalizedDevicePoint.y)),
+            ev100: liveEV,
+            isLocked: false
+        )
+
+        focusLifecycleTask?.cancel()
+        focusLifecycleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, self.focusReticle?.token == token else { return }
+            self.focusReticle?.isLocked = true
+            self.announceFocusLockIfNeeded(for: token)
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled, let self, self.focusReticle?.token == token else { return }
+            self.focusReticle = nil
+        }
+    }
+
+    /// Spoken confirmation for VoiceOver users, since the reticle readout is visual only.
+    private func announceFocusLockIfNeeded(for token: Int) {
+        guard UIAccessibility.isVoiceOverRunning, let reticle = focusReticle, reticle.token == token else { return }
+        let distanceText: String
+        if let distance = reticle.distanceMeters {
+            distanceText = ", approximately " + distance.formatted(.number.precision(.fractionLength(1)).grouping(.never)) + " meters"
+        } else {
+            distanceText = ""
+        }
+        let evText = reticle.ev100.formatted(.number.precision(.fractionLength(1)).grouping(.never))
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: "Focus locked\(distanceText). EV \(evText)."
+        )
+    }
+
+    private func showAutoZoomToast(focalLength35mm: Double) {
+        autoZoomToken += 1
+        let token = autoZoomToken
+        autoZoomToast = AutoZoomToast(token: token, focalLength35mm: focalLength35mm)
+        autoZoomDismissTask?.cancel()
+        autoZoomDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled, let self, self.autoZoomToken == token else { return }
+            self.autoZoomToast = nil
+        }
+    }
+
+    private func applyManualExposure(shutterSeconds: Double, iso: Float) {
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        let duration = CMTime(seconds: shutterSeconds, preferredTimescale: 1_000_000_000)
+        Task {
+            do {
+                telemetry = try await camera.setManualExposure(duration: duration, iso: iso)
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    private func syncApertureToCamera(_ value: Double) {
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            telemetry = await camera.setManualAperture(value)
+        }
+    }
+
+    private func resetAutoExposureOnCamera() {
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.resetAutoExposure()
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    private func resetAutoWhiteBalanceOnCamera() {
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.resetAutoWhiteBalance()
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
     }
 
     private func startTelemetryPolling() {

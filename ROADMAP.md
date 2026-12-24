@@ -9,8 +9,8 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 | Stage | Scope | Exit gate | Git tag | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` | ✅ Done — CI run `51599342540` green, tagged |
-| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | 🟡 Files ready — awaiting CI green run |
-| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | ⬜ Not started |
+| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | ✅ Done — CI run `51605194159` green (tests + unsigned IPA), tagged; physical-device zoom check pending |
+| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | 🟡 Files ready — local audit passed (0 P0/P1), awaiting CI green run & Simulator/device verification |
 | **Stage 3** | Windows Python Golden Reference (`render_psf_chart.py`, `ref_film_v2.py`, `ref_optical_23.py`, `test_parity.py`) | `pytest` passes 100% locally on Windows; 6×6 Front & Rear PSF sheets + 1/40 size strip visually match reference charts | `stage-3-python-ref` | ⬜ Not started |
 | **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` | ⬜ Not started |
 | **Stage 5** | `DepthPro2CoreMLEstimator` (Stages 1–5), `ModelDownloader`, `NativeDepthFallback`, Dual-Sign `RGBA16Float` 13×8 `PSFBaker` (Stage 7), `CoCAndTileBounds` (Stages 6, 8–9) | `DepthTilingMathTests` & `CoCAndPSFTests` pass (Σ PSF = 1.0 ± 1e-4 per RGB channel); sequential tiling within RAM cap | `stage-5-depth-psf` | ⬜ Not started |
@@ -55,9 +55,9 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [x] `App/AppState.swift` (`@Observable @MainActor`), `App/CaptureSummary.swift`, `App/StageOneCameraHarnessView.swift` + `StageOneTelemetryBar.swift` + `StageOneControlStrip.swift`; `App/CineGlassApp.swift` root switched to the Stage 1 harness (Stage 0 smoke tests retained)
 - [x] `Tests/CineGlassTests/LensProfileDecodingTests.swift`, `FocalLengthMapperTests.swift`, `ManualExposureMathTests.swift`
 - [x] Local Windows validation: 6 lens JSON + `project.yml` + math parity + Swift static audit passed; `swiftc -parse` clean on all 29 Swift files; platform-independent Swift logic compiled and self-checked with Swift 6.4 on Windows
-- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (Stage 0 smoke tests + Stage 1 tests pass, unsigned IPA rebuilt)
+- [x] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (run `51605194159`: Stage 0 smoke + Stage 1 tests passed, unsigned IPA rebuilt)
 - [ ] Physical iPhone: selecting any of the 6 lenses auto-zooms hardware accurately; test shutter captures DNG + HEIF + depth
-- [ ] Tag `stage-1-camera`
+- [x] Tag `stage-1-camera`
 
 ---
 
@@ -65,10 +65,19 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 **Tag:** `stage-2-viewfinder-ui`
 
-- [ ] `ThemeTokens`, `GlassModifiers` (iOS 26 Liquid Glass + iOS 18 `.ultraThinMaterial` fallback), `HapticsEngine`
-- [ ] `CameraRootView`, `TopStatusBarView`, `FrameGuideOverlay`
-- [ ] `LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `ShutterActionBar`
-- [ ] **UI review gate:** `swiftui-pro` + `apple-design-hig` + `review-animations` + `break-ui` — zero P0/P1 findings
+- [x] `ThemeTokens` (Obsidian / Optical White / Secondary Ink / Tungsten Amber, top & bottom scrims, spacing, radii, SF Mono `.monospacedDigit()` helpers), `GlassModifiers` (`CineGlassSurface`, `.cineGlassPill(isActive:)`, `.cineGlassDeck()`; iOS 26 Liquid Glass behind `#if compiler(>=6.2)` + `@available(iOS 26.0, *)`, iOS 18 `.ultraThinMaterial` + dark tint + 1 px `white.opacity(0.14)` hairline + Tungsten Amber active border), `HapticsEngine` (`@MainActor` CoreHaptics with UIKit fallback, `.lensDetent` / `.manualTick` / `.shutterPress` / `.resetAuto`, background/foreground restart)
+- [x] `CameraRootView` (replaces `StageOneCameraHarnessView` as root; `StageZeroLaunchView` intact), `TopStatusBarView` + subviews (lens engraving, `MF`/`FF` tag, AUTO/MAN focal badge, RAW/DEPTH capability pills, frame-guide ratio menu), `FrameGuideOverlay` (+ `FrameGuideGeometry`, rangefinder brightline crop, rule-of-thirds, dual-stroke guides, animated tap-to-focus reticle, auto-zoom toast, Simulator Matte Obsidian fallback + permission/error states)
+- [x] `LensBarrelDial` (+ `LensDialStationView`), `ParameterControlStrip` (+ `ParameterPillView`), `ManualScrubberPopover` (+ `PrecisionRulerScrubber`, header, reset button), `ShutterActionBar` (+ thumbnail button, mechanical `ShutterButton`, progress ring, quick Reset-All / Grid, film stock quick badge, `CaptureInspectorSheet` placeholder)
+- [x] `AppState` updated (`activePopover`, `selectedFrameGuide`, `showsRuleOfThirds`, `focusReticle`, token-safe `autoZoomToast`, `selectedFilmStock`, last thumbnail data, generation-safe lens switches; forwards aperture / shutter / ISO / WB / focal to `CameraActor`); additive `CameraActor.setManualAperture(_:)` and `PreviewViewRepresentable.onTapToFocusAtPoint`
+- [x] `Tests/CineGlassTests/ViewfinderGeometryTests.swift`: frame-guide rects (4:3, 3:2, 1.85:1, 2.39:1 in iPhone SE / 16 Pro / Pro Max), rangefinder crop scaling (1.0 / 1.5 / 2.0), `CameraControlState` Auto ↔ Manual transitions, parameter scales & dial labels
+- [x] Local Windows validation: `swiftc -parse` clean on all 80 Swift files; Swift 6.4 logic harness on real `FrameGuideGeometry`, `CameraControlState`, `FocalLengthMapper`, `LensProfile` (+ 6 JSON profiles), `ParameterScale`, `FilmStockOption` → **130 checks, 0 failures**; `project.yml` / workflow / `Info.plist` / asset JSON parse OK
+- [x] Local multi-skill UI audit pass (static, pre-CI):
+  - `apple-design-hig`: 0 P0/P1 — all interactive controls ≥ 44 × 44 pt; text contrast computed from sRGB over a worst-case pure-white feed: top HUD ≥ 12.9:1 white / ≥ 6.9:1 amber / ≥ 5.8:1 secondary, bottom deck ≥ 13.5:1 white / ≥ 7.2:1 amber / ≥ 6.1:1 secondary; floating glass fallback tint 0.80 guarantees ≥ 5.5:1 amber / ≥ 4.6:1 secondary even over pure white; Liquid Glass guarded; safe areas + thumb deck
+  - `swiftui-pro`: 0 P0/P1 — `@Observable` only, private `@State`, zero deprecated APIs, `@Observable` env not required; VoiceOver labels/values/hints/adjustable actions on every control + focus-lock announcement
+  - `review-animations` / `interrupt-ui`: 0 P0/P1 — springs retarget from live presentation values (dial + scrubber read live geometry), no `scale(0)`, no `ease-in`, popover anchored bottom, toasts stay mounted across rapid switches, Reduce Motion swaps motion for opacity/ease-out
+  - `break-ui`: 0 P0/P1 — zero-lens state, long engravings, extreme parameter values, missing telemetry/thumbnail, rapid lens switching, 375 pt width, AX text sizes, Simulator no-camera & denied-permission paths handled
+- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` with Stage 2 UI + `ViewfinderGeometryTests` (Xcode 16.4 compile check of SwiftUI views)
+- [ ] Simulator + physical iPhone visual/feel check (dial momentum, popover interruption, reticle, capture inspector)
 - [ ] **Exit gate:** `apple-design-skill` audit passes with 0 P0/P1 findings (≥ 44 pt targets, ≥ 4.5:1 contrast, SF Mono tabular)
 - [ ] Tag `stage-2-viewfinder-ui`
 

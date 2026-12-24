@@ -100,6 +100,14 @@ actor CameraActor {
         return makeTelemetry()
     }
 
+    /// Keeps the actor's optical aperture state in sync with the UI (consumed by EV100 telemetry,
+    /// capture metadata, and the Stage 4+ optical engine; the iPhone lens iris itself is fixed).
+    @discardableResult
+    func setManualAperture(_ aperture: Double) -> CameraTelemetry {
+        controlState.aperture = ManualExposureController.clampedAperture(aperture, for: activeLens)
+        return makeTelemetry()
+    }
+
     // MARK: - Exposure, focus, white balance
 
     @discardableResult

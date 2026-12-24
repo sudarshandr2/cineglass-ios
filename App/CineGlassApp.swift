@@ -4,7 +4,7 @@ import SwiftUI
 struct CineGlassApp: App {
     var body: some Scene {
         WindowGroup {
-            StageOneCameraHarnessView()
+            CameraRootView()
         }
     }
 }
