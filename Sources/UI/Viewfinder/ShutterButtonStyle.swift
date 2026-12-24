@@ -6,11 +6,11 @@ struct ShutterButtonStyle: ButtonStyle {
     let isCapturing: Bool
     let onPressDown: () -> Void
 
-    func makeBody(configuration: Configuration) -> some View {
-        Body(configuration: configuration, isCapturing: isCapturing, onPressDown: onPressDown)
+    func makeBody(configuration: Configuration) -> PressBody {
+        PressBody(configuration: configuration, isCapturing: isCapturing, onPressDown: onPressDown)
     }
 
-    struct Body: View {
+    struct PressBody: View {
         let configuration: ButtonStyleConfiguration
         let isCapturing: Bool
         let onPressDown: () -> Void
