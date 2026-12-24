@@ -224,7 +224,7 @@ actor PhotoKitSaver {
         let dateText = exifDateString(metadata.timestamp)
         let exif: [CFString: Any] = [
             kCGImagePropertyExifLensModel: metadata.lensEngraving,
-            kCGImagePropertyExifFocalLenIn35mmFilm: metadata.exifFocalLength35mm,
+            kCGImagePropertyExifFocalLenIn35mmFilm: Int(metadata.exifFocalLength35mm.rounded()),
             kCGImagePropertyExifFNumber: metadata.aperture,
             kCGImagePropertyExifExposureTime: metadata.shutterSeconds,
             kCGImagePropertyExifISOSpeedRatings: [Int(metadata.iso.rounded())],
