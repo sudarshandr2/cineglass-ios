@@ -20,6 +20,25 @@
     "comaStrength": 0.4,
     "astigmatismRatio": 1.2
   },
+  "psfShape": {
+    "front": {
+      "shiftGain": 0.66, "clipAngleDeg": 0.0, "fieldPower": 1.35, "irisElongation": 0.26,
+      "baffleScale": 1.12, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 0,
+      "crescentCarve": 0.0, "crescentOffset": 1.0, "crescentRadius": 0.75,
+      "sphericalGain": -0.30, "comaGain": -0.06, "comaStartField": 0.4, "comaEndField": 1.0,
+      "rimBias": -0.10, "gradU": -0.24, "gradV": 0.0, "edgeSoftness": 0.030,
+      "locaGain": 1.15, "locaScaleRGB": [0.55, 0.0, 1.00], "chromaShiftU": [0.35, 0.0, -0.30]
+    },
+    "rear": {
+      "shiftGain": 0.70, "clipAngleDeg": 78.0, "fieldPower": 1.25, "irisElongation": -0.28,
+      "baffleScale": 1.12, "baffleAspect": 1.0, "baffleRoundness": 2.4, "baffleFacets": 0,
+      "crescentCarve": 1.0, "crescentOffset": 1.32, "crescentRadius": 0.68,
+      "crescentStartField": 0.64, "crescentEndField": 0.88,
+      "sphericalGain": -0.15, "comaGain": 0.05, "comaStartField": 0.4, "comaEndField": 1.0,
+      "rimBias": 0.10, "gradU": 0.05, "gradV": 0.0, "edgeSoftness": 0.030,
+      "locaGain": 1.0, "locaScaleRGB": [-0.05, 0.50, -0.40]
+    }
+  },
   "finishing": {
     "vignetteCos4Weight": 0.62,
     "mechanicalVignetteK1": 0.34,

@@ -20,6 +20,22 @@
     "comaStrength": 0.35,
     "astigmatismRatio": 1.15
   },
+  "psfShape": {
+    "front": {
+      "shiftGain": 0.70, "clipAngleDeg": 0.0, "fieldPower": 2.0, "irisElongation": 0.0,
+      "baffleScale": 1.12, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 0,
+      "sphericalGain": 0.85, "comaGain": 0.0,
+      "rimBias": -0.04, "gradU": 0.0, "edgeSoftness": 0.032,
+      "locaGain": 1.10, "locaScaleRGB": [0.50, 0.0, 1.00], "chromaShiftU": [0.28, 0.0, -0.22]
+    },
+    "rear": {
+      "shiftGain": 0.74, "clipAngleDeg": 180.0, "fieldPower": 1.8, "irisElongation": 0.0,
+      "baffleScale": 1.12, "baffleAspect": 1.18, "baffleRoundness": 6.0, "baffleFacets": 0,
+      "sphericalGain": 0.55, "comaGain": 0.0,
+      "rimBias": 0.08, "gradU": 0.0, "edgeSoftness": 0.030,
+      "locaGain": 1.0, "locaScaleRGB": [-0.05, 0.50, -0.40]
+    }
+  },
   "finishing": {
     "vignetteCos4Weight": 0.64,
     "mechanicalVignetteK1": 0.32,

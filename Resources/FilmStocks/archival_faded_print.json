@@ -1,0 +1,94 @@
+{
+  "schemaVersion": "2.0",
+  "id": "archival_faded_print",
+  "displayName": "Archival Faded Print",
+  "shortBadge": "FADED · 2383",
+  "description": "5500K daylight negative printed on Kodak 2383 with aged Negative Fade (base+fog lift, shoulder softening) and differential cyan-first Print Dye Fade enabled.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.66,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.90,
+    "strength": 0.19,
+    "radiusFraction": 0.009,
+    "tintRGB": [1.0, 0.38, 0.12]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [0.60, 0.60, 0.60],
+    "dMinRGB": [0.20, 0.18, 0.22],
+    "dMaxRGB": [2.50, 2.52, 2.55],
+    "layerSpeedLogE": [-0.012, 0.0, 0.014]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.12,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [0.0, -0.045, 0.015],
+      [0.040, 0.0, -0.025],
+      [-0.015, 0.032, 0.0]
+    ],
+    "densityModulation": 0.50
+  },
+  "grain": {
+    "sigmaRGB": [0.0080, 0.0085, 0.0095],
+    "clumpSigmaPx": 0.80,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": true,
+    "baseFogLiftRGB": [0.075, 0.055, 0.095],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "kodak2383",
+    "name": "Kodak 2383",
+    "gammaRGB": [2.35, 2.30, 2.42],
+    "dMinRGB": [0.055, 0.060, 0.070],
+    "dMaxRGB": [2.52, 2.48, 2.56],
+    "midDensityRGB": [1.20, 1.19, 1.215],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [25, 25, 25]
+  },
+  "printFade": {
+    "enabled": true,
+    "dyeAttenuationCMY": [0.40, 0.22, 0.15],
+    "densityLiftRGB": [0.030, 0.015, 0.040]
+  },
+  "viewing": {
+    "surroundGamma": 1.02,
+    "flareStrength": 0.05,
+    "flareBlurFraction": 0.03,
+    "blackTighten": 0.004
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.38,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [0.940, 0.030, 0.030],
+      [0.020, 0.960, 0.020],
+      [0.020, 0.030, 0.950]
+    ],
+    "highlightDesatStart": 0.46,
+    "highlightDesatStrength": 0.50,
+    "saturation": 1.0
+  },
+  "timing": {
+    "zoneBoundariesStops": [-4.0, -2.0, -0.7, 0.7, 2.2, 4.0],
+    "zoneCentersStops": [-5.0, -3.0, -1.35, 0.0, 1.45, 3.1, 5.0],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.50,
+    "specularBoostStops": 0.35,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.0,
+    "printSaturation": 1.0
+  }
+}

@@ -1,0 +1,7 @@
+# CineGlass Windows Golden Reference (Stage 3) - CPU-only, lean stack
+# Verified on Windows 11 / Python 3.10.11:
+#   numpy 2.2.6, scipy 1.15.3, pillow 12.3.0, pytest 9.2.0
+numpy>=1.24
+scipy>=1.10
+pillow>=10.0
+pytest>=7.4
