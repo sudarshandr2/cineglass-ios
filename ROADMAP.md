@@ -10,7 +10,7 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` | ✅ Done — CI run `51599342540` green, tagged |
 | **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | ✅ Done — CI run `51605194159` green (tests + unsigned IPA), tagged; physical-device zoom check pending |
-| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | 🟡 Files ready — local audit passed (0 P0/P1), awaiting CI green run & Simulator/device verification |
+| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | ✅ Done — CI run `51615787743` green (35 tests incl. `ViewfinderGeometryTests`, zero Swift warnings, unsigned IPA), 4-skill UI audit 0 P0/P1, tagged; on-device feel check pending sideload |
 | **Stage 3** | Windows Python Golden Reference (`render_psf_chart.py`, `ref_film_v2.py`, `ref_optical_23.py`, `test_parity.py`) | `pytest` passes 100% locally on Windows; 6×6 Front & Rear PSF sheets + 1/40 size strip visually match reference charts | `stage-3-python-ref` | ⬜ Not started |
 | **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` | ⬜ Not started |
 | **Stage 5** | `DepthPro2CoreMLEstimator` (Stages 1–5), `ModelDownloader`, `NativeDepthFallback`, Dual-Sign `RGBA16Float` 13×8 `PSFBaker` (Stage 7), `CoCAndTileBounds` (Stages 6, 8–9) | `DepthTilingMathTests` & `CoCAndPSFTests` pass (Σ PSF = 1.0 ± 1e-4 per RGB channel); sequential tiling within RAM cap | `stage-5-depth-psf` | ⬜ Not started |
@@ -76,10 +76,10 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
   - `swiftui-pro`: 0 P0/P1 — `@Observable` only, private `@State`, zero deprecated APIs, `@Observable` env not required; VoiceOver labels/values/hints/adjustable actions on every control + focus-lock announcement
   - `review-animations` / `interrupt-ui`: 0 P0/P1 — springs retarget from live presentation values (dial + scrubber read live geometry), no `scale(0)`, no `ease-in`, popover anchored bottom, toasts stay mounted across rapid switches, Reduce Motion swaps motion for opacity/ease-out
   - `break-ui`: 0 P0/P1 — zero-lens state, long engravings, extreme parameter values, missing telemetry/thumbnail, rapid lens switching, 375 pt width, AX text sizes, Simulator no-camera & denied-permission paths handled
-- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` with Stage 2 UI + `ViewfinderGeometryTests` (Xcode 16.4 compile check of SwiftUI views)
-- [ ] Simulator + physical iPhone visual/feel check (dial momentum, popover interruption, reticle, capture inspector)
-- [ ] **Exit gate:** `apple-design-skill` audit passes with 0 P0/P1 findings (≥ 44 pt targets, ≥ 4.5:1 contrast, SF Mono tabular)
-- [ ] Tag `stage-2-viewfinder-ui`
+- [x] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` with Stage 2 UI + `ViewfinderGeometryTests` (run `51615787743`: 35 tests passed incl. `ViewfinderGeometryTests`, zero Swift warnings, Xcode 16.4 compile of all SwiftUI views, unsigned IPA rebuilt & uploaded)
+- [ ] Simulator + physical iPhone visual/feel check (dial momentum, popover interruption, reticle, capture inspector) — pending sideload of run `51615787743`
+- [x] **Exit gate:** `apple-design-skill` audit passes with 0 P0/P1 findings (≥ 44 pt targets, ≥ 4.5:1 contrast, SF Mono tabular) — static 4-skill audit (see above) + CI green; contrast computed from sRGB tokens
+- [x] Tag `stage-2-viewfinder-ui`
 
 ---
 

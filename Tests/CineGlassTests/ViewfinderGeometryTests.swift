@@ -237,7 +237,7 @@ struct ViewfinderGeometryTests {
     @Test("Fresh lens mounts in full Auto with no manual overrides")
     func autoMountState() {
         let lens = Self.makeHC80Lens()
-        var state = CameraControlState.auto(for: lens)
+        let state = CameraControlState.auto(for: lens)
 
         #expect(state.lensID == "hc_80_f28")
         #expect(!state.hasManualOverrides)
