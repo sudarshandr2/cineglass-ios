@@ -1,0 +1,129 @@
+# ROADMAP.md — CineGlass 8-Stage Execution
+
+Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes and the status table at the end of every stage. Tag each completed stage exactly as listed.
+
+**Status legend:** ⬜ Not started · 🟡 In progress · ✅ Done (tagged)
+
+## Progress overview
+
+| Stage | Scope | Exit gate | Git tag | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` | 🟡 Files complete — pending GitHub Actions green run |
+| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | ⬜ Not started |
+| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | ⬜ Not started |
+| **Stage 3** | Windows Python Golden Reference (`render_psf_chart.py`, `ref_film_v2.py`, `ref_optical_23.py`, `test_parity.py`) | `pytest` passes 100% locally on Windows; 6×6 Front & Rear PSF sheets + 1/40 size strip visually match reference charts | `stage-3-python-ref` | ⬜ Not started |
+| **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` | ⬜ Not started |
+| **Stage 5** | `DepthPro2CoreMLEstimator` (Stages 1–5), `ModelDownloader`, `NativeDepthFallback`, Dual-Sign `RGBA16Float` 13×8 `PSFBaker` (Stage 7), `CoCAndTileBounds` (Stages 6, 8–9) | `DepthTilingMathTests` & `CoCAndPSFTests` pass (Σ PSF = 1.0 ± 1e-4 per RGB channel); sequential tiling within RAM cap | `stage-5-depth-psf` | ⬜ Not started |
+| **Stage 6** | Full 23-Stage Optical Metal Renderer (Stages 10–23: Pull-Push, speculars, 4-layer occlusion, 448/384 radial gather, RL bokeh splat, MAP defringe, finishing, `MTLHeap`) | All `.metal` kernels compile cleanly; peak RAM < 1.8 GB on device; distinct chromatic front/rear bokeh across all 6 lenses | `stage-6-optical-23` | ⬜ Not started |
+| **Stage 7** | Darkroom Re-Creation UI (`DarkroomEditorView`, `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`, `ModelDownloadSheet`) & Final Release Polish | Full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; final HIG audit passes | `stage-7-release` | ⬜ Not started |
+
+---
+
+## Stage 0 — Bootstrap, Skills & Cloud `.ipa` Proof-of-Life
+
+**Tag:** `stage-0-bootstrap`
+
+- [x] Skills verified & wired: `apple-design-hig` (`dickwu/apple-design-skill`), `swiftui-pro` (`twostraws/SwiftUI-Agent-Skill`), Emil Kowalski native craft allowlist, `.agents/skills/camera-avfoundation/SKILL.md`
+- [x] Governance files: `AGENTS.md`, `ROADMAP.md`, `.gitignore`, `PLAN.md` copied to repo root
+- [x] `project.yml` (XcodeGen): `CineGlass` app target (iOS 18.0, Swift 6.0, iPhone-only, `MTL_FAST_MATH`, `com.cineglass.app`, `0.1.0` / `1`) + `CineGlassTests` (`bundle.unit-test`) + shared `CineGlass` scheme
+- [x] `App/Info.plist`: camera + photo library usage strings, `ITSAppUsesNonExemptEncryption = false`, portrait-only, clean `UILaunchScreen` (Matte Obsidian)
+- [x] `App/Assets.xcassets`: `AppIcon.appiconset` (1024 px icon), `AccentColor` (`#F5A623` Tungsten Amber), `LaunchBackground` (`#09090B` Matte Obsidian)
+- [x] `App/CineGlassApp.swift` + `CineGlassBootstrapInfo` + Matte Obsidian Stage 0 screen (optical title, `STAGE 0 · READY` pill, live Metal GPU / RAM / iOS telemetry card in SF Mono tabular digits)
+- [x] `Tests/CineGlassTests/CineGlassSmokeTests.swift`
+- [x] `.gitkeep` placeholders: `Sources/Camera`, `Sources/Models`, `Sources/Depth`, `Sources/OpticalEngine/Shaders`, `Sources/FilmEngine/Shaders`, `Sources/Pipeline`, `Sources/Storage`, `Resources/LensProfiles`, `Resources/FilmStocks`, `Tests/PythonReference`
+- [x] `.github/workflows/build-unsigned-ipa.yml`: `push` to `main` + `workflow_dispatch`, `macos-15`, XcodeGen, dynamic newest iPhone Simulator, `xcodebuild test`, unsigned ARM64 Release archive, `Payload` → `CineGlass-unsigned.ipa`, `upload-artifact@v4`
+- [x] Local Windows validation: `project.yml` (YAML), workflow (YAML), `App/Info.plist` (plistlib), all `Contents.json` (json) parse with zero errors
+- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (Simulator tests pass, archive built, IPA packaged)
+- [ ] `CineGlass-unsigned.ipa` artifact downloaded from the green run
+- [ ] Sideloaded on iPhone (Sideloadly / SideStore) and launches to the Stage 0 screen
+- [ ] Tag `stage-0-bootstrap`
+
+---
+
+## Stage 1 — Camera Engine & Auto-Focal Hardware Mapping
+
+**Tag:** `stage-1-camera`
+
+- [ ] `CameraActor` (non-MainActor serial actor owning `AVCaptureSession`), `CameraError`
+- [ ] `FocalLengthMapper` for the 6 launch lenses (35mm-equivalent ↔ `videoZoomFactor`, auto ramp, rangefinder crop fallback)
+- [ ] `ManualExposureController` (shutter, ISO, WB, focus lock, `EV100` telemetry)
+- [ ] `PreviewViewRepresentable` (`AVCaptureVideoPreviewLayer` + tap/pinch gestures)
+- [ ] `CapturePipeline` (ProRAW / Bayer RAW + HEIF + `AVDepthData` + EXIF)
+- [ ] `FocalLengthMapperTests` (13–120 mm mapping)
+- [ ] **Exit gate:** `FocalLengthMapperTests` pass; selecting any of the 6 lenses auto-zooms hardware accurately
+- [ ] Tag `stage-1-camera`
+
+---
+
+## Stage 2 — Native HIG Viewfinder UI
+
+**Tag:** `stage-2-viewfinder-ui`
+
+- [ ] `ThemeTokens`, `GlassModifiers` (iOS 26 Liquid Glass + iOS 18 `.ultraThinMaterial` fallback), `HapticsEngine`
+- [ ] `CameraRootView`, `TopStatusBarView`, `FrameGuideOverlay`
+- [ ] `LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `ShutterActionBar`
+- [ ] **UI review gate:** `swiftui-pro` + `apple-design-hig` + `review-animations` + `break-ui` — zero P0/P1 findings
+- [ ] **Exit gate:** `apple-design-skill` audit passes with 0 P0/P1 findings (≥ 44 pt targets, ≥ 4.5:1 contrast, SF Mono tabular)
+- [ ] Tag `stage-2-viewfinder-ui`
+
+---
+
+## Stage 3 — Windows Python Golden Reference
+
+**Tag:** `stage-3-python-ref`
+
+- [ ] `Tests/PythonReference/requirements.txt`, `render_psf_chart.py`, `ref_optical_23.py`, `ref_film_v2.py`, `test_parity.py`
+- [ ] 6×6 Front & Rear PSF sheets + 1/40 size strip rendered and visually matched against reference charts
+- [ ] **Exit gate:** `python -m pytest Tests/PythonReference -q` passes 100% locally on Windows
+- [ ] Tag `stage-3-python-ref`
+
+---
+
+## Stage 4 — V2 Physical Film Engine in Metal
+
+**Tag:** `stage-4-film-v2`
+
+- [ ] `RawDemosaic`, `LightAnalyzer` + `LightAnalysisReduce.metal`, `LabTimingEngine`
+- [ ] `CAT16AndExposure.metal`, `Halation.metal`, `NegativeDIRGrain.metal`, `PrintAndViewing.metal`, `PerceptualExport.metal`
+- [ ] 4 film stock JSONs (`vision3_500t_2383`, `vision3_250d_2383`, `vision3_500t_3513`, `archival_faded_print`)
+- [ ] `PhotoKitSaver` (10-bit HEIF / 16-bit PNG / JPEG + custom EXIF)
+- [ ] `FilmV2ColorMathTests`
+- [ ] **Exit gate:** Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF
+- [ ] Tag `stage-4-film-v2`
+
+---
+
+## Stage 5 — Depth Pipeline, Model Downloader & Dual-Sign PSF Baker
+
+**Tag:** `stage-5-depth-psf`
+
+- [ ] `DepthEstimatorProtocol`, `DepthPro2CoreMLEstimator` (Stages 1–5), `TiledDepthFusion`, `NativeDepthFallback`, `ModelDownloader`
+- [ ] `PSFBaker` + `PSFBaker.metal` (Dual-Sign `RGBA16Float` 13×8 atlases, Stage 7), `CoCAndTileBounds.metal` (Stages 6, 8–9)
+- [ ] 6 lens profile JSONs in `Resources/LensProfiles/`
+- [ ] `DepthTilingMathTests`, `CoCAndPSFTests`, `LensProfileDecodingTests`
+- [ ] **Exit gate:** `DepthTilingMathTests` & `CoCAndPSFTests` pass (Σ PSF = 1.0 ± 1e-4 per RGB channel); sequential tiling within RAM cap
+- [ ] Tag `stage-5-depth-psf`
+
+---
+
+## Stage 6 — Full 23-Stage Optical Metal Renderer
+
+**Tag:** `stage-6-optical-23`
+
+- [ ] `OpticalPipeline` (`MTLHeap` aliasing + memory tiering), `DistortionLUTGenerator`
+- [ ] `PullPushInpaint.metal`, `SpecularExtract.metal`, `OcclusionLayers.metal`, `PSFGather.metal` (448 bg / 384 fg), `BokehSplatRL.metal`, `MAPDefringe.metal`, `LensFinishing.metal`
+- [ ] `MasterRenderCoordinator`, `MemoryBudgetMonitor`
+- [ ] **Exit gate:** all `.metal` kernels compile cleanly; peak RAM < 1.8 GB on device; distinct chromatic front/rear bokeh across all 6 lenses
+- [ ] Tag `stage-6-optical-23`
+
+---
+
+## Stage 7 — Darkroom Re-Creation UI & Release Polish
+
+**Tag:** `stage-7-release`
+
+- [ ] `DarkroomEditorView` (PhotoKit import, lens swap, retroactive tap-to-focus), `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`, `ModelDownloadSheet`
+- [ ] `DarkroomSessionStore`, `PresetStore`
+- [ ] **UI review gate:** `swiftui-pro` + `apple-design-hig` + `review-animations` + `break-ui` — zero P0/P1 findings
+- [ ] **Exit gate:** full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; final HIG audit passes
+- [ ] Tag `stage-7-release`

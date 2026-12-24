@@ -1,0 +1,328 @@
+# PLAN.md — CineGlass (Final Master Specification)
+
+> **Purpose:** Native iOS photography app built for one goal: capturing and recreating genuinely cinematic still images by physically modeling **real medium-format / full-frame lens optics (23-stage pipeline)** and **photochemical motion-picture film (V2 pipeline)**. Authored 100% on Windows and compiled into an unsigned `.ipa` via cloud macOS CI (`macos-15`) for sideloading via Sideloadly / SideStore.
+
+---
+
+## 1. Product Behavior & Core User Flows
+
+### 1.1 Auto-Focal Lens Mode (Default)
+Selecting a lens behaves like mounting physical cinema or medium-format glass on the camera body:
+1. **Automatic 35mm-Equivalent Hardware Zoom:** Choosing any lens automatically computes the matching `AVCaptureDevice.videoZoomFactor` across the iPhone's virtual multi-camera array (Ultra-Wide, Wide, 2× Optical Crop, Telephoto) and smoothly ramps the hardware camera to that lens's 35mm-equivalent focal length (e.g., picking *Hasselblad HC 80mm F2.8* auto-zooms hardware to **51mm**; picking *Zeiss Batis 85mm F1.8* auto-zooms to **85mm**).
+2. **Instant Optical Profile Binding:** Loads the lens's engraved HUD label, default open aperture, dual-sign (`Front` + `Rear`) 13×8 chromatic RGB PSF atlases, mechanical vignetting, vintage glass transmission tint, angular veiling glare, distortion LUT, and aspect-ratio frame guide (`4:3` for Medium Format HC, `3:2` / `1.85:1` / `2.39:1` for Full Frame / Cinema).
+3. **Linear Capture Pipeline:** Captures uncompressed **12-bit Bayer RAW / Apple ProRAW (DNG)** alongside a processed HEIF preview, full EXIF focal length, and native `AVDepthData` (when supported by hardware).
+
+### 1.2 Full Manual Override Mode
+Users can unlock and manually adjust any parameter from the thumb-zone control strip or Darkroom drawers. Active manual overrides turn **Tungsten Amber (`#F5A623`)** and synchronize **hardware capture + optical engine + film engine** in lockstep:
+
+| Control | Auto Behavior | Manual Override Coupling (Hardware + Compute) |
+| :--- | :--- | :--- |
+| **Focal Length** | Locked to selected lens's `equivalentFocalLength35mm`. | Smoothly overrides `videoZoomFactor` (`13mm`–`120mm+`). Updates effective $f_{\text{eq}}$ inside Stage 8 signed CoC math, adapts distortion LUT crop (Stage 23), and draws rangefinder brightline frame guides when extending past optical zoom limits. |
+| **Aperture** | Defaults to lens's signature open stop (`physicalMinAperture` / `equivalentMinAperture`). | Range `f/0.95` – `f/16`. Shrinks physical iris radius inside the fixed front/rear lens baffles — reducing signed CoC diameter ($C \propto 1/N$), cleaning up corner cat's-eye clipping, attenuating coma flare & LoCA rims, and easing mechanical vignetting. |
+| **Focus Distance** | Continuous autofocus / tap-to-focus ROI. | Locks hardware `setFocusModeLocked(lensPosition:)` on capture AND drives explicit metric focus plane $z_f$ (meters) in Stage 6, assisted by a live focus-peaking overlay. |
+| **Shutter & ISO** | Continuous AE with live `EV100` readout. | Locks hardware `setExposureModeCustom(duration:iso:)`. Feeds physical `EV100` into Film V2 Light Analysis and Virtual Exposure so intentional under/over-exposure hits the negative curve and halation threshold authentically. |
+| **White Balance** | Auto scene illuminant estimation. | Locks hardware WB gains OR locks the Kelvin/Tint scene illuminant passed into Film V2 CAT16 adaptation (enabling authentic tungsten-stock casts under daylight). |
+| **Film Lab Timing** | Automatic 7-class scene-analyzed exposure & neutral printer lights. | Manual R/G/B Printer Lights (`0–50` cinema scale, neutral `25/25/25`), Negative Exposure Offset (`-3.0` to `+3.0` EV), Print Stock (`Kodak 2383` / `Fuji 3513`), Print Contrast, Halation Intensity, Grain Scale, and Negative/Print Fade toggles. |
+
+### 1.3 Darkroom Re-Creation Mode (Photo Import & Re-Shoot)
+- Open any past CineGlass capture (preserving original linear RAW DNG + cached depth map) OR import any photo from Photos (ProRAW, Bayer DNG, HEIF, JPEG).
+- Swap the simulated lens retroactively (e.g., re-render an existing 50mm portrait through *HC 80mm F2.8*, *Q3 43mm F2*, or *Batis 85mm F1.8*).
+- Tap anywhere on the frame to move the optical focus distance $z_f$ retroactively.
+- Scrub aperture, film stock, printer lights, halation, and grain with fast interactive previews (~100 ms), compare Before/After with a split curtain, and export full-resolution 10-bit HEIF / 16-bit PNG / JPEG with custom lens & film EXIF metadata.
+
+---
+
+## 2. System Architecture & Tech Stack (Zero-macOS Authoring)
+
+### 2.1 Core Stack
+- **Language & Concurrency:** Swift 6 (strict concurrency), SwiftUI (`iOS 18.0+` deployment target; iOS 26 Liquid Glass modifiers guarded with `@available(iOS 26, *)` and `.ultraThinMaterial` dark-vibrancy fallbacks).
+- **Camera Stack:** `AVFoundation` (`AVCaptureSession`, `AVCaptureVideoPreviewLayer`, `AVCapturePhotoOutput`, `AVCaptureDevice.DiscoverySession`).
+- **GPU Compute:** Apple `Metal 3` (`.metal` compute kernels, `MTLHeap` memory aliasing, `rgba16Float` / `rgba32Float` / `r16Float` textures).
+- **Depth Inference:** `CoreML` (`DepthPro2-s` quantized `.mlpackage` abstracted behind `DepthEstimatorProtocol`, downloaded on-demand with SHA-256 verification + offline `AVDepthData` fallback).
+- **Declarative Project Config:** `XcodeGen` (`project.yml`) — eliminates `.pbxproj` conflicts and allows 100% text-based editing on Windows.
+- **Local Golden Math Verification (Windows):** Python 3.11 + `numpy` + `scipy` + `pillow` + `pytest` verifying all optical PSF charts, CoC math, depth tiling, and Film V2 color science locally on Windows before macOS CI builds.
+- **Cloud Build & Sideload:** GitHub Actions `macos-15` runner → compiles Swift + Metal → runs Simulator `CineGlassTests` → archives with `CODE_SIGNING_ALLOWED=NO` → packages `CineGlass-unsigned.ipa` → sideloaded from Windows via **Sideloadly** or **SideStore/AltServer**.
+
+### 2.2 Repository Layout
+```text
+cineglass-ios/
+├── PLAN.md
+├── ROADMAP.md
+├── AGENTS.md
+├── project.yml
+├── .github/
+│   └── workflows/
+│       └── build-unsigned-ipa.yml
+├── .agents/
+│   └── skills/
+│       ├── apple-design/                     # dickwu/apple-design-skill
+│       ├── mobile-ios-design/                # SwiftUI + HIG patterns
+│       └── camera-avfoundation/              # AVFoundation + PhotoKit skill
+├── App/
+│   ├── CineGlassApp.swift
+│   ├── AppState.swift
+│   ├── Info.plist
+│   └── Assets.xcassets/
+│       ├── AppIcon.appiconset/
+│       └── AccentColor.colorset/
+├── Sources/
+│   ├── Camera/
+│   │   ├── CameraActor.swift                 # Off-MainActor serial actor owning AVCaptureSession
+│   │   ├── FocalLengthMapper.swift           # 35mm-equiv <-> AVCaptureDevice.videoZoomFactor
+│   │   ├── ManualExposureController.swift    # Shutter, ISO, WB, Focus lock + EV100 telemetry
+│   │   ├── PreviewViewRepresentable.swift    # AVCaptureVideoPreviewLayer + tap/pinch gestures
+│   │   ├── CapturePipeline.swift             # ProRAW/Bayer RAW + HEIF + AVDepthData + EXIF
+│   │   └── CameraError.swift
+│   ├── Models/
+│   │   ├── LensProfile.swift                 # Physical + 35mm-equiv specs, dual-sign RGB PSF params
+│   │   ├── FilmStockProfile.swift            # V2 curves, DIR matrix, 2383/3513 LUTs, grain/fade
+│   │   ├── CaptureMetadata.swift             # EXIF focal length, EV100, illuminant, depth scale
+│   │   └── RenderRequest.swift               # Interactive Preview vs Full Cinema Export tier
+│   ├── Depth/
+│   │   ├── DepthEstimatorProtocol.swift      # Swappable interface (DepthPro2 / AVDepthData / Mock)
+│   │   ├── DepthPro2CoreMLEstimator.swift    # Stages 1–2: Global + sequential 3x3 tiled CoreML
+│   │   ├── TiledDepthFusion.swift            # Stages 3–5: Huber IRLS + cosine blend + HF fusion
+│   │   ├── NativeDepthFallback.swift         # Offline AVDepthData / heuristic fallback
+│   │   └── ModelDownloader.swift             # On-demand .mlpackage download + SHA256 verify
+│   ├── OpticalEngine/                        # 23-Stage Physically-Based Lens Pipeline
+│   │   ├── OpticalPipeline.swift             # Metal graph + MTLHeap aliasing + memory tiering
+│   │   ├── PSFBaker.swift                    # Stage 7: Dual-sign RGBA16Float 13x8 PSF atlas baker
+│   │   ├── DistortionLUTGenerator.swift      # Stage 23: Radial + mustache + anamorphic LUT
+│   │   └── Shaders/
+│   │       ├── OpticalCommon.h
+│   │       ├── PSFBaker.metal                # Stage 7: RGB wavefront + front/rear baffle kernel
+│   │       ├── CoCAndTileBounds.metal        # Stages 6, 8, 9
+│   │       ├── PullPushInpaint.metal         # Stages 10, 11 (structure-tensor Pull-Push)
+│   │       ├── SpecularExtract.metal         # Stages 12, 18 (atomic sparse highlight buffer)
+│   │       ├── OcclusionLayers.metal         # Stages 13, 14 (mip bases + 4-layer discontinuity split)
+│   │       ├── PSFGather.metal               # Stages 15, 19 (448 bg / 384 fg radial-rotated gather)
+│   │       ├── BokehSplatRL.metal            # Stages 16, 20 (RL deconvolution + full-res RGB splat)
+│   │       ├── MAPDefringe.metal             # Stage 17 (MAP silhouette unmixing + soft alpha)
+│   │       └── LensFinishing.metal           # Stages 21, 22, 23 (vignette, tint, glare, LUT warp)
+│   ├── FilmEngine/                           # V2 Photochemical Motion-Picture Film Pipeline
+│   │   ├── FilmPipeline.swift
+│   │   ├── RawDemosaic.swift                 # Step 1: Linear sRGB full-res demosaic (CIRAWFilter/AHD)
+│   │   ├── LightAnalyzer.swift               # Step 2: EV100, L_A, log-avg key, 7-class, illuminant
+│   │   ├── LabTimingEngine.swift             # Step 3: Auto/manual neg EV, R/G/B printer lights
+│   │   └── Shaders/
+│   │       ├── FilmCommon.h
+│   │       ├── LightAnalysisReduce.metal     # GPU parallel histogram & luminance stats
+│   │       ├── CAT16AndExposure.metal        # Steps 4, 5: CAT16 (D), clip neutral, virtual exp
+│   │       ├── Halation.metal                # Step 6: Scene-linear frame-ratio PSF halation
+│   │       ├── NegativeDIRGrain.metal        # Steps 7–10: gamma 0.6, DIR, sqrt(D) grain, neg fade
+│   │       ├── PrintAndViewing.metal         # Steps 11–13: 2383/3513, print fade, viewing
+│   │       └── PerceptualExport.metal        # Steps 14–15: Hunt (Oklab), dye matrix, highlight desat
+│   ├── Pipeline/
+│   │   ├── MasterRenderCoordinator.swift     # Demosaic -> Optical (23) -> Film (V2) -> Export
+│   │   └── MemoryBudgetMonitor.swift         # os_proc_available_memory() tier scaling
+│   ├── Storage/
+│   │   ├── PhotoKitSaver.swift               # Save 10-bit HEIF/PNG/JPEG + LensModel/CineGlass EXIF
+│   │   ├── DarkroomSessionStore.swift        # Local RAW + depth cache for non-destructive re-edit
+│   │   └── PresetStore.swift
+│   └── UI/
+│       ├── DesignSystem/
+│       │   ├── ThemeTokens.swift             # Obsidian/Tungsten tokens, SF Mono tabular digits
+│       │   ├── GlassModifiers.swift          # Liquid Glass (iOS 26) + ultraThinMaterial (iOS 18)
+│       │   └── HapticsEngine.swift           # CoreHaptics mechanical barrel detents
+│       ├── Viewfinder/
+│       │   ├── CameraRootView.swift          # Fast-first-frame layout (<400ms)
+│       │   ├── TopStatusBarView.swift        # Lens engraving, AUTO/MAN focal pill, RAW/Film badges
+│       │   ├── FrameGuideOverlay.swift       # 4:3, 3:2, 1.85:1, 2.39:1, rangefinder crop, reticle
+│       │   ├── LensBarrelDial.swift          # Haptic horizontal barrel dial with auto-zoom toast
+│       │   ├── ParameterControlStrip.swift   # Aperture, Focal, Shutter, ISO, WB, Stock pills
+│       │   ├── ManualScrubberPopover.swift   # Precision thumb-zone slider + long-press reset
+│       │   └── ShutterActionBar.swift        # Darkroom thumb, mechanical shutter ring, Lab toggle
+│       ├── Darkroom/
+│       │   ├── DarkroomEditorView.swift      # PhotoKit import, lens swap, retroactive tap-to-focus
+│       │   ├── FilmLabSheet.swift            # Printer lights RGB, 2383/3513, halation, grain, fade
+│       │   ├── CompareSplitView.swift        # Before/After swipe curtain
+│       │   └── RenderProgressHUD.swift       # Live stage readout ("Stage 15/23 · Gathering Bokeh")
+│       └── Onboarding/
+│           └── ModelDownloadSheet.swift      # First-run Depth Pro 2 download & verification UI
+├── Resources/
+│   ├── LensProfiles/
+│   │   ├── hc_50_f35.json                    # Hasselblad HC 50mm F3.5 II (31mm F2.2 equiv)
+│   │   ├── hc_80_f28.json                    # Hasselblad HC 80mm F2.8    (51mm F1.7 equiv)
+│   │   ├── hc_150_f32.json                   # Hasselblad HC 150mm F3.2   (93mm F2.0 equiv)
+│   │   ├── leica_q_28_f17.json               # Leica Q 28mm F1.7          (28mm F1.7)
+│   │   ├── leica_q3_43_f2.json               # Leica Q3 43 43mm F2        (43mm F2.0 APO)
+│   │   └── batis_85_f18.json                 # Zeiss Batis 85mm F1.8      (85mm F1.8)
+│   └── FilmStocks/
+│       ├── vision3_500t_2383.json
+│       ├── vision3_250d_2383.json
+│       ├── vision3_500t_3513.json
+│       └── archival_faded_print.json
+└── Tests/
+    ├── CineGlassTests/
+    │   ├── CineGlassSmokeTests.swift
+    │   ├── FocalLengthMapperTests.swift
+    │   ├── DepthTilingMathTests.swift
+    │   ├── CoCAndPSFTests.swift
+    │   ├── FilmV2ColorMathTests.swift
+    │   └── LensProfileDecodingTests.swift
+    └── PythonReference/                      # Local Windows verification suite
+        ├── requirements.txt
+        ├── render_psf_chart.py               # Renders 6x6 Front/Rear PSF sheets + 1/40 size strip
+        ├── ref_optical_23.py
+        ├── ref_film_v2.py
+        └── test_parity.py
+```
+
+---
+
+## 3. Camera Engine & Auto-Focal Hardware Mapping (`Sources/Camera/`)
+
+### 3.1 Concurrency & Performance Rules
+- **Single-Owner `CameraActor`:** Dedicated Swift `actor` owns `AVCaptureSession`, `AVCaptureDeviceInput`, and `AVCapturePhotoOutput`. Zero `AVFoundation` calls on `MainActor`.
+- **Fast First Frame (<400 ms):** Kick off `CameraActor.prepareAndStart()` immediately on app startup before loading secondary sheets or PhotoKit assets.
+- **Zero-Latency Viewfinder:** Default strictly to `AVCaptureVideoPreviewLayer` for native 60 fps HDR preview. Never run the 23-stage Metal pipeline per live preview frame.
+
+### 3.2 Exact 35mm-Equivalent Zoom Mapping (`FocalLengthMapper.swift`)
+Queries `.builtInTripleCamera` → `.builtInDualWideCamera` → `.builtInDualCamera` → `.builtInWideAngleCamera`, reading native wide 35mm focal length ($f_{\text{wide}}$, typically `24mm` or `26mm`) and `virtualDeviceSwitchOverVideoZoomFactors` ($z_{\text{wideSwitchOver}}$, typically `2.0` on Ultra-Wide + Wide devices):
+
+$$\text{desiredZoom} = \frac{f_{\text{target, 35mm}}}{f_{\text{wide, 35mm}}} \times z_{\text{wideSwitchOver}}$$
+
+- On a modern iPhone Pro (`wide = 24mm`, `wideSwitchOver = 2.0`, `2× optical crop = 48mm @ zoom 4.0`, `5× tele = 120mm @ zoom 10.0`):
+  - `Leica Q 28mm` → `28mm` → `zoom = 2.333`
+  - `HC 50mm F3.5 II` → `31mm` → `zoom = 2.583`
+  - `Leica Q3 43` → `43mm` → `zoom = 3.583`
+  - `HC 80mm F2.8` → `51mm` → `zoom = 4.250` (engages crisp 48mm 2× optical crop + 1.06×)
+  - `Zeiss Batis 85mm` → `85mm` → `zoom = 7.083`
+  - `HC 150mm F3.2` → `93mm` → `zoom = 7.750`
+- **Auto vs. Manual Ramp:** Switching lenses in Auto mode uses `device.ramp(toVideoZoomFactor:withRate: 8.0)`. Scrubbing Manual Focal sets `device.videoZoomFactor` directly for zero latency.
+- **Rangefinder Crop Fallback:** If a non-Pro iPhone lacks a long telephoto lens, clamp hardware zoom to the cleanest lossless optical factor and apply the remaining crop digitally inside the optical pipeline while rendering a crisp rangefinder brightline frame in the viewfinder.
+
+---
+
+## 4. 23-Stage Computational Optical Engine (`Sources/OpticalEngine/` + `Sources/Depth/`)
+
+### 4.1 Radiometric Execution & Quality Tiers
+- **Pipeline Order:** Scene-linear light flows `RAW Demosaic → CAT16 + Virtual Exposure → 23-Stage Optical Engine → Film V2 Halation through Export` (so optical bokeh, specular bokeh balls, and veiling glare operate on true scene-linear `RGBA16Float` radiance before hitting the negative emulsion). Users may also toggle `Optical-Only` or `Film-Only` bypasses.
+- **Interactive Darkroom Scrub Tier (1024 px long edge, ~80–150 ms):** Uses cached Stages 1–5 fused depth map, 64 bg / 48 fg PSF samples, skips RL iterations.
+- **Full Cinema Export Tier (up to 12 MP, ~3–7 s):** Runs all 23 stages in full precision with `MTLHeap` texture aliasing.
+
+### 4.2 Stage-by-Stage Specification
+
+#### Group A — Depth & Focus (Stages 1–9)
+1. **Distance Baseline (`DepthPro2CoreMLEstimator.swift`):** Run `depthpro2-s_w4.mlpackage` (`854×480` float16) on full frame for globally consistent metric depth $D_{\text{global}}$. Read focal length $f_{px}$ from EXIF (or model FOV head fallback).
+2. **Super-Resolution via 3×3 Tiling:** Partition image into **3×3 overlapping tiles** (20% overlap) and run `DepthPro2-s` **sequentially inside `autoreleasepool {}`** for ~2.3× effective depth resolution without spiking RAM.
+3. **Scale & Shift Alignment (`TiledDepthFusion.swift`):** Solve per-tile affine transform $(a_t, b_t)$ aligning tile depth to $D_{\text{global}}$ via **Huber IRLS** ($\delta = 0.05$); reject unstable tiles ($a_t \le 0$ or $R^2 < 0.6$) back to $D_{\text{global}}$.
+4. **Seam Removal:** Composite aligned tiles with separable 2D **raised-cosine weights** across overlap bands and normalize by weight sum.
+5. **Metric Distance + Sharp Contour Fusion:** Compute residual $\Delta = D_{\text{tiled}} - \text{Upsample}(D_{\text{global}})$, strip low-frequency drift $\Delta_{\text{low}}$ via wide Gaussian filter, and add only high-frequency contour detail onto the metric baseline: $D_{\text{fused}} = \text{Upsample}(D_{\text{global}}) + (\Delta - \Delta_{\text{low}})$.
+6. **Focus Plane Selection (`CoCAndTileBounds.metal`):** Read median metric depth $z_f$ at tap-to-focus coordinate (or manual focus slider distance).
+7. **Dual-Sign Chromatic 13×8 RGB PSF Atlases (`PSFBaker.swift` + `PSFBaker.metal`):**
+   - Bake **two separate** `13 × 8` `RGBA16Float` atlases (`49×49` texels per cell): `frontPSFAtlas` (`CoC < 0`) and `rearPSFAtlas` (`CoC > 0`), with the top of each kernel aligned radially outward toward the frame corner.
+   - Evaluate three wavelength channels (**R 656 nm, G 587 nm, B 486 nm**) for physically accurate **Longitudinal Chromatic Aberration (LoCA)** (violet/magenta outer rim in front bokeh, green/yellow-green outer rim in rear bokeh; suppressed on APO glass) plus corner **Lateral CA**.
+   - Model independent **front-element & rear-baffle mechanical clipping circles** whose clipping direction flips across focus (reproducing HC 50mm's horizontal-boat front vs. vertical-shield rear bokeh, Batis 85mm's symmetric front cat's-eye vs. flat-bottom rear D-dome, and HC 80mm's round rear corner retention).
+   - Model radial **Seidel spherical aberration ($W_{040}$)**, **sagittal/tangential coma ($W_{131}$)** (reproducing Leica Q 28mm's rear coma "jellyfish skirt" from 30–97% field height and Q3 43's feathered lower glow), and **astigmatism ($W_{222}$)** scaled cleanly as aperture stops down.
+   - Normalize strictly per RGB channel ($\sum R = \sum G = \sum B = 1.0$) to preserve white balance.
+8. **Contour-Aligned Signed CoC (`CoCAndTileBounds.metal`):** Refine inverse depth $1/z$ with a **5×5 joint bilateral/guided filter** guided by source luma, then compute physically scaled signed CoC using 35mm-equivalent focal length $f_{\text{eq}}$ and aperture $N_{\text{eq}}$:
+   $$\text{CoC}_{\text{mm}}(z) = \frac{f_{\text{eq}}^2}{N_{\text{eq}}(z_f - f_{\text{eq}})} \cdot \frac{z - z_f}{z}, \quad \text{CoC}_{\text{px}} = \text{CoC}_{\text{mm}} \cdot \frac{W_{\text{px}}}{36.0}$$
+   *(This automatically yields the exact physical entrance-pupil bokeh size ratio at 1/40 magnification: `HC 50 < Q 28 < Q3 43 < HC 80 < HC 150 < Batis 85`.)*
+9. **Tile Max-PSF Bounding & Dilation:** Compute per-`16×16`-tile max bg/fg PSF radius and dilate across neighbors to tightly bound gather/splat loops.
+
+#### Group B — Background Reconstruction & Bokeh (Stages 10–13, 15–16)
+10. **Pull-Push Background Inpainting (`PullPushInpaint.metal`):** Mask foreground (`CoC < -0.5 px`, 2 px dilation) and fill occluded background holes with a multi-resolution Pull-Push pyramid.
+11. **Structure-Tensor Line Preservation:** Compute smoothed 2×2 structure tensor $J = \nabla I \nabla I^T$ along hole borders, propagate orientation inward, and steer Push taps anisotropically along straight background edges.
+12. **Background Specular Extraction (`SpecularExtract.metal`):** Separate linear-space bright point highlights (`CoC > 1.5 px`) from diffuse background into a sparse GPU `MTLBuffer` (atomic counter, capped at `65,536` strongest points).
+13. **Mipmap Base Construction (`OcclusionLayers.metal`):** Build mipmap pyramids for inpainted background and separated foreground to accelerate wide bokeh gathers without aliasing.
+15. **Background PSF Gather — 448 Samples (`PSFGather.metal`):** For each pixel, interpolate `rearPSFAtlas` at normalized radius/field height, rotate the kernel along the radial frame vector $\theta = \text{atan2}(y - c_y, x - c_x)$, and execute a **448-sample** stratified gather with mip selection and depth-aware occlusion rejection.
+16. **Background Specular Bokeh Splatting + RL Deconvolution (`BokehSplatRL.metal`):** Run **3–5 iterations of Richardson-Lucy deconvolution** on bright specular patches to strip native iPhone lens blur, then additively splat full-resolution RGB `rearPSFAtlas` bokeh balls scaled by `CoC_point`.
+
+#### Group C — Foreground Occlusion, Defringing & See-Through Blur (Stages 14, 17–20)
+14. **Discontinuity-Only 4-Layer Occlusion Split (`OcclusionLayers.metal`):** Histogram CoC depth jumps ($|\nabla \text{CoC}| > \tau$) and partition foreground strictly at true discontinuities into **at most 4 layers** (`L0` farthest → `L3` nearest).
+17. **MAP Silhouette Color Decomposition & Soft-Alpha Defringing (`MAPDefringe.metal`):** Along foreground edges, solve MAP unmixing $\mathbf{C}_{\text{obs}} = \alpha\mathbf{F} + (1-\alpha)\mathbf{B}$ using local foreground statistics and Stage 10/11 inpainted background $\mathbf{B}$ to eliminate edge halos and compute clean soft $\alpha$.
+18. **Foreground Specular Preparation (`SpecularExtract.metal`):** Extract foreground point highlights (`CoC < -1.5 px`) into a dedicated foreground specular buffer.
+19. **Far-to-Near See-Through Foreground Gather — 384 Samples (`PSFGather.metal`):** Inpaint behind each layer, gather translucent blur with **384 samples** modulated by radially rotated `frontPSFAtlas`, and composite strictly **far-to-near** (`over` operator) so defocused foreground objects reveal the background naturally.
+20. **Foreground Specular Bokeh Splatting (`BokehSplatRL.metal`):** Splat foreground specular RGB bokeh balls at full resolution onto their respective foreground layers using `frontPSFAtlas`.
+
+#### Group D — Optical Finishing (Stages 21–23)
+21. **Mechanical Vignetting & Glass Tint (`LensFinishing.metal`):** Apply $\cos^4\theta$ + aperture-dependent mechanical barrel vignetting plus lens-specific spectral glass tint.
+22. **Angular Veiling Glare (`LensFinishing.metal`):** Blur downsampled linear frame with an angular glare map and additively blend to recreate vintage flare/veiling contrast drop.
+23. **Distortion LUT Warp (`LensFinishing.metal`):** Warp final frame through a precomputed `RG32Float` Brown-Conrady/mustache distortion LUT with Catmull-Rom bicubic resampling.
+
+---
+
+## 5. V2 Physical Motion-Picture Film Pipeline (`Sources/FilmEngine/`)
+
+All 15 steps execute in floating-point linear, analytical density, and Oklab color spaces:
+
+1. **RAW Demosaic (`RawDemosaic.swift`):** Full-res linear sRGB primaries via neutral `CIRAWFilter` (zero boost, zero NR, zero tone mapping) or Metal AHD demosaic; inverse EOTF + shoulder recovery for non-RAW imports.
+2. **Light Analysis (`LightAnalyzer.swift` + `LightAnalysisReduce.metal`):** Compute `EV100`, adapting luminance $L_A$, log-average key, backlight / high-key / specular ratios, **7-class luminance zone weights**, and scene illuminant chromaticity.
+3. **Lab Timing (`LabTimingEngine.swift`):** Derive or override negative exposure offset $\Delta\text{EV}_{\text{neg}}$, **R/G/B Printer Lights** (`0–50`), print contrast, and saturation.
+4. **Chromatic Adaptation CAT16 + Clip Neutralization (`CAT16AndExposure.metal`):** Scene illuminant → film balance illuminant (`5500K` / `3200K`) using **CAT16 with incomplete adaptation degree $D$**, plus sensor clip neutralization.
+5. **Virtual Exposure + Sensor Clip Extension:** Exact linear re-exposure $\mathbf{E} = \mathbf{E}_{\text{lin}} \cdot 2^{\Delta\text{EV}_{\text{neg}}}$ + smooth rational highlight shoulder extension above sensor clip.
+6. **Halation (`Halation.metal`):** Scene-linear red/orange anti-halation scatter using a **frame-ratio scaled radial PSF** (resolution-independent).
+7. **Negative Characteristic Curves (`NegativeDIRGrain.metal`):** Per-layer R/G/B H&D curves ($\gamma \approx 0.6$, long latitude) mapping $\log_{10} H \to \mathbf{D}_{\text{neg}}$.
+8. **DIR Couplers:** Micro-contrast edge adjacency effect + density-dependent 3×3 interlayer color correction matrix in negative density space.
+9. **Physical Film Grain:** Inject spatially clumped noise in **negative density space** with $\sigma \propto \sqrt{D}$; natural midtone grain peaking emerges organically from the steeper midtone slope of the print curve.
+10. **[Fade: Negative Stage]:** Optional aged-negative base+fog lift and shoulder softening.
+11. **Print Stage — Kodak 2383 / Fuji 3513 (`PrintAndViewing.metal`):** Apply R/G/B printer light offsets and evaluate calibrated **2383** or **3513** print curves to obtain print transmittance $T = 10^{-\mathbf{D}_{\text{print}}}$.
+12. **[Fade: Print Dye]:** Optional vintage dye fade (differential cyan-first attenuation).
+13. **Viewing Conditions:** Surround gamma compensation, optical projection flare, and black-point tightening.
+14. **Perceptual Model — Hunt Effect in Oklab (`PerceptualExport.metal`):** Convert to **Oklab** and apply dark-luminance chroma attenuation so shadows retain rich filmic neutrality.
+15. **sRGB/P3 Dye Matrix + Highlight Desaturation + Export:** Calibrated dye-to-display matrix + gentle highlight desaturation roll-off → 10-bit HEIF / 16-bit PNG / JPEG with custom EXIF metadata.
+
+---
+
+## 6. Calibrated Real-Glass Launch Roster & Film Stocks (`Resources/`)
+
+### 6.1 Six Launch Lenses (Calibrated to Real-Glass Front/Rear PSF Charts)
+| Lens ID | HUD Engraving | Format | Auto-Zoom (`f_35mm`) | Equiv. Open Stop | Front Bokeh (`CoC < 0`) | Rear Bokeh (`CoC > 0`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `hc_50_f35` | **HC 50mm F3.5 II** | Medium Format | **31mm** | **f/2.2** | Violet rim, warm orange inner clipped arc, horizontal boat cat's-eye (70–97%) | Yellow-green rim, flips into vertical horseshoe/shield shape (70–97%) |
+| `hc_80_f28` | **HC 80mm F2.8** | Medium Format | **51mm** | **f/1.7** | Soft bright center, violet rim, smooth narrow horizontal cat's-eye (85–97%) | Creamy soft-edged disk, green rim, stays remarkably round to 97% corner |
+| `hc_150_f32` | **HC 150mm F3.2** | Medium Format | **93mm** | **f/2.0** | Uniform disk, crisp purple rim, clean faceted barrel clip (70–97%) | Large creamy uniform disk, yellow-green rim, gentle wide oval at 97% |
+| `leica_q_28_f17` | **Q 28mm F1.7** | Full Frame | **28mm** | **f/1.7** | Red-orange outer rim, strong asymmetric crescent/bowl distortion (50–97%) | Cyan-green rim with pronounced lower coma skirt ("jellyfish flare") (30–97%) |
+| `leica_q3_43_f2` | **Q3 43 43mm F2** | Full Frame | **43mm** | **f/2.0** | Near-APO crisp uniform disk, minimal rim tint, tight symmetrical cat's-eye | Ultra-clean APO disk with subtle feathered lower tail (50–85%), slim cat's-eye |
+| `batis_85_f18` | **Batis 85mm F1.8** | Full Frame | **85mm** | **f/1.8** | Largest entrance pupil; violet rim, yellow/blue lateral CA cat's-eye (85–97%) | Largest rear bokeh ball; green rim, flat-bottomed D-dome clip (70–97%) |
+
+*(Optional expansion pack supported by the exact same JSON schema: Helios 44-2 58mm F2.0 & C-Series 50mm Anamorphic T2.0.)*
+
+### 6.2 Four Launch Film Stocks
+1. `vision3_500t_2383` — 3200K Tungsten Negative (`γ=0.60`, strong halation, medium grain) → **Kodak 2383**.
+2. `vision3_250d_2383` — 5500K Daylight Negative (`γ=0.60`, subtle halation, fine grain) → **Kodak 2383**.
+3. `vision3_500t_3513` — 3200K Tungsten Negative → **Fuji 3513** (emerald shadows, velvety highlights).
+4. `archival_faded_print` — Daylight Negative with **Negative Fade** + **Print Dye Fade** enabled.
+
+---
+
+## 7. Camera UI/UX & Apple HIG Design System (`Sources/UI/`)
+
+- **Required Skills:**
+  - `dickwu/apple-design-skill` (`npx skills add dickwu/apple-design-skill`) — mandatory HIG, contrast (`≥ 4.5:1`), touch-target (`≥ 44×44 pt`), Dynamic Type, and Liquid Glass audit.
+  - `mobile-ios-design` + `.agents/skills/camera-avfoundation/SKILL.md`.
+- **Visual Language:** Matte Obsidian (`#09090B`) darkroom canvas, Optical White (`#F5F5F7`) typography, Warm Tungsten Amber (`#F5A623`) active manual overrides, SF Mono `.monospacedDigit()` for all live optical/exposure numerals, native iOS 26 Liquid Glass with iOS 18 `.ultraThinMaterial` fallback.
+- **One-Handed Bottom Thumb Deck:**
+  - **Top HUD (Safe Area):** Active lens engraving (`HC 80mm F2.8`), `51mm AUTO` / `MAN` focal pill, `RAW` & `2383` badges.
+  - **Center:** Edge-to-edge live `AVCaptureVideoPreviewLayer` with subtle aspect frame guides and tap-to-focus reticle (`1.8m`).
+  - **Bottom Thumb Zone:** Tactile haptic `LensBarrelDial` (auto-ramps camera zoom on lens select) → Parameter Pills (`f/2.8`, `51mm`, `1/125`, `ISO 100`, `2383`; tap = manual popover, long-press = reset to auto) → Action Bar (Darkroom Thumbnail | Mechanical Shutter Button with GPU progress ring | Film Lab Toggle).
+
+---
+
+## 8. Memory (Jetsam), Licensing & Offline Resilience
+- **Peak RAM Target:** `< 1.8 GB` on 6 GB iPhones during Full Cinema Export via sequential 3×3 `autoreleasepool {}` depth tiles, `MTLHeap` private texture aliasing, and `MemoryBudgetMonitor` (`os_proc_available_memory() < 1.2 GB` automatically steps down to 2×2 tiling and 256/192 gather samples).
+- **Licensing Isolation:** `Depth Pro 2` (`depthpro2-s_w4.mlpackage`, 51 MB) is isolated behind `DepthEstimatorProtocol` (non-commercial research license for personal sideloaded builds; swappable to commercial models or native LiDAR/`AVDepthData`).
+- **On-Demand Model Download:** Never commit 51 MB model weights to git. `ModelDownloader` fetches `.mlpackage.zip`, verifies SHA-256, and compiles into `Application Support/Models/`; `NativeDepthFallback` keeps the app 100% usable offline before download finishes.
+
+---
+
+## 9. Windows-to-IPA Cloud Build Pipeline (`.github/workflows/build-unsigned-ipa.yml`)
+- Trigger: `push` to `main` and `workflow_dispatch` on `macos-15`.
+- Steps: `brew install xcodegen` → `xcodegen generate` → dynamically select available iPhone Simulator via `xcrun simctl list devices available` and run `xcodebuild test` → `xcodebuild archive -destination "generic/platform=iOS" -configuration Release CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO` → pack `Payload/CineGlass.app` into `CineGlass-unsigned.ipa` → upload artifact via `actions/upload-artifact@v4`.
+- Sideload on Windows: `gh run download -n CineGlass-unsigned-ipa` → drag into **Sideloadly** (or **SideStore/AltServer**) → sign with free Apple ID → trust developer cert in iOS Settings.
+
+---
+
+## 10. 8-Stage Execution Roadmap & Exit Gates
+
+| Stage | Scope | Exit Gate | Git Tag |
+| :--- | :--- | :--- | :--- |
+| **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` |
+| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` |
+| **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` |
+| **Stage 3** | Windows Python Golden Reference (`render_psf_chart.py`, `ref_film_v2.py`, `ref_optical_23.py`, `test_parity.py`) | `pytest` passes 100% locally on Windows; 6×6 Front & Rear PSF sheets + 1/40 size strip visually match reference charts | `stage-3-python-ref` |
+| **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` |
+| **Stage 5** | `DepthPro2CoreMLEstimator` (Stages 1–5), `ModelDownloader`, `NativeDepthFallback`, Dual-Sign `RGBA16Float` 13×8 `PSFBaker` (Stage 7), `CoCAndTileBounds` (Stages 6, 8–9) | `DepthTilingMathTests` & `CoCAndPSFTests` pass ($\sum \text{PSF} = 1.0 \pm 10^{-4}$ per RGB channel); sequential tiling within RAM cap | `stage-5-depth-psf` |
+| **Stage 6** | Full 23-Stage Optical Metal Renderer (Stages 10–23: Pull-Push, speculars, 4-layer occlusion, 448/384 radial gather, RL bokeh splat, MAP defringe, finishing, `MTLHeap`) | All `.metal` kernels compile cleanly; peak RAM < 1.8 GB on device; distinct chromatic front/rear bokeh across all 6 lenses | `stage-6-optical-23` |
+| **Stage 7** | Darkroom Re-Creation UI (`DarkroomEditorView`, `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`, `ModelDownloadSheet`) & Final Release Polish | Full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; final HIG audit passes | `stage-7-release` |

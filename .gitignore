@@ -1,0 +1,23 @@
+# XcodeGen output — regenerate with `xcodegen generate`; never hand-edit or commit
+CineGlass.xcodeproj/
+*.xcodeproj/
+*.xcworkspace/
+
+# Build products & archives
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.xcresult
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+
+# macOS
+.DS_Store
+
+# Python (Windows golden reference suite)
+__pycache__/
+.pytest_cache/
+*.pyc
