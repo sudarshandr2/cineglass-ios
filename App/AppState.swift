@@ -524,7 +524,7 @@ final class AppState {
             self.focusReticle?.isLocked = true
             self.announceFocusLockIfNeeded(for: token)
             try? await Task.sleep(for: .milliseconds(2200))
-            guard !Task.isCancelled, let self, self.focusReticle?.token == token else { return }
+            guard !Task.isCancelled, self.focusReticle?.token == token else { return }
             self.focusReticle = nil
         }
     }
