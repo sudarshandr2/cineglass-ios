@@ -1,0 +1,33 @@
+{
+  "id": "batis_85_f18",
+  "displayName": "Zeiss Batis 85mm F1.8",
+  "engravingLabel": "Batis 85mm F1.8",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 85,
+  "physicalMinAperture": 1.8,
+  "equivalentFocalLength35mm": 85,
+  "equivalentMinAperture": 1.8,
+  "maxAperture": 22,
+  "defaultAperture": 1.8,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.35,
+    "lateralCACornerPx": 2.4,
+    "frontBaffleClip": 0.7,
+    "rearBaffleClip": 0.55,
+    "sphericalAberration": 0.3,
+    "comaStrength": 0.35,
+    "astigmatismRatio": 1.15
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.64,
+    "mechanicalVignetteK1": 0.32,
+    "mechanicalVignetteK2": 0.2,
+    "glassTintRGB": [0.99, 1.0, 1.02],
+    "veilingGlareStrength": 0.12,
+    "veilingGlareStreak": 0.03,
+    "distortionK1": 0.005,
+    "distortionK2": -0.001
+  }
+}

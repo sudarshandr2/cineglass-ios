@@ -35,6 +35,8 @@ targets:
         excludes:
           - "**/.gitkeep"
           - "**/.DS_Store"
+      # Lens profiles and future film stocks are copied into the app bundle as resources
+      # (JSON files land at the bundle root; LensProfileLoader also checks a LensProfiles/ folder).
       - path: Resources
         buildPhase: resources
         excludes:

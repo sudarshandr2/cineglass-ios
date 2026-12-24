@@ -1,0 +1,33 @@
+{
+  "id": "hc_150_f32",
+  "displayName": "Hasselblad HC 150mm F3.2",
+  "engravingLabel": "HC 150mm F3.2",
+  "format": "mediumFormat",
+  "physicalFocalLengthMM": 150,
+  "physicalMinAperture": 3.2,
+  "equivalentFocalLength35mm": 93,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 32,
+  "defaultAperture": 3.2,
+  "aspectRatioGuide": "4:3",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.4,
+    "lateralCACornerPx": 1.4,
+    "frontBaffleClip": 0.65,
+    "rearBaffleClip": 0.25,
+    "sphericalAberration": 0.25,
+    "comaStrength": 0.15,
+    "astigmatismRatio": 1.1
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.6,
+    "mechanicalVignetteK1": 0.3,
+    "mechanicalVignetteK2": 0.18,
+    "glassTintRGB": [1.015, 1.0, 0.97],
+    "veilingGlareStrength": 0.18,
+    "veilingGlareStreak": 0.05,
+    "distortionK1": 0.006,
+    "distortionK2": -0.001
+  }
+}

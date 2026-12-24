@@ -1,0 +1,33 @@
+{
+  "id": "leica_q_28_f17",
+  "displayName": "Leica Q 28mm F1.7",
+  "engravingLabel": "Q 28mm F1.7",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 28,
+  "physicalMinAperture": 1.7,
+  "equivalentFocalLength35mm": 28,
+  "equivalentMinAperture": 1.7,
+  "maxAperture": 16,
+  "defaultAperture": 1.7,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.65,
+    "lateralCACornerPx": 2.8,
+    "frontBaffleClip": 0.9,
+    "rearBaffleClip": 0.35,
+    "sphericalAberration": 0.45,
+    "comaStrength": 0.95,
+    "astigmatismRatio": 1.3
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.72,
+    "mechanicalVignetteK1": 0.42,
+    "mechanicalVignetteK2": 0.28,
+    "glassTintRGB": [0.99, 1.0, 1.01],
+    "veilingGlareStrength": 0.16,
+    "veilingGlareStreak": 0.04,
+    "distortionK1": -0.035,
+    "distortionK2": 0.012
+  }
+}

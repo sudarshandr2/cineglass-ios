@@ -1,0 +1,33 @@
+{
+  "id": "hc_50_f35",
+  "displayName": "Hasselblad HC 50mm F3.5 II",
+  "engravingLabel": "HC 50mm F3.5 II",
+  "format": "mediumFormat",
+  "physicalFocalLengthMM": 50,
+  "physicalMinAperture": 3.5,
+  "equivalentFocalLength35mm": 31,
+  "equivalentMinAperture": 2.2,
+  "maxAperture": 32,
+  "defaultAperture": 3.5,
+  "aspectRatioGuide": "4:3",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.7,
+    "lateralCACornerPx": 1.8,
+    "frontBaffleClip": 0.85,
+    "rearBaffleClip": 0.8,
+    "sphericalAberration": 0.5,
+    "comaStrength": 0.4,
+    "astigmatismRatio": 1.2
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.62,
+    "mechanicalVignetteK1": 0.34,
+    "mechanicalVignetteK2": 0.22,
+    "glassTintRGB": [1.02, 1.0, 0.96],
+    "veilingGlareStrength": 0.24,
+    "veilingGlareStreak": 0.07,
+    "distortionK1": -0.012,
+    "distortionK2": 0.004
+  }
+}

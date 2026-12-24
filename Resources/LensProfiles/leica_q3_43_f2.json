@@ -1,0 +1,33 @@
+{
+  "id": "leica_q3_43_f2",
+  "displayName": "Leica Q3 43mm F2",
+  "engravingLabel": "Q3 43 43mm F2",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 43,
+  "physicalMinAperture": 2.0,
+  "equivalentFocalLength35mm": 43,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 16,
+  "defaultAperture": 2.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.15,
+    "lateralCACornerPx": 0.4,
+    "frontBaffleClip": 0.6,
+    "rearBaffleClip": 0.2,
+    "sphericalAberration": 0.15,
+    "comaStrength": 0.25,
+    "astigmatismRatio": 1.05
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.55,
+    "mechanicalVignetteK1": 0.28,
+    "mechanicalVignetteK2": 0.16,
+    "glassTintRGB": [1.0, 1.0, 1.0],
+    "veilingGlareStrength": 0.08,
+    "veilingGlareStreak": 0.02,
+    "distortionK1": -0.008,
+    "distortionK2": 0.002
+  }
+}

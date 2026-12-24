@@ -1,0 +1,33 @@
+{
+  "id": "hc_80_f28",
+  "displayName": "Hasselblad HC 80mm F2.8",
+  "engravingLabel": "HC 80mm F2.8",
+  "format": "mediumFormat",
+  "physicalFocalLengthMM": 80,
+  "physicalMinAperture": 2.8,
+  "equivalentFocalLength35mm": 51,
+  "equivalentMinAperture": 1.7,
+  "maxAperture": 32,
+  "defaultAperture": 2.8,
+  "aspectRatioGuide": "4:3",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.45,
+    "lateralCACornerPx": 1.2,
+    "frontBaffleClip": 0.55,
+    "rearBaffleClip": 0.12,
+    "sphericalAberration": 0.35,
+    "comaStrength": 0.2,
+    "astigmatismRatio": 1.08
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.58,
+    "mechanicalVignetteK1": 0.3,
+    "mechanicalVignetteK2": 0.18,
+    "glassTintRGB": [1.01, 1.0, 0.97],
+    "veilingGlareStrength": 0.2,
+    "veilingGlareStreak": 0.05,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  }
+}

@@ -8,8 +8,8 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 | Stage | Scope | Exit gate | Git tag | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` | 🟡 Files complete — pending GitHub Actions green run |
-| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | ⬜ Not started |
+| **Stage 0** | Bootstrap, Skills, `project.yml`, `Info.plist`, Proof-of-Life App & Cloud `.ipa` CI | `macos-15` CI builds & passes Simulator tests; `CineGlass-unsigned.ipa` sideloads and launches on iPhone | `stage-0-bootstrap` | ✅ Done — CI run `51599342540` green, tagged |
+| **Stage 1** | `CameraActor`, `FocalLengthMapper` (6 lenses), `ManualExposureController`, `AVCaptureVideoPreviewLayer`, ProRAW/Bayer RAW + `AVDepthData` | `FocalLengthMapperTests` pass (13–120mm); selecting any of the 6 lenses auto-zooms hardware accurately | `stage-1-camera` | 🟡 Files ready — awaiting CI green run |
 | **Stage 2** | Native HIG Viewfinder UI (`LensBarrelDial`, `ParameterControlStrip`, `ManualScrubberPopover`, `FrameGuideOverlay`, `ShutterActionBar`) | `apple-design-skill` audit passes with 0 P0/P1 findings (≥44pt targets, ≥4.5:1 contrast, SF Mono tabular) | `stage-2-viewfinder-ui` | ⬜ Not started |
 | **Stage 3** | Windows Python Golden Reference (`render_psf_chart.py`, `ref_film_v2.py`, `ref_optical_23.py`, `test_parity.py`) | `pytest` passes 100% locally on Windows; 6×6 Front & Rear PSF sheets + 1/40 size strip visually match reference charts | `stage-3-python-ref` | ⬜ Not started |
 | **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` | ⬜ Not started |
@@ -33,10 +33,10 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [x] `.gitkeep` placeholders: `Sources/Camera`, `Sources/Models`, `Sources/Depth`, `Sources/OpticalEngine/Shaders`, `Sources/FilmEngine/Shaders`, `Sources/Pipeline`, `Sources/Storage`, `Resources/LensProfiles`, `Resources/FilmStocks`, `Tests/PythonReference`
 - [x] `.github/workflows/build-unsigned-ipa.yml`: `push` to `main` + `workflow_dispatch`, `macos-15`, XcodeGen, dynamic newest iPhone Simulator, `xcodebuild test`, unsigned ARM64 Release archive, `Payload` → `CineGlass-unsigned.ipa`, `upload-artifact@v4`
 - [x] Local Windows validation: `project.yml` (YAML), workflow (YAML), `App/Info.plist` (plistlib), all `Contents.json` (json) parse with zero errors
-- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (Simulator tests pass, archive built, IPA packaged)
+- [x] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (run `51599342540`: Simulator tests passed, archive built, IPA packaged)
 - [ ] `CineGlass-unsigned.ipa` artifact downloaded from the green run
 - [ ] Sideloaded on iPhone (Sideloadly / SideStore) and launches to the Stage 0 screen
-- [ ] Tag `stage-0-bootstrap`
+- [x] Tag `stage-0-bootstrap`
 
 ---
 
@@ -44,13 +44,19 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 **Tag:** `stage-1-camera`
 
-- [ ] `CameraActor` (non-MainActor serial actor owning `AVCaptureSession`), `CameraError`
-- [ ] `FocalLengthMapper` for the 6 launch lenses (35mm-equivalent ↔ `videoZoomFactor`, auto ramp, rangefinder crop fallback)
-- [ ] `ManualExposureController` (shutter, ISO, WB, focus lock, `EV100` telemetry)
-- [ ] `PreviewViewRepresentable` (`AVCaptureVideoPreviewLayer` + tap/pinch gestures)
-- [ ] `CapturePipeline` (ProRAW / Bayer RAW + HEIF + `AVDepthData` + EXIF)
-- [ ] `FocalLengthMapperTests` (13–120 mm mapping)
-- [ ] **Exit gate:** `FocalLengthMapperTests` pass; selecting any of the 6 lenses auto-zooms hardware accurately
+- [x] `Sources/Models/LensProfile.swift` (`Sendable`, `Codable`, `Identifiable`, `Hashable`) + `LensProfileLoader` (sorted by `equivalentFocalLength35mm`, bundle lookup at root + `LensProfiles/` fallback)
+- [x] 6 calibrated lens JSON profiles in `Resources/LensProfiles/`: `leica_q_28_f17`, `hc_50_f35`, `leica_q3_43_f2`, `hc_80_f28`, `batis_85_f18`, `hc_150_f32` (bundled via `project.yml` `Resources` → resources phase)
+- [x] `Sources/Models/CaptureMetadata.swift` (`CaptureMetadata`, `CapturedFramePayload`), `Sources/Models/CameraControlState.swift`, `Sources/Models/DepthMapArchive.swift`
+- [x] `Sources/Camera/FocalLengthMapper.swift`: `HardwareCameraGeometry` (+ `geometry(for:)` real-device inspection), `FocalMappingResult`, exact forward/reverse mapping with optical ceiling + `digitalCropFactor` / rangefinder crop
+- [x] `Sources/Camera/CameraError.swift`, `CameraTelemetry.swift`, `PreviewSessionBox.swift`, `ManualExposureController.swift` (ramp 8.0 / instant zoom, AE + EV bias, custom shutter+ISO, AF/tap-to-focus, locked focus, auto/manual WB gains, EV100)
+- [x] `Sources/Camera/CapturePipeline.swift` + `PhotoCaptureDelegate.swift` (ProRAW → Bayer RAW fallback, HEIF/JPEG companion, `AVDepthData` → `DepthMapArchive`, continuation resumed with Sendable data only)
+- [x] `Sources/Camera/CameraActor.swift` (non-MainActor serial actor owning `AVCaptureSession`, device discovery triple → dual-wide → dual → wide, `.cameraUnavailable` on Simulator, full async API + telemetry snapshot)
+- [x] `Sources/Camera/PreviewLayerView.swift` + `PreviewViewRepresentable.swift` (`AVCaptureVideoPreviewLayer`, `.resizeAspectFill`, tap-to-focus conversion, pinch-to-zoom → manual focal)
+- [x] `App/AppState.swift` (`@Observable @MainActor`), `App/CaptureSummary.swift`, `App/StageOneCameraHarnessView.swift` + `StageOneTelemetryBar.swift` + `StageOneControlStrip.swift`; `App/CineGlassApp.swift` root switched to the Stage 1 harness (Stage 0 smoke tests retained)
+- [x] `Tests/CineGlassTests/LensProfileDecodingTests.swift`, `FocalLengthMapperTests.swift`, `ManualExposureMathTests.swift`
+- [x] Local Windows validation: 6 lens JSON + `project.yml` + math parity + Swift static audit passed; `swiftc -parse` clean on all 29 Swift files; platform-independent Swift logic compiled and self-checked with Swift 6.4 on Windows
+- [ ] GitHub Actions `build-unsigned-ipa.yml` green on `macos-15` (Stage 0 smoke tests + Stage 1 tests pass, unsigned IPA rebuilt)
+- [ ] Physical iPhone: selecting any of the 6 lenses auto-zooms hardware accurately; test shutter captures DNG + HEIF + depth
 - [ ] Tag `stage-1-camera`
 
 ---
