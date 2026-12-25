@@ -41,8 +41,8 @@ actor DistortionLUTGenerator {
     private let device: MTLDevice?
     private var cache: [CacheKey: DistortionLUTTexture] = [:]
 
-    init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
-        self.device = device
+    init() {
+        self.device = MTLCreateSystemDefaultDevice()
     }
 
     /// Quantizes distortion coefficients to 1e-6 for stable cache keys.

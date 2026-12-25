@@ -431,7 +431,7 @@ actor OpticalPipeline {
         self.library = library
         self.psfBaker = baker
         self.cocEngine = coc
-        self.lutGenerator = DistortionLUTGenerator(device: device)
+        self.lutGenerator = DistortionLUTGenerator()
         self.depthEstimator = depthEstimator ?? DepthPro2CoreMLEstimator()
         self.dummyLayerTexture = dummy
     }
