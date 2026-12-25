@@ -41,25 +41,26 @@ enum ChromagraphExporterError: Error, LocalizedError, Sendable, Equatable {
 /// (Chromagraph film graph + optional 3D LUT + pixel-locked grain) -> optional working aspect crop
 /// -> 10-bit Display P3 HEIC with full EXIF metadata (Display P3 JPEG fallback).
 actor ChromagraphExporter {
-    static let shared: ChromagraphExporter? = {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let library = device.makeDefaultLibrary() ?? (try? device.makeDefaultLibrary(bundle: .main)) else {
-            return nil
-        }
-        return try? ChromagraphExporter(device: device, commandQueue: queue, library: library)
-    }()
+    static let shared: ChromagraphExporter? = try? ChromagraphExporter()
 
-    private let device: MTLDevice
-    private let commandQueue: MTLCommandQueue
     private let decoder: SceneLinearDecoder
     private let engine: FilmPipelineEngine
 
-    init(device: MTLDevice, commandQueue: MTLCommandQueue, library: MTLLibrary) throws {
-        self.device = device
-        self.commandQueue = commandQueue
-        self.decoder = SceneLinearDecoder(device: device, commandQueue: commandQueue, workingSpace: .acesCG)
-        self.engine = try FilmPipelineEngine(device: device, commandQueue: commandQueue, library: library)
+    /// Builds the scene-linear decoder and Chromagraph film engine on the shared GPU. Each
+    /// Metal owner receives its own device handle + command queue (non-Sendable Metal objects
+    /// never cross actor boundaries).
+    init() throws {
+        guard let decoderDevice = MTLCreateSystemDefaultDevice(),
+              let decoderQueue = decoderDevice.makeCommandQueue() else {
+            throw ChromagraphExporterError.engineUnavailable
+        }
+        self.decoder = SceneLinearDecoder(device: decoderDevice, commandQueue: decoderQueue, workingSpace: .acesCG)
+        guard let engineDevice = MTLCreateSystemDefaultDevice(),
+              let engineQueue = engineDevice.makeCommandQueue(),
+              let library = engineDevice.makeDefaultLibrary() ?? (try? engineDevice.makeDefaultLibrary(bundle: .main)) else {
+            throw ChromagraphExporterError.engineUnavailable
+        }
+        self.engine = try FilmPipelineEngine(device: engineDevice, commandQueue: engineQueue, library: library)
     }
 
     /// Renders `dngData` with `sidecar` at full sensor resolution (or a proxy when `maxLongEdge`
