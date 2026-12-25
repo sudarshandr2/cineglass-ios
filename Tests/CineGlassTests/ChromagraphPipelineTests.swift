@@ -587,8 +587,16 @@ struct ChromagraphPipelineTests {
         #expect(cgImage.colorSpace?.name == CGColorSpace.displayP3)
 
         // Round-trip Display P3 RGB floats through a real rgba16Float readback texture.
-        let engine = try #require(FilmPipelineEngine.shared)
-        let texture = try await engine.makeReadbackTexture(width: width, height: height)
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        textureDescriptor.usage = [.shaderRead, .shaderWrite]
+        textureDescriptor.storageMode = .shared
+        let texture = try #require(device.makeTexture(descriptor: textureDescriptor))
         var rgba = [Float](repeating: 1.0, count: width * height * 4)
         for index in 0..<(width * height) {
             rgba[index * 4] = rgb[index * 3]
