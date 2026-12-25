@@ -317,7 +317,8 @@ final class MasterRenderCoordinator: Sendable {
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }
-        let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA)
+        // Stage 9A P0: clamp every display sample to a finite [0, 1] before CGImage / HEIC encoding.
+        let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA).map(PhotoKitSaver.sanitizedDisplayValue)
         let cgImage: CGImage
         do {
             cgImage = try autoreleasepool {

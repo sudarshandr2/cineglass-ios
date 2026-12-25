@@ -8,6 +8,11 @@ import SwiftUI
 /// height) with crisp floating glass top controls (`×`, title chip, Compare Split, Depth model
 /// chip, amber `Export`), an interactive tap-to-focus open-center crosshair reticle, and a sleek
 /// floating bottom glass editing dock (`Lens`, `Film Lab`, `Recipes`).
+///
+/// Stage 9A P0 safe-area fix: the root no longer calls `.ignoresSafeArea()`. Only the Obsidian
+/// backdrop bleeds under the status bar / Dynamic Island; the top chrome is hosted in
+/// `.safeAreaInset(edge: .top)` so `DarkroomTopBar` (Close, Compare, Depth model, Export) always
+/// sits below the status bar / Dynamic Island and every button stays tappable on device.
 struct DarkroomEditorView: View {
     let initialSessionId: UUID?
 
@@ -26,35 +31,39 @@ struct DarkroomEditorView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let insets = proxy.safeAreaInsets
-            let availableHeight = max(proxy.size.height - insets.top - insets.bottom, 0)
-            let dockFraction: CGFloat = dynamicTypeSize.isAccessibilitySize ? 0.38 : 0.31
-            let dockHeight = min(dynamicTypeSize.isAccessibilitySize ? 320 : 296, max(204, availableHeight * dockFraction))
+        ZStack(alignment: .top) {
+            obsidianCanvas
+                .ignoresSafeArea()
 
-            ZStack(alignment: .top) {
-                obsidianCanvas
-                    .frame(width: proxy.size.width, height: proxy.size.height)
+            GeometryReader { proxy in
+                let availableHeight = max(proxy.size.height, 0)
+                let dockFraction: CGFloat = dynamicTypeSize.isAccessibilitySize ? 0.38 : 0.31
+                let dockHeight = min(dynamicTypeSize.isAccessibilitySize ? 320 : 296, max(204, availableHeight * dockFraction))
 
-                VStack(spacing: 0) {
-                    if darkroom.hasActiveSession {
-                        editorContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        DarkroomBottomPanel(darkroom: darkroom)
-                            .frame(height: dockHeight)
+                ZStack(alignment: .top) {
+                    VStack(spacing: 0) {
+                        if darkroom.hasActiveSession {
+                            editorContent
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            DarkroomBottomPanel(darkroom: darkroom)
+                                .frame(height: dockHeight)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 6)
+                        } else {
+                            libraryContent
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        bannerStack
                             .padding(.horizontal, 12)
-                            .padding(.bottom, 6)
-                    } else {
-                        libraryContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.bottom, 4)
                     }
-                    bannerStack
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 4)
-                }
-                .padding(.top, insets.top + 4)
-                .padding(.bottom, insets.bottom)
+                    .padding(.top, 6)
 
+                    exportOverlay
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
                 DarkroomTopBar(
                     darkroom: darkroom,
                     onClose: { dismiss() },
@@ -63,15 +72,11 @@ struct DarkroomEditorView: View {
                     onExport: { Task { await darkroom.exportToPhotos() } }
                 )
                 .padding(.horizontal, 12)
-                .padding(.top, insets.top + 4)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
                 .dynamicTypeSize(...DynamicTypeSize.accessibility2)
             }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-            .overlay(alignment: .top) {
-                exportOverlay(topInset: insets.top)
-            }
         }
-        .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .animation(hudAnimation, value: darkroom.exportProgress != nil)
@@ -159,13 +164,15 @@ struct DarkroomEditorView: View {
             },
             title: "Darkroom"
         )
-        .padding(.top, 62)
+        .padding(.top, 8)
     }
 
     // MARK: - Export HUD
 
+    /// Floating render progress HUD, positioned at the top of the safe content area (below the
+    /// safe-area top bar), never underneath the status bar or Dynamic Island.
     @ViewBuilder
-    private func exportOverlay(topInset: CGFloat) -> some View {
+    private var exportOverlay: some View {
         if let progress = darkroom.exportProgress {
             RenderProgressHUD(
                 progress: progress,
@@ -173,7 +180,8 @@ struct DarkroomEditorView: View {
                 depthSourceBadge: DarkroomState.depthSourceBadge(for: darkroom.depthMap?.source)
             )
             .padding(.horizontal, 16)
-            .padding(.top, topInset + 62)
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, alignment: .top)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             .allowsHitTesting(false)
         }

@@ -66,8 +66,31 @@ struct ModelManifest: Sendable, Equatable, Codable {
         packageDirectoryName: depthPro2PackageDirectoryName
     )
 
+    /// Manifest for any of the three official Apple Depth Pro 2 packages (`S` / `B` / `L`).
+    /// All three are installed 1-tap from the public Hugging Face tree API (no archive mirror).
+    static func depthPro2(for tier: DepthPro2ModelTier) -> ModelManifest {
+        ModelManifest(
+            modelID: tier.modelID,
+            version: depthPro2Version,
+            downloadURL: nil,
+            expectedSHA256: nil,
+            expectedByteSize: 0,
+            archiveFileName: tier.archiveFileName,
+            packageDirectoryName: tier.packageDirectoryName
+        )
+    }
+
+    /// Recursive Hugging Face tree listing URL for a specific package tier.
+    static func huggingFaceTreeURL(for tier: DepthPro2ModelTier) -> URL? {
+        tier.huggingFaceTreeURL
+    }
+
     /// Builds a manifest from the user-editable Model Installer fields (URL download path).
-    static func depthPro2(downloadURLString: String, sha256Hex: String? = nil) throws -> ModelManifest {
+    static func depthPro2(
+        downloadURLString: String,
+        sha256Hex: String? = nil,
+        tier: DepthPro2ModelTier = .s
+    ) throws -> ModelManifest {
         let trimmedURL = downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
               let scheme = url.scheme?.lowercased(),
@@ -85,13 +108,13 @@ struct ModelManifest: Sendable, Equatable, Codable {
             }
         }
         return ModelManifest(
-            modelID: depthPro2ModelID,
+            modelID: tier.modelID,
             version: depthPro2Version,
             downloadURL: url,
             expectedSHA256: digest.isEmpty ? nil : digest,
             expectedByteSize: 0,
-            archiveFileName: depthPro2ArchiveFileName,
-            packageDirectoryName: depthPro2PackageDirectoryName
+            archiveFileName: tier.archiveFileName,
+            packageDirectoryName: tier.packageDirectoryName
         )
     }
 
@@ -354,18 +377,31 @@ private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDe
 actor ModelDownloader {
     static let shared = ModelDownloader()
     static let installerSettingsFileName = "installer.json"
+    /// Persisted selected Depth Pro 2 package tier (`S` / `B` / `L`).
+    static let selectionSettingsFileName = "model-selection.json"
 
     private let fileManager: FileManager
     let modelsRootDirectory: URL
     private(set) var state: ModelAssetState
+    /// Currently selected package tier (restored from disk or auto-picked from physical RAM).
+    private(set) var activeTier: DepthPro2ModelTier
+    /// Physical RAM used for the recommended tier (injectable for tests).
+    private let physicalMemoryBytes: UInt64
     private var continuations: [UUID: AsyncStream<ModelAssetState>.Continuation] = [:]
     private var isInstalling = false
 
-    init(modelsRootDirectory: URL? = nil) {
+    init(
+        modelsRootDirectory: URL? = nil,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) {
         self.fileManager = FileManager.default
         let root = modelsRootDirectory ?? Self.defaultModelsRootDirectory()
         self.modelsRootDirectory = root
-        let compiled = Self.compiledModelURL(in: root, manifest: .depthPro2)
+        self.physicalMemoryBytes = physicalMemoryBytes
+        let recommended = DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
+        let tier = Self.resolveInitialTier(root: root, preferred: recommended)
+        self.activeTier = tier
+        let compiled = Self.compiledModelURL(in: root, manifest: .depthPro2(for: tier))
         if FileManager.default.fileExists(atPath: compiled.path) {
             self.state = .ready(compiledURL: compiled)
         } else {
@@ -390,9 +426,91 @@ actor ModelDownloader {
         root.appendingPathComponent("\(manifest.modelID).mlmodelc", isDirectory: true)
     }
 
+    /// Initial tier: persisted user selection → recommended tier if installed → first installed
+    /// package → recommended tier for this device's physical RAM (B on 10+ GB, S otherwise).
+    nonisolated static func resolveInitialTier(root: URL, preferred: DepthPro2ModelTier) -> DepthPro2ModelTier {
+        let selectionURL = root.appendingPathComponent(selectionSettingsFileName)
+        if let data = try? Data(contentsOf: selectionURL),
+           let stored = try? JSONDecoder().decode([String: String].self, from: data),
+           let raw = stored["tier"],
+           let saved = DepthPro2ModelTier(rawValue: raw) {
+            return saved
+        }
+        let fileManager = FileManager.default
+        let order: [DepthPro2ModelTier] = [preferred] + DepthPro2ModelTier.allCases.filter { $0 != preferred }
+        for tier in order {
+            let compiled = compiledModelURL(in: root, manifest: ModelManifest.depthPro2(for: tier))
+            if fileManager.fileExists(atPath: compiled.path) {
+                return tier
+            }
+        }
+        return preferred
+    }
+
+    private nonisolated static func persistSelection(_ tier: DepthPro2ModelTier, root: URL) {
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(["tier": tier.rawValue])
+            try data.write(to: root.appendingPathComponent(selectionSettingsFileName), options: .atomic)
+        } catch {
+            // Selection persistence is best-effort; the in-memory tier still drives this session.
+        }
+    }
+
     /// Current lifecycle state.
     func currentState() -> ModelAssetState {
         state
+    }
+
+    /// Currently selected package tier.
+    func currentTier() -> DepthPro2ModelTier {
+        activeTier
+    }
+
+    /// Recommended package tier for this device's physical RAM (B on 10+ GB, S otherwise).
+    func recommendedTier() -> DepthPro2ModelTier {
+        DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
+    }
+
+    /// Compiled `.mlmodelc` URL for one package tier (whether or not it exists on disk).
+    nonisolated func compiledModelURL(for tier: DepthPro2ModelTier) -> URL {
+        Self.compiledModelURL(in: modelsRootDirectory, manifest: .depthPro2(for: tier))
+    }
+
+    /// Switches the active Depth Pro 2 package (S / B / L), persists the choice, and publishes the
+    /// new lifecycle state (`.ready` when that tier is already installed, otherwise `.notInstalled`).
+    @discardableResult
+    func selectTier(_ tier: DepthPro2ModelTier) -> ModelAssetState {
+        activeTier = tier
+        Self.persistSelection(tier, root: modelsRootDirectory)
+        let compiled = compiledModelURL(for: tier)
+        let newState: ModelAssetState = fileManager.fileExists(atPath: compiled.path)
+            ? .ready(compiledURL: compiled)
+            : .notInstalled
+        setState(newState)
+        return newState
+    }
+
+    /// Re-checks disk for the active tier's compiled model and updates the published state.
+    @discardableResult
+    func refreshActiveTierState() -> ModelAssetState {
+        let compiled = compiledModelURL(for: activeTier)
+        if fileManager.fileExists(atPath: compiled.path) {
+            let ready = ModelAssetState.ready(compiledURL: compiled)
+            setState(ready)
+            return ready
+        }
+        if state != .notInstalled {
+            setState(.notInstalled)
+        }
+        return .notInstalled
+    }
+
+    /// Tiers whose compiled `.mlmodelc` currently exists on disk.
+    func installedTiers() -> [DepthPro2ModelTier] {
+        DepthPro2ModelTier.allCases.filter { tier in
+            fileManager.fileExists(atPath: compiledModelURL(for: tier).path)
+        }
     }
 
     /// Streams lifecycle transitions beginning with the current state.
@@ -454,11 +572,12 @@ actor ModelDownloader {
 
     /// Saves the edited fields and downloads + verifies + compiles the archive they describe.
     @discardableResult
-    func installFromSettings(_ settings: ModelInstallerSettings) async throws -> URL {
+    func installFromSettings(_ settings: ModelInstallerSettings, tier: DepthPro2ModelTier? = nil) async throws -> URL {
         saveInstallerSettings(settings)
         let manifest = try ModelManifest.depthPro2(
             downloadURLString: settings.downloadURLString,
-            sha256Hex: settings.sha256Hex
+            sha256Hex: settings.sha256Hex,
+            tier: tier ?? activeTier
         )
         return try await install(manifest: manifest)
     }
@@ -484,8 +603,9 @@ actor ModelDownloader {
     func installFromHuggingFace(
         repositoryID: String = ModelManifest.depthPro2HFRepositoryID,
         revision: String = ModelManifest.depthPro2HFRevision,
-        treeURL: URL? = URL(string: ModelManifest.depthPro2HFTreeURLString),
-        resolveBaseURL: URL? = nil
+        treeURL: URL? = nil,
+        resolveBaseURL: URL? = nil,
+        tier: DepthPro2ModelTier? = nil
     ) async throws -> URL {
         if isInstalling {
             throw ModelDownloaderError.installInProgress
@@ -493,11 +613,13 @@ actor ModelDownloader {
         isInstalling = true
         defer { isInstalling = false }
 
-        let manifest = ModelManifest.depthPro2
+        let resolvedTier = tier ?? activeTier
+        let manifest = ModelManifest.depthPro2(for: resolvedTier)
+        let resolvedTreeURL = treeURL ?? resolvedTier.huggingFaceTreeURL
         let stagedPackage = modelsRootDirectory
             .appendingPathComponent(manifest.packageDirectoryName, isDirectory: true)
         do {
-            guard let treeURL else {
+            guard let treeURL = resolvedTreeURL else {
                 throw ModelDownloaderError.invalidManifest("No Hugging Face tree URL is configured.")
             }
             try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
@@ -601,6 +723,8 @@ actor ModelDownloader {
             }
             let destination = try installPackage(at: stagedPackage, manifest: manifest)
             try? fileManager.removeItem(at: stagedPackage)
+            activeTier = resolvedTier
+            Self.persistSelection(resolvedTier, root: modelsRootDirectory)
             setState(.ready(compiledURL: destination))
             return destination
         } catch {
@@ -692,6 +816,10 @@ actor ModelDownloader {
 
             // --- Compile + install -------------------------------------------------
             let destination = try installPackage(at: packageURL, manifest: manifest)
+            if let tier = DepthPro2ModelTier.from(modelID: manifest.modelID) {
+                activeTier = tier
+                Self.persistSelection(tier, root: modelsRootDirectory)
+            }
             setState(.ready(compiledURL: destination))
             return destination
         } catch {
@@ -720,7 +848,8 @@ actor ModelDownloader {
             }
         }
 
-        let manifest = ModelManifest.depthPro2
+        let detectedTier = DepthPro2ModelTier.from(modelID: sourceURL.lastPathComponent) ?? activeTier
+        let manifest = ModelManifest.depthPro2(for: detectedTier)
         let temporaryDirectory = fileManager.temporaryDirectory
             .appendingPathComponent("CineGlassModelImport-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -769,6 +898,8 @@ actor ModelDownloader {
             }
 
             let destination = try installPackage(at: packageURL, manifest: manifest)
+            activeTier = detectedTier
+            Self.persistSelection(detectedTier, root: modelsRootDirectory)
             setState(.ready(compiledURL: destination))
             return destination
         } catch {
@@ -792,7 +923,26 @@ actor ModelDownloader {
             if fileManager.fileExists(atPath: stagedPackage.path) {
                 try fileManager.removeItem(at: stagedPackage)
             }
-            setState(.notInstalled)
+            _ = refreshActiveTierState()
+        } catch {
+            throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+        }
+    }
+
+    /// Removes every installed Depth Pro 2 package (S / B / L) and staged `.mlpackage` directories.
+    func deleteAllInstalledModels() throws {
+        do {
+            for tier in DepthPro2ModelTier.allCases {
+                let destination = compiledModelURL(for: tier)
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: destination)
+                }
+                let staged = modelsRootDirectory.appendingPathComponent(tier.packageDirectoryName, isDirectory: true)
+                if fileManager.fileExists(atPath: staged.path) {
+                    try fileManager.removeItem(at: staged)
+                }
+            }
+            _ = refreshActiveTierState()
         } catch {
             throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
         }

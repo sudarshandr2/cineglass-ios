@@ -39,6 +39,7 @@ struct ModelDownloadSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    tierSelectorCard
                     statusCard
                     messageBanners
                     primaryDownloadButton
@@ -85,8 +86,89 @@ struct ModelDownloadSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees about 51 MB. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
+            Text("Removes every installed Depth Pro 2 package (S / B / L) and frees their storage. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
         }
+    }
+
+    // MARK: - Package tier selector (S / B / L)
+
+    private var tierSelectorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("MODEL PACKAGE")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Text("TARGET \(installer.activeResolutionLabel)")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.88))
+            }
+            HStack(spacing: 8) {
+                ForEach(DepthPro2ModelTier.allCases) { tier in
+                    tierButton(tier)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cineGlassCard(cornerRadius: 24, tone: .canvas)
+    }
+
+    private func tierButton(_ tier: DepthPro2ModelTier) -> some View {
+        let isSelected = installer.selectedTier == tier
+        let isInstalled = installer.installedTiers.contains(tier)
+        let isRecommended = installer.recommendedTier == tier
+        return Button {
+            Task { await installer.selectTier(tier) }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 3) {
+                    Text(tier.shortName)
+                        .font(ThemeTokens.monoDigits(.footnote, weight: .heavy))
+                    if isInstalled {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2.weight(.bold))
+                            .accessibilityHidden(true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                Text(tier.packageSizeLabel)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text(isRecommended ? "RECOMMENDED" : tier.displayName)
+                    .font(ThemeTokens.monoDigits(.system(size: 9, weight: .bold)))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .opacity(0.86)
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+            .background(
+                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16),
+                        lineWidth: 1
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .disabled(installer.isBusy)
+        .opacity(installer.isBusy ? 0.6 : 1)
+        .accessibilityLabel("Depth Pro 2 \(tier.displayName), \(tier.packageSizeLabel)")
+        .accessibilityValue(
+            "\(isSelected ? "Selected" : "Not selected")\(isInstalled ? ", installed" : ", not installed")\(isRecommended ? ", recommended for this device" : "")"
+        )
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityHint("\(tier.summary) Runs at \(installer.resolutionLabel(for: tier)).")
     }
 
     // MARK: - Header
@@ -182,9 +264,10 @@ struct ModelDownloadSheet: View {
 
     private var metaChips: some View {
         HStack(spacing: 6) {
-            metaChip("51 MB")
+            metaChip(installer.selectedTier.packageSizeLabel)
             metaChip("Apple CoreML")
-            metaChip("res_854x480")
+            metaChip(installer.activeResolutionLabel)
+            metaChip(".all ANE+GPU")
         }
     }
 
@@ -230,16 +313,16 @@ struct ModelDownloadSheet: View {
                         .font(.body.weight(.bold))
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(primaryButtonTitle)
+                    Text(installer.primaryButtonTitle)
                         .font(.footnote.weight(.bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.68)
                     if !installer.isBusy {
-                        Text("1-tap · apple/DepthPro2-coreml · no mirror")
+                        Text("1-tap · apple/DepthPro2-coreml · \(installer.selectedTier.packageDirectoryName)")
                             .font(.caption2.weight(.medium))
                             .opacity(0.80)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                            .minimumScaleFactor(0.66)
                     }
                 }
                 Spacer(minLength: 0)
@@ -267,18 +350,8 @@ struct ModelDownloadSheet: View {
         .buttonStyle(CineGlassPressStyle())
         .disabled(installer.isBusy)
         .opacity(installer.isBusy ? 0.82 : 1)
-        .accessibilityLabel(primaryButtonTitle)
-        .accessibilityHint("Downloads depthpro2-s_w4.mlpackage from Hugging Face, verifies it, and compiles it for CoreML.")
-    }
-
-    private var primaryButtonTitle: String {
-        if installer.isBusy {
-            return installer.statusTitle.uppercased()
-        }
-        if installer.isReady {
-            return "Reinstall Depth Pro 2 (51 MB · Apple CoreML)"
-        }
-        return "Download Depth Pro 2 (51 MB · Apple CoreML)"
+        .accessibilityLabel(installer.primaryButtonTitle)
+        .accessibilityHint("Downloads \(installer.selectedTier.packageDirectoryName) from Hugging Face, verifies every file, and compiles it for CoreML with Neural Engine acceleration.")
     }
 
     // MARK: - Secondary options (Files import + custom mirror)
@@ -374,9 +447,9 @@ struct ModelDownloadSheet: View {
 
     private var customMirrorFields: some View {
         VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Archive URL (.zip)")
+            fieldLabel("Archive URL (.zip → \(installer.selectedTier.archiveFileName))")
             glassTextField(
-                placeholder: "https://…/depthpro2-s_w4.mlpackage.zip",
+                placeholder: "https://…/\(installer.selectedTier.archiveFileName)",
                 text: $installer.downloadURLString,
                 keyboard: .URL,
                 accessibilityLabel: "Model archive URL"

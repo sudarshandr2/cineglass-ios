@@ -66,6 +66,19 @@ final class AppState {
     /// Quick Film Lab look applied to captures (printer lights, halation, grain, fades, exposure offset).
     var filmLab = FilmLabSettings()
 
+    // MARK: Stage 9A capture modes & universal physical hardware
+
+    /// Four capture & processing modes (Process Zero / Native Film / ProRAW Max / Apple Max).
+    var captureMode: CaptureProcessingMode = .nativeFilm
+    /// Requested resolution class for the next capture (`12MP` / `24MP` / `48MP`), filtered per
+    /// mode + active physical lens.
+    var selectedResolution: CaptureProcessingMode.Resolution = .mp12
+    /// Physical rear camera lenses discovered on this iPhone (or the reference iPhone 17 Pro Max
+    /// catalog while no camera is available, e.g. on the Simulator).
+    var physicalLenses: [PhysicalLensDescriptor] = []
+    /// Physical lens currently bound to the capture session.
+    var activePhysicalLensID: String?
+
     @ObservationIgnored private var hasStarted = false
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var histogramTask: Task<Void, Never>?
@@ -116,6 +129,14 @@ final class AppState {
         self.geometry = initialGeometry
         self.mapping = initialMapping
         self.telemetry = initialTelemetry
+        let reference = Self.referencePhysicalLenses()
+        self.physicalLenses = reference
+        self.activePhysicalLensID = HardwareLensCatalog.preferredDefaultLens(in: reference)?.id
+        self.selectedResolution = CaptureProcessingMode.nativeFilm.defaultResolution(
+            supported: reference.first?.photoResolutions ?? [],
+            supportsBayerRAW: true,
+            supportsAppleProRAW: true
+        ) ?? .mp12
     }
 
     // MARK: - Lifecycle
@@ -131,22 +152,27 @@ final class AppState {
             try await camera.prepareAndStart()
             isCameraAvailable = true
             cameraError = nil
-            if let liveGeometry = await camera.currentGeometry() {
-                geometry = liveGeometry
+            await refreshCameraHardwareSnapshot()
+            if physicalLenses.isEmpty {
+                installReferencePhysicalLenses()
             }
             await camera.setVideoRotationAngle(videoRotationAngle)
             await camera.setFlashMode(flashMode)
+            syncResolutionForCaptureMode()
             if let lens = selectedLens {
-                mapping = FocalLengthMapper(geometry: geometry)
-                    .map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+                mapping = previewMapping(for: lens.equivalentFocalLength35mm)
                 _ = try? await camera.selectLens(lens, autoZoom: true)
             }
+            let resolved = await camera.setCaptureMode(captureMode, resolution: selectedResolution)
+            if let resolved { selectedResolution = resolved }
+            await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
             startTelemetryPolling()
             startLiveHistogram()
         } catch {
             isCameraAvailable = false
             cameraError = (error as? CameraError) ?? .cameraUnavailable
+            installReferencePhysicalLenses()
             telemetry = simulatedTelemetry()
             liveHistogramBins = LiveHistogramMath.placeholderBins()
         }
@@ -203,6 +229,259 @@ final class AppState {
         guard pipelineMode != mode else { return }
         pipelineMode = mode
         haptics.play(.manualTick)
+    }
+
+    // MARK: - Stage 9A capture modes, resolutions & physical lenses
+
+    /// Reference iPhone 17 Pro Max physical catalog used on Simulator / before discovery completes:
+    /// 48MP Ultra Wide 13mm, 48MP Fusion Main 24mm (+ 28/35/48mm crops), 48MP Telephoto 100mm (+ 200mm).
+    static func referencePhysicalLenses() -> [PhysicalLensDescriptor] {
+        let capabilities = PhysicalLensCapabilities(
+            supportsCustomExposure: true,
+            supportsCustomWhiteBalance: true,
+            supportsLockedFocus: true,
+            supportsBayerRAW: true,
+            supportsAppleProRAW: true,
+            supportsDepthData: true
+        )
+        let resolutions = [
+            PhotoDimensions(width: 8064, height: 6048),
+            PhotoDimensions(width: 5712, height: 4284),
+            PhotoDimensions(width: 4032, height: 3024)
+        ]
+        return [
+            HardwareLensCatalog.makeDescriptor(
+                id: "reference-17pro-ultrawide",
+                kind: .ultraWide,
+                nativeFocalLength35mm: 13,
+                supportedMaxPhotoDimensions: resolutions,
+                capabilities: capabilities
+            ),
+            HardwareLensCatalog.makeDescriptor(
+                id: "reference-17pro-main",
+                kind: .wide,
+                nativeFocalLength35mm: 24,
+                supportedMaxPhotoDimensions: resolutions,
+                capabilities: capabilities
+            ),
+            HardwareLensCatalog.makeDescriptor(
+                id: "reference-17pro-telephoto",
+                kind: .telephoto,
+                nativeFocalLength35mm: 100,
+                supportedMaxPhotoDimensions: resolutions,
+                capabilities: capabilities
+            )
+        ]
+    }
+
+    private func installReferencePhysicalLenses() {
+        physicalLenses = Self.referencePhysicalLenses()
+        activePhysicalLensID = HardwareLensCatalog.preferredDefaultLens(in: physicalLenses)?.id
+        syncResolutionForCaptureMode()
+    }
+
+    /// The physical lens currently bound to the capture session (or the selected reference lens).
+    var activePhysicalLens: PhysicalLensDescriptor? {
+        if let activePhysicalLensID, let match = physicalLenses.first(where: { $0.id == activePhysicalLensID }) {
+            return match
+        }
+        return physicalLenses.first
+    }
+
+    private var currentSupportedDimensions: [PhotoDimensions] {
+        if let lens = activePhysicalLens, !lens.photoResolutions.isEmpty {
+            return lens.photoResolutions
+        }
+        return [PhotoDimensions(width: 4032, height: 3024)]
+    }
+
+    private var currentSupportsBayerRAW: Bool {
+        activePhysicalLens?.capabilities.supportsBayerRAW ?? telemetry.rawAvailable
+    }
+
+    private var currentSupportsAppleProRAW: Bool {
+        activePhysicalLens?.capabilities.supportsAppleProRAW ?? telemetry.rawAvailable
+    }
+
+    /// Resolution classes offered by the current capture mode on the active physical lens.
+    var availableResolutionsForCaptureMode: [CaptureProcessingMode.Resolution] {
+        captureMode.availableResolutions(
+            supported: currentSupportedDimensions,
+            supportsBayerRAW: currentSupportsBayerRAW,
+            supportsAppleProRAW: currentSupportsAppleProRAW
+        )
+    }
+
+    /// Resolution class that will actually be requested by the next capture.
+    var effectiveCaptureResolution: CaptureProcessingMode.Resolution {
+        let available = availableResolutionsForCaptureMode
+        if available.contains(selectedResolution) {
+            return selectedResolution
+        }
+        if let fallback = captureMode.fallbackResolution(
+            for: selectedResolution,
+            supported: currentSupportedDimensions,
+            supportsBayerRAW: currentSupportsBayerRAW,
+            supportsAppleProRAW: currentSupportsAppleProRAW
+        ), available.contains(fallback) {
+            return fallback
+        }
+        return available.last ?? selectedResolution
+    }
+
+    var effectiveCaptureResolutionLabel: String {
+        effectiveCaptureResolution.label
+    }
+
+    /// Compact descriptor of the active hardware lens + zoom for the temporary Stage 9A bar.
+    var activePhysicalLensSummary: String {
+        guard let lens = activePhysicalLens else { return "No lens" }
+        let zoom = telemetry.zoomFactor > 0 ? telemetry.zoomFactor : 1.0
+        let focal = lens.nativeFocalLength35mm * zoom
+        let focalLabel = "\(Int(focal.rounded()))mm"
+        return zoom > 1.05 ? "\(lens.kind.displayName) · \(focalLabel) @ \(zoom.formatted(.number.precision(.fractionLength(2)).grouping(.never)))×" : "\(lens.kind.displayName) · \(focalLabel)"
+    }
+
+    /// Pulls the latest physical geometry, focal mapping, lens catalog, and active lens from the actor.
+    private func refreshCameraHardwareSnapshot() async {
+        if let liveGeometry = await camera.currentGeometry() {
+            geometry = liveGeometry
+        }
+        if let liveMapping = await camera.currentMapping() {
+            mapping = liveMapping
+        }
+        let liveCatalog = await camera.physicalLensCatalog()
+        if !liveCatalog.isEmpty {
+            physicalLenses = liveCatalog
+        }
+        if let activeID = await camera.activePhysicalLens()?.id {
+            activePhysicalLensID = activeID
+        }
+    }
+
+    /// Focal mapping preview for a target focal using the best physical lens match (works before
+    /// the actor replies and on Simulator with the reference catalog).
+    private func previewMapping(for targetFocalLength35mm: Double) -> FocalMappingResult {
+        if let match = HardwareLensCatalog.bestMatch(targetFocalLength35mm: targetFocalLength35mm, in: physicalLenses),
+           let lens = physicalLenses.first(where: { $0.id == match.lensID }) {
+            let physical = HardwareCameraGeometry(
+                wideFocalLength35mm: lens.nativeFocalLength35mm,
+                wideSwitchOverZoomFactor: 1.0,
+                minZoomFactor: 1.0,
+                maxOpticalZoomFactor: lens.cleanZoomLimit,
+                maxZoomFactor: max(lens.cleanZoomLimit, match.zoomFactor)
+            )
+            return FocalLengthMapper(geometry: physical).map(targetFocalLength35mm: targetFocalLength35mm)
+        }
+        return FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: targetFocalLength35mm)
+    }
+
+    /// Keeps `selectedResolution` valid for the active mode + physical lens after mode/lens changes.
+    private func syncResolutionForCaptureMode() {
+        let available = availableResolutionsForCaptureMode
+        if available.contains(selectedResolution) {
+            return
+        }
+        if let fallback = captureMode.fallbackResolution(
+            for: selectedResolution,
+            supported: currentSupportedDimensions,
+            supportsBayerRAW: currentSupportsBayerRAW,
+            supportsAppleProRAW: currentSupportsAppleProRAW
+        ), available.contains(fallback) {
+            selectedResolution = fallback
+            return
+        }
+        if let defaultResolution = captureMode.defaultResolution(
+            supported: currentSupportedDimensions,
+            supportsBayerRAW: currentSupportsBayerRAW,
+            supportsAppleProRAW: currentSupportsAppleProRAW
+        ) {
+            selectedResolution = defaultResolution
+        }
+    }
+
+    /// Switches between Process Zero, Native Film, ProRAW Max, and Apple Max.
+    func setCaptureMode(_ mode: CaptureProcessingMode) {
+        guard captureMode != mode else { return }
+        captureMode = mode
+        haptics.play(.manualTick)
+        syncResolutionForCaptureMode()
+        // ProRAW Max / Apple Max default to the highest resolution the lens supports.
+        switch mode {
+        case .appleProRAW, .appleMaxProcessed:
+            if let highest = availableResolutionsForCaptureMode.last {
+                selectedResolution = highest
+            }
+        case .processZero:
+            selectedResolution = .mp12
+        case .nativeFilm:
+            if !availableResolutionsForCaptureMode.contains(selectedResolution),
+               let fallback = captureMode.defaultResolution(
+                   supported: currentSupportedDimensions,
+                   supportsBayerRAW: currentSupportsBayerRAW,
+                   supportsAppleProRAW: currentSupportsAppleProRAW
+               ) {
+                selectedResolution = fallback
+            }
+        }
+        showPhotoSaveNotice("\(mode.displayName) · \(effectiveCaptureResolutionLabel)")
+        let resolution = selectedResolution
+        Task {
+            let resolved = await camera.setCaptureMode(mode, resolution: resolution)
+            if let resolved { selectedResolution = resolved }
+            await refreshCameraHardwareSnapshot()
+        }
+    }
+
+    /// Selects a dynamic resolution class (`12MP` / `24MP` / `48MP`) for the active mode.
+    func setCaptureResolution(_ resolution: CaptureProcessingMode.Resolution) {
+        guard availableResolutionsForCaptureMode.contains(resolution) else { return }
+        guard selectedResolution != resolution else { return }
+        selectedResolution = resolution
+        haptics.play(.manualTick)
+        showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
+        let mode = captureMode
+        Task {
+            _ = await camera.setCaptureMode(mode, resolution: resolution)
+            await refreshCameraHardwareSnapshot()
+        }
+    }
+
+    /// Directly picks any discovered physical lens (13 / 24 / 100mm …) and optional optical crop
+    /// stop (28 / 35 / 48 / 200mm …), independent of the mounted Cinema Glass profile.
+    func selectPhysicalLens(_ descriptorID: String, cropFocalLength35mm: Double? = nil) {
+        guard let descriptor = physicalLenses.first(where: { $0.id == descriptorID }) else { return }
+        let stop: OpticalCropStop
+        if let cropFocalLength35mm,
+           let nearest = descriptor.opticalCropStops.min(by: {
+               abs($0.focalLength35mm - cropFocalLength35mm) < abs($1.focalLength35mm - cropFocalLength35mm)
+           }) {
+            stop = nearest
+        } else {
+            stop = descriptor.nativeCropStop
+        }
+        controlState.targetFocalLength35mm = stop.focalLength35mm
+        controlState.isFocalLengthManual = false
+        activePhysicalLensID = descriptorID
+        haptics.play(.lensDetent)
+        showAutoZoomToast(focalLength35mm: stop.focalLength35mm, lensName: descriptor.kind.displayName)
+
+        guard isCameraAvailable else {
+            mapping = previewMapping(for: stop.focalLength35mm)
+            syncResolutionForCaptureMode()
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.selectPhysicalLens(descriptorID, cropFocalLength35mm: stop.focalLength35mm)
+                cameraError = nil
+                await refreshCameraHardwareSnapshot()
+                syncResolutionForCaptureMode()
+            } catch {
+                handle(error)
+            }
+        }
     }
 
     // MARK: - Derived display state
@@ -263,7 +542,11 @@ final class AppState {
         controlState.isApertureManual = false
         controlState.isFocalLengthManual = false
         controlState.targetFocalLength35mm = lens.equivalentFocalLength35mm
-        mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+        // Automatically route the virtual glass to the best physical lens + clean zoom factor.
+        mapping = previewMapping(for: lens.equivalentFocalLength35mm)
+        if let match = HardwareLensCatalog.bestMatch(targetFocalLength35mm: lens.equivalentFocalLength35mm, in: physicalLenses) {
+            activePhysicalLensID = match.lensID
+        }
         if activePanel != .lensAperture, activePanel != .optics {
             activePanel = nil
         }
@@ -277,6 +560,7 @@ final class AppState {
         lensSwitchGeneration += 1
         let generation = lensSwitchGeneration
         guard isCameraAvailable else {
+            syncResolutionForCaptureMode()
             telemetry = simulatedTelemetry()
             return
         }
@@ -286,6 +570,8 @@ final class AppState {
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = result
                 cameraError = nil
+                await refreshCameraHardwareSnapshot()
+                syncResolutionForCaptureMode()
             } catch {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
@@ -311,7 +597,10 @@ final class AppState {
 
     func setManualFocalLength(_ focalLength35mm: Double) {
         let clamped = controlState.setManualFocal(focalLength35mm)
-        mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: clamped)
+        mapping = previewMapping(for: clamped)
+        if let match = HardwareLensCatalog.bestMatch(targetFocalLength35mm: clamped, in: physicalLenses) {
+            activePhysicalLensID = match.lensID
+        }
 
         guard isCameraAvailable else {
             telemetry = simulatedTelemetry()
@@ -321,6 +610,7 @@ final class AppState {
             do {
                 telemetry = try await camera.setManualFocalLength(clamped)
                 cameraError = nil
+                await refreshCameraHardwareSnapshot()
             } catch {
                 handle(error)
             }
@@ -333,7 +623,7 @@ final class AppState {
             telemetry = simulatedTelemetry()
             return
         }
-        mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+        mapping = previewMapping(for: lens.equivalentFocalLength35mm)
 
         lensSwitchGeneration += 1
         let generation = lensSwitchGeneration
@@ -347,6 +637,7 @@ final class AppState {
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = result
                 cameraError = nil
+                await refreshCameraHardwareSnapshot()
             } catch {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
@@ -760,12 +1051,13 @@ final class AppState {
         guard let lens = selectedLens else { return }
         controlState.resetAllToAuto(for: lens)
         activePanel = nil
-        mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
+        mapping = previewMapping(for: lens.equivalentFocalLength35mm)
 
         lensSwitchGeneration += 1
         let generation = lensSwitchGeneration
         haptics.play(.resetAuto)
         guard isCameraAvailable else {
+            syncResolutionForCaptureMode()
             telemetry = simulatedTelemetry()
             return
         }
@@ -779,6 +1071,8 @@ final class AppState {
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = snapshot
                 cameraError = nil
+                await refreshCameraHardwareSnapshot()
+                syncResolutionForCaptureMode()
             } catch {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
@@ -955,20 +1249,138 @@ final class AppState {
             return
         }
         isCapturing = true
+        let mode = captureMode
+        let resolution = effectiveCaptureResolution
         Task {
             defer { isCapturing = false }
             do {
-                let payload = try await camera.capturePhoto(state: controlState, rawEnabled: isRAWEnabled)
+                let payload = try await camera.capturePhoto(state: controlState, mode: mode, resolution: resolution)
                 cameraError = nil
-                if pipelineMode == .filmOnly {
-                    await renderAndSaveFilmV2(payload: payload)
-                } else {
-                    await renderAndSaveMaster(payload: payload)
+                switch mode {
+                case .processZero:
+                    await captureProcessZero(payload: payload)
+                case .nativeFilm:
+                    if pipelineMode == .filmOnly {
+                        await renderAndSaveFilmV2(payload: payload)
+                    } else {
+                        await renderAndSaveMaster(payload: payload)
+                    }
+                case .appleProRAW, .appleMaxProcessed:
+                    await saveDirectAppleCapture(payload: payload, mode: mode)
                 }
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
             }
+        }
+    }
+
+    /// Process Zero (Halide-style pure linear RAW): untouched 12-bit Bayer DNG + linear developed
+    /// Process Zero HEIF are saved paired to Photos and persisted to the Darkroom session store.
+    private func captureProcessZero(payload: CapturedFramePayload) async {
+        guard let pipeline = ProcessZeroPipeline.shared else {
+            lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
+            lastThumbnailData = payload.heifData ?? payload.rawDNGData
+            await persistCaptureSession(payload: payload, depthMap: nil)
+            showPhotoSaveNotice("Process Zero Metal engine unavailable · saving RAW capture.")
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: payload.rawDNGData,
+                rawIsPrimary: payload.heifData == nil,
+                missingDataNotice: "Process Zero capture contained no image data."
+            )
+            return
+        }
+        let render: ProcessZeroRenderOutput
+        do {
+            render = try await pipeline.render(payload: payload)
+        } catch {
+            lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
+            lastThumbnailData = payload.heifData ?? payload.rawDNGData
+            await persistCaptureSession(payload: payload, depthMap: nil)
+            showPhotoSaveNotice("Process Zero render failed · RAW capture saved.")
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: payload.rawDNGData,
+                rawIsPrimary: payload.heifData == nil,
+                missingDataNotice: "Process Zero capture contained no image data."
+            )
+            return
+        }
+        lastCapture = CaptureSummary(payload: payload, processZero: render)
+        lastThumbnailData = render.encodedData ?? payload.heifData
+        await persistCaptureSession(payload: payload, depthMap: nil)
+        await saveCaptureToPhotos(
+            encodedData: render.encodedData ?? payload.heifData,
+            rawDNGData: payload.rawDNGData,
+            rawIsPrimary: render.encodedData == nil && payload.heifData == nil,
+            missingDataNotice: "Process Zero rendered, but export encoding failed."
+        )
+    }
+
+    /// Apple ProRAW Max / Apple Max Processed: saves Apple's own untouched DNG (up to 48MP) or
+    /// processed 10-bit HEIF/JPEG directly to Photos and persists the session for the Darkroom.
+    private func saveDirectAppleCapture(payload: CapturedFramePayload, mode: CaptureProcessingMode) async {
+        lastCapture = CaptureSummary(payload: payload, directMode: mode)
+        switch mode {
+        case .appleProRAW:
+            lastThumbnailData = payload.heifData ?? payload.rawDNGData
+            await persistCaptureSession(payload: payload, depthMap: nil)
+            let hasRAW = payload.rawDNGData?.isEmpty == false
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: payload.rawDNGData,
+                rawIsPrimary: hasRAW,
+                missingDataNotice: "ProRAW capture contained no image data."
+            )
+        case .appleMaxProcessed:
+            lastThumbnailData = payload.heifData
+            await persistCaptureSession(payload: payload, depthMap: nil)
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: nil,
+                rawIsPrimary: false,
+                missingDataNotice: "Apple capture returned no processed image data."
+            )
+        case .processZero, .nativeFilm:
+            break
+        }
+    }
+
+    /// Saves encoded render bytes (and optional untouched RAW DNG) through PhotoKit and maps
+    /// `PhotoKitSaveError` onto the published notice + `photoSaveStatus`.
+    private func saveCaptureToPhotos(
+        encodedData: Data?,
+        rawDNGData: Data?,
+        rawIsPrimary: Bool,
+        missingDataNotice: String
+    ) async {
+        let hasEncoded = encodedData?.isEmpty == false
+        let hasRaw = rawDNGData?.isEmpty == false
+        guard hasEncoded || hasRaw else {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice(missingDataNotice)
+            return
+        }
+        do {
+            try await photoSaver.save(
+                encodedData: hasEncoded ? encodedData : nil,
+                rawDNGData: hasRaw ? rawDNGData : nil,
+                rawIsPrimary: rawIsPrimary && hasRaw
+            )
+            lastCapture?.photoSaveStatus = .saved
+        } catch let error as PhotoKitSaveError {
+            switch error {
+            case .permissionDenied:
+                lastCapture?.photoSaveStatus = .permissionDenied
+                showPhotoSaveNotice("Photos access denied · render kept in CineGlass.")
+            case .encodingFailed, .saveFailed:
+                lastCapture?.photoSaveStatus = .failed
+                showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
+            }
+        } catch {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
         }
     }
 
@@ -1025,63 +1437,77 @@ final class AppState {
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
         lastThumbnailData = result.encodedData ?? payload.heifData
         await persistCaptureSession(payload: payload, depthMap: result.depthMap)
-        guard let encodedData = result.encodedData else {
-            lastCapture?.photoSaveStatus = .failed
-            showPhotoSaveNotice("Optical + film render finished, but export encoding failed.")
-            return
-        }
-        do {
-            try await photoSaver.save(encodedData: encodedData)
-            lastCapture?.photoSaveStatus = .saved
-        } catch let error as PhotoKitSaveError {
-            switch error {
-            case .permissionDenied:
-                lastCapture?.photoSaveStatus = .permissionDenied
-                showPhotoSaveNotice("Photos access denied · render kept in CineGlass.")
-            case .encodingFailed, .saveFailed:
-                lastCapture?.photoSaveStatus = .failed
-                showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
-            }
-        } catch {
-            lastCapture?.photoSaveStatus = .failed
-            showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
-        }
+        await saveCaptureToPhotos(
+            encodedData: result.encodedData,
+            rawDNGData: payload.rawDNGData,
+            rawIsPrimary: false,
+            missingDataNotice: "Optical + film render finished, but export encoding failed."
+        )
     }
 
     /// Persists the capture into the non-destructive Darkroom session store (RAW DNG / companion
     /// HEIF, cached `MetricDepthMap`, rendered preview, and active lens / film parameters) so the
-    /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` ready for retroactive
-    /// lens swapping and tap-to-focus. Best-effort: failures never affect the Photos save.
+    /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` and the Darkroom library
+    /// (`1 OF 25`, …) immediately lists the new session.
+    ///
+    /// If the first attempt fails (e.g. an over-sized / malformed preview payload), retries once
+    /// with only the RAW / companion source bytes so every capture is still listed.
     private func persistCaptureSession(payload: CapturedFramePayload, depthMap: MetricDepthMap?) async {
-        guard let lens = selectedLens, let stock = selectedFilmStockProfile else { return }
+        let lensID = selectedLens?.id ?? payload.metadata.lensID
+        let stockID = selectedFilmStockProfile?.id ?? selectedFilmStock.rawValue
+        let overrides = filmTimingOverrides()
+        let focusMeters = controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil
         do {
             let record = try await sessionStore.saveCaptureSession(
                 payload: payload,
                 depthMap: depthMap,
                 previewJPEGData: lastThumbnailData,
-                lensId: lens.id,
+                lensId: lensID,
                 aperture: controlState.aperture,
                 focusPoint: nil,
-                focusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
-                filmStockId: stock.id,
-                labTimingOverrides: filmTimingOverrides(),
+                focusDistanceMeters: focusMeters,
+                filmStockId: stockID,
+                labTimingOverrides: overrides,
                 pipelineMode: pipelineMode
             )
             lastCaptureSessionId = record.id
         } catch {
-            // Session caching is best-effort; the capture is still rendered and saved to Photos.
+            do {
+                let record = try await sessionStore.saveCaptureSession(
+                    payload: payload,
+                    depthMap: nil,
+                    previewJPEGData: nil,
+                    lensId: lensID,
+                    aperture: controlState.aperture,
+                    focusPoint: nil,
+                    focusDistanceMeters: focusMeters,
+                    filmStockId: stockID,
+                    labTimingOverrides: overrides,
+                    pipelineMode: pipelineMode
+                )
+                lastCaptureSessionId = record.id
+            } catch {
+                // Session caching is best-effort; the capture is still rendered and saved to Photos.
+            }
         }
     }
 
     /// Runs the 15-step Film V2 Metal pipeline off-MainActor, publishes the rendered preview and
-    /// summary, then saves the rendered HEIC/JPEG + custom EXIF through PhotoKit. A Film V2 or
-    /// Photos failure never drops the captured preview.
+    /// summary, persists the session (always, including render-failure paths), then saves the
+    /// rendered HEIC/JPEG + untouched RAW DNG + custom EXIF through PhotoKit. A Film V2 or Photos
+    /// failure never drops the captured preview.
     private func renderAndSaveFilmV2(payload: CapturedFramePayload) async {
         guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
             await persistCaptureSession(payload: payload, depthMap: nil)
             showPhotoSaveNotice("Film V2 Metal engine unavailable · showing RAW preview.")
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: payload.rawDNGData,
+                rawIsPrimary: false,
+                missingDataNotice: "Film V2 engine unavailable and the capture contained no image data."
+            )
             return
         }
         let overrides = filmTimingOverrides()
@@ -1091,35 +1517,26 @@ final class AppState {
         } catch {
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
+            await persistCaptureSession(payload: payload, depthMap: nil)
             showPhotoSaveNotice("Film V2 render failed · showing RAW preview.")
+            await saveCaptureToPhotos(
+                encodedData: payload.heifData,
+                rawDNGData: payload.rawDNGData,
+                rawIsPrimary: false,
+                missingDataNotice: "Film V2 render failed and the capture contained no image data."
+            )
             return
         }
 
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
         lastThumbnailData = render.encodedData ?? payload.heifData
         await persistCaptureSession(payload: payload, depthMap: nil)
-        guard let encodedData = render.encodedData else {
-            lastCapture?.photoSaveStatus = .failed
-            showPhotoSaveNotice("Film V2 rendered, but export encoding failed.")
-            return
-        }
-
-        do {
-            try await photoSaver.save(encodedData: encodedData)
-            lastCapture?.photoSaveStatus = .saved
-        } catch let error as PhotoKitSaveError {
-            switch error {
-            case .permissionDenied:
-                lastCapture?.photoSaveStatus = .permissionDenied
-                showPhotoSaveNotice("Photos access denied · film render kept in CineGlass.")
-            case .encodingFailed, .saveFailed:
-                lastCapture?.photoSaveStatus = .failed
-                showPhotoSaveNotice("Couldn't save to Photos · film render kept in CineGlass.")
-            }
-        } catch {
-            lastCapture?.photoSaveStatus = .failed
-            showPhotoSaveNotice("Couldn't save to Photos · film render kept in CineGlass.")
-        }
+        await saveCaptureToPhotos(
+            encodedData: render.encodedData,
+            rawDNGData: payload.rawDNGData,
+            rawIsPrimary: false,
+            missingDataNotice: "Film V2 rendered, but export encoding failed."
+        )
     }
 
     private func showPhotoSaveNotice(_ message: String) {

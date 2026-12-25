@@ -321,7 +321,13 @@ kernel void distortionWarpKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Optical-only export: linear -> sRGB OETF (mirrors ref_optical_23._srgb_oetf)
+// Optical-only export: scene-linear -> soft filmic shoulder -> sRGB OETF.
+//
+// Stage 9A P0 fix: values inside [0, 0.8] use the exact sRGB OETF (so mid-gray 0.18 maps
+// 1:1 to display 0.46), while speculars and HDR spikes above 0.8 roll off through a
+// C1-continuous rational shoulder that approaches 1.0 asymptotically. Non-finite samples
+// (+Inf -> white, NaN / -Inf -> black) are neutralised before encoding so a stray NaN can
+// never wrap around into magenta/yellow bands.
 // ---------------------------------------------------------------------------
 
 static inline float finishSrgbOETF(float value) {
@@ -330,6 +336,22 @@ static inline float finishSrgbOETF(float value) {
         return 12.92f * x;
     }
     return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
+}
+
+static inline float finishExportShoulder(float value) {
+    if (!isfinite(value)) {
+        return value > 0.0f ? 1.0f : 0.0f;
+    }
+    float x = max(value, 0.0f);
+    const float shoulderStart = 0.80f;
+    if (x <= shoulderStart) {
+        return x;
+    }
+    const float span = 1.0f - shoulderStart;
+    float over = x - shoulderStart;
+    // Rational shoulder: value & slope match the linear segment at shoulderStart and the
+    // curve approaches 1.0 as over -> infinity (1.0 -> 0.90, 2.0 -> 0.97, 8.0 -> 0.996).
+    return shoulderStart + span * (over / (over + span));
 }
 
 kernel void opticalSrgbExportKernel(
@@ -342,10 +364,15 @@ kernel void opticalSrgbExportKernel(
         return;
     }
     float3 linear = linearTexture.read(gid).rgb;
+    float3 shouldered = float3(
+        finishExportShoulder(linear.x),
+        finishExportShoulder(linear.y),
+        finishExportShoulder(linear.z)
+    );
     float3 encoded = float3(
-        finishSrgbOETF(linear.x),
-        finishSrgbOETF(linear.y),
-        finishSrgbOETF(linear.z)
+        finishSrgbOETF(shouldered.x),
+        finishSrgbOETF(shouldered.y),
+        finishSrgbOETF(shouldered.z)
     );
     displayTexture.write(float4(encoded, 1.0f), gid);
 }

@@ -1672,11 +1672,21 @@ actor FilmPipeline {
         output.reserveCapacity(pixelCount * 3)
         for index in 0..<pixelCount {
             let offset = index * 4
-            output.append(Float(Float16(bitPattern: halfBits[offset])))
-            output.append(Float(Float16(bitPattern: halfBits[offset + 1])))
-            output.append(Float(Float16(bitPattern: halfBits[offset + 2])))
+            // Stage 9A P0: display-encoded sRGB is a finite [0, 1] signal. Unpack IEEE-754 binary16
+            // with `Float16(bitPattern:)` and sanitize before any CGImage / HEIC encoding.
+            output.append(Self.sanitizedDisplayValue(Float(Float16(bitPattern: halfBits[offset]))))
+            output.append(Self.sanitizedDisplayValue(Float(Float16(bitPattern: halfBits[offset + 1]))))
+            output.append(Self.sanitizedDisplayValue(Float(Float16(bitPattern: halfBits[offset + 2]))))
         }
         return output
+    }
+
+    /// Clamps an unpacked display-encoded half-float sample to a finite `[0, 1]` value.
+    static func sanitizedDisplayValue(_ value: Float) -> Float {
+        guard value.isFinite else {
+            return value > 0 ? 1.0 : 0.0
+        }
+        return min(max(value, 0.0), 1.0)
     }
 
     private static func readUInt32Buffer(_ buffer: MTLBuffer, count: Int) -> [UInt32] {

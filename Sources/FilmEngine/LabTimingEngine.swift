@@ -53,6 +53,10 @@ enum LabTimingEngine {
     static let printerLightMin: Float = 0
     static let printerLightMax: Float = 50
     static let printerLightNeutral: Float = 25
+    /// Stage 9A physical safety bound for the negative exposure shift (`-2.5 ... +2.5 EV`).
+    /// Auto timing and manual Film Lab overrides are both clamped to this range so dark or bright
+    /// scenes (or stale persisted overrides) can never push the negative six stops into pure white.
+    static let negativeExposureEVRange: ClosedRange<Float> = -2.5...2.5
 
     // MARK: Resolved timing
 
@@ -100,7 +104,14 @@ enum LabTimingEngine {
         let lift = timing.specularBoostStops
             * min(1.0, 4.0 * Double(analysis.specularFraction) + 2.0 * Double(analysis.backlightFraction))
         let pull = timing.highKeyPullStops * min(1.0, 2.0 * Double(analysis.highKeyFraction))
-        return Float(clampDouble(-timing.keyWeight * key + lift - pull, -2.0, 2.0))
+        let raw = -timing.keyWeight * key + lift - pull
+        return clampNegativeExposureEV(Float(raw))
+    }
+
+    /// Clamps any requested negative exposure shift to the realistic physical bounds.
+    static func clampNegativeExposureEV(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return clampFloat(value, negativeExposureEVRange.lowerBound, negativeExposureEVRange.upperBound)
     }
 
     /// Resolves manual overrides against the automatic timing derived from Light Analysis.
@@ -110,7 +121,7 @@ enum LabTimingEngine {
         overrides: LabTimingOverrides
     ) -> Resolved {
         let autoEV = computeAutoExposureOffset(analysis: analysis, timing: stock.timing)
-        let negativeEV = overrides.negativeExposureEV ?? autoEV
+        let negativeEV = clampNegativeExposureEV(overrides.negativeExposureEV ?? autoEV)
         let contrast = overrides.printContrast ?? Float(stock.timing.printContrast)
         let saturation = overrides.saturation ?? Float(stock.timing.printSaturation)
         let sceneXY = resolveIlluminantXY(overrides: overrides, analysis: analysis)

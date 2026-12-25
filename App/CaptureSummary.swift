@@ -207,6 +207,76 @@ struct CaptureSummary: Sendable, Equatable {
         self.pipelineTag = "FilmV2"
     }
 
+    /// Stage 9A Process Zero capture: untouched Bayer DNG + pure linear Process Zero HEIF.
+    init(payload: CapturedFramePayload, processZero: ProcessZeroRenderOutput) {
+        self.rawByteCount = payload.rawByteCount
+        self.heifByteCount = processZero.encodedData?.count ?? payload.heifByteCount
+        self.depthByteCount = payload.depthMapData?.count ?? 0
+        self.hasRaw = payload.hasRaw
+        self.hasDepth = payload.hasDepth
+        self.lensEngraving = payload.metadata.lensEngraving
+        self.focalLength35mm = payload.exifFocalLength35mm
+        self.hardwareZoomFactor = payload.metadata.hardwareZoomFactor
+        self.aperture = payload.metadata.aperture
+        self.shutterSeconds = payload.metadata.shutterSeconds
+        self.iso = payload.metadata.iso
+        self.ev100 = payload.ev100
+        self.focusMode = payload.metadata.focusMode
+        self.focusDistanceMeters = payload.metadata.focusDistanceMeters
+        self.whiteBalanceKelvin = payload.metadata.whiteBalanceKelvin
+        self.pixelWidth = processZero.width
+        self.pixelHeight = processZero.height
+        self.timestamp = payload.timestamp
+        self.filmStockID = "process_zero"
+        self.filmStockName = "Process Zero"
+        self.filmStockBadge = "P0"
+        self.printStockName = "Linear"
+        self.printCurveLabel = nil
+        self.renderMilliseconds = processZero.renderMilliseconds
+        self.printerLightsRGB = [25.0, 25.0, 25.0]
+        self.photoSaveStatus = .saving
+        self.opticalMilliseconds = nil
+        self.filmMilliseconds = nil
+        self.depthSourceLabel = nil
+        self.opticalLayerCount = nil
+        self.pipelineTag = CaptureProcessingMode.processZero.pipelineTag
+    }
+
+    /// Stage 9A direct Apple capture (untouched ProRAW Max DNG or Apple Max HEIF/JPEG).
+    init(payload: CapturedFramePayload, directMode mode: CaptureProcessingMode) {
+        self.rawByteCount = payload.rawByteCount
+        self.heifByteCount = payload.heifByteCount
+        self.depthByteCount = payload.depthMapData?.count ?? 0
+        self.hasRaw = payload.hasRaw
+        self.hasDepth = payload.hasDepth
+        self.lensEngraving = payload.metadata.lensEngraving
+        self.focalLength35mm = payload.exifFocalLength35mm
+        self.hardwareZoomFactor = payload.metadata.hardwareZoomFactor
+        self.aperture = payload.metadata.aperture
+        self.shutterSeconds = payload.metadata.shutterSeconds
+        self.iso = payload.metadata.iso
+        self.ev100 = payload.ev100
+        self.focusMode = payload.metadata.focusMode
+        self.focusDistanceMeters = payload.metadata.focusDistanceMeters
+        self.whiteBalanceKelvin = payload.metadata.whiteBalanceKelvin
+        self.pixelWidth = payload.pixelWidth
+        self.pixelHeight = payload.pixelHeight
+        self.timestamp = payload.timestamp
+        self.filmStockID = nil
+        self.filmStockName = mode.displayName
+        self.filmStockBadge = mode == .appleProRAW ? "PRORAW" : "APPLE"
+        self.printStockName = nil
+        self.printCurveLabel = nil
+        self.renderMilliseconds = nil
+        self.printerLightsRGB = nil
+        self.photoSaveStatus = .saving
+        self.opticalMilliseconds = nil
+        self.filmMilliseconds = nil
+        self.depthSourceLabel = nil
+        self.opticalLayerCount = nil
+        self.pipelineTag = mode.pipelineTag
+    }
+
     var rawKilobytes: Int { rawByteCount / 1024 }
     var heifKilobytes: Int { heifByteCount / 1024 }
     var depthKilobytes: Int { depthByteCount / 1024 }

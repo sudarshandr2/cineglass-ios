@@ -48,13 +48,18 @@ final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         lock.lock()
         if isRaw {
             if rawDNGData == nil { rawDNGData = data }
-            if pixelWidth == 0 {
+            // RAW dimensions are authoritative (they describe the full-resolution DNG even when
+            // the companion processed HEIF arrives first or at a different size).
+            if rawDimensions.width > 0, rawDimensions.height > 0 {
                 pixelWidth = Int(rawDimensions.width)
                 pixelHeight = Int(rawDimensions.height)
+            } else if pixelWidth == 0 {
+                pixelWidth = Int(processedDimensions.width)
+                pixelHeight = Int(processedDimensions.height)
             }
         } else {
             if processedData == nil { processedData = data }
-            if pixelWidth == 0 || rawDNGData == nil {
+            if pixelWidth == 0, processedDimensions.width > 0, processedDimensions.height > 0 {
                 pixelWidth = Int(processedDimensions.width)
                 pixelHeight = Int(processedDimensions.height)
             }

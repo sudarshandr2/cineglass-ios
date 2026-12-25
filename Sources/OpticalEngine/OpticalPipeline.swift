@@ -1075,11 +1075,19 @@ actor OpticalPipeline {
         var rgb = [Float](repeating: 0, count: probeWidth * probeHeight * 3)
         let count = min(probeWidth * probeHeight, rgba.count / 4)
         for index in 0..<count {
-            rgb[index * 3] = rgba[index * 4]
-            rgb[index * 3 + 1] = rgba[index * 4 + 1]
-            rgb[index * 3 + 2] = rgba[index * 4 + 2]
+            rgb[index * 3] = Self.sanitizedLinearValue(rgba[index * 4])
+            rgb[index * 3 + 1] = Self.sanitizedLinearValue(rgba[index * 4 + 1])
+            rgb[index * 3 + 2] = Self.sanitizedLinearValue(rgba[index * 4 + 2])
         }
         return (rgb, probeWidth, probeHeight)
+    }
+
+    /// Sanitizes one scene-linear sample read back from the GPU: NaN / ±Inf / negatives → 0 and
+    /// values above the physical radiance ceiling are clamped, so preview and depth inputs can
+    /// never propagate garbage into the CoreML estimator or the interactive pipeline.
+    nonisolated static func sanitizedLinearValue(_ value: Float, ceiling: Float = 64.0) -> Float {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0.0), max(ceiling, 0.0))
     }
 
     /// Darkroom interactive preview source: GPU-downsamples a demosaiced linear texture to
@@ -1103,9 +1111,10 @@ actor OpticalPipeline {
         var rgb = [Float](repeating: 0, count: targetWidth * targetHeight * 3)
         let count = min(targetWidth * targetHeight, rgba.count / 4)
         for index in 0..<count {
-            rgb[index * 3] = rgba[index * 4]
-            rgb[index * 3 + 1] = rgba[index * 4 + 1]
-            rgb[index * 3 + 2] = rgba[index * 4 + 2]
+            // Stage 9A P0: the Darkroom preview source is finite, non-negative linear light.
+            rgb[index * 3] = Self.sanitizedLinearValue(rgba[index * 4])
+            rgb[index * 3 + 1] = Self.sanitizedLinearValue(rgba[index * 4 + 1])
+            rgb[index * 3 + 2] = Self.sanitizedLinearValue(rgba[index * 4 + 2])
         }
         return (rgb, targetWidth, targetHeight)
     }

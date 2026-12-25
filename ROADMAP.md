@@ -17,6 +17,9 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 | **Stage 6** | Full 23-Stage Optical Metal Renderer (Stages 10–23: Pull-Push, speculars, 4-layer occlusion, 448/384 radial gather, RL bokeh splat, MAP defringe, finishing, `MTLHeap`) | All `.metal` kernels compile cleanly; peak RAM < 1.8 GB on device; distinct chromatic front/rear bokeh across all 6 lenses | `stage-6-optical-23` | 🟡 In progress — all Stage 6 code + 7 Metal shaders (64 kernels) + `OpticalPipeline` MTLHeap aliasing + `MasterRenderCoordinator` + `OpticalPipeline23Tests` complete; local Windows validation passes (113 Swift files parse, Swift 6 stubbed typecheck, 209 Swift logic checks, clang MSL syntax check 7/7, audit 64/64 kernels & 15/15 struct mirrors & 0 force unwraps, 32 Python tests); awaiting `macos-15` CI Metal compile/tests + physical-device RAM/bokeh check |
 | **Stage 7** | Functional Darkroom Re-Creation (`DarkroomSessionStore`, `PresetStore`, `DarkroomState`, `DarkroomEditorView`, `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`), Apple `DepthPro2-coreml` runtime alignment, URL + local Files Model Installer | Full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; functional UI review gate passes | `stage-7-release` | 🟡 In progress — CI run `51736478948` green on `macos-15` (83 tests incl. 7 `DarkroomSessionTests`, 0 Swift warnings, unsigned IPA uploaded); local Windows validation 149 files parse, stubbed Swift 6 typecheck clean, 239 Swift logic checks 0 failures, 32 Python tests; physical-device Darkroom + model-install check pending sideload; tagged |
 | **Stage 8** | **Full UI Redesign & Native iOS 26/27 Liquid Glass Polish** | Refractive Liquid Glass Viewfinder (Portrait + Landscape, live histogram, crimson cinema shutter), Darkroom + 1-tap Hugging Face Depth Pro 2 installer, 0 P0/P1 findings on 4-skill audit | `stage-8-ui-redesign` | 🟡 In progress — redesign + HF installer + layout tests complete locally (Windows validation green); awaiting `macos-15` CI green, unsigned IPA sideload and physical-iPhone feel check |
+| **Stage 9A** | **P0 Blown-Out Render Fix, Universal Physical Hardware Discovery, 4 Capture Modes & High-Res ANE Depth Pro 2** | `RenderPipelineSanityTests` zero white frames (means in `[0.18, 0.72]`, opticalOnly PSNR > 32 dB), `HardwareLensCatalogTests` 17 Pro Max mock + 6 lens matches, `DepthPro2TierTests` S/B/L + `.all` + `res_1280x720`; 0 Swift/0 Metal warnings on `macos-15`; P0 safe-area + Darkroom persistence fixed | `stage-9a-render-hardware-modes` | 🟡 In progress — implementation + local Windows validation complete (188 Swift files parse, 163 Swift 6 logic checks 0 failures, 32 Python tests); awaiting `macos-15` CI green + unsigned IPA sideload on iPhone 17 Pro Max |
+| **Stage 9B** | **Metal Live Preview (`MTKView` replacing `AVCaptureVideoPreviewLayer`) + 21 Film Stock JSONs** | Live Metal preview at 60 fps with in-engine look + 21 calibrated film stock profiles loaded/selectable | `stage-9b-metal-preview-film-stocks` | ⬜ Not started (strict Stage 9A fence: live preview stays `AVCaptureVideoPreviewLayer`; film stock roster stays at the 4 V2 stocks) |
+| **Stage 9C** | **Full Framed Viewfinder & Darkroom Visual Redesign** | Final framed Viewfinder + Darkroom layout (absorbing the temporary Stage 9A capture bar), 4-skill UI audit 0 P0/P1, device feel check | `stage-9c-viewfinder-darkroom-redesign` | ⬜ Not started (Stage 9A only applies the P0 safe-area fix + temporary mode/resolution/lens selector) |
 
 ---
 
@@ -322,3 +325,77 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [ ] **Exit gate (CI half):** `macos-15` CI green with 0 Swift / 0 Metal compiler warnings, all tests (83 existing + new `ViewfinderLayoutBoundsTests`) passing, unsigned IPA uploaded
 - [ ] **Exit gate (device half):** physical iPhone portrait + landscape preview/photo orientation, Glass legibility over bright sky, 1-tap Hugging Face Depth Pro 2 install, Darkroom look & feel
 - [ ] Tag `stage-8-ui-redesign` after CI green + sideload check
+
+---
+
+## Stage 9A — P0 Blown-Out Render Fix, Universal Physical Hardware Discovery, 4 Capture Modes & High-Res ANE Depth Pro 2
+
+**Tag:** `stage-9a-render-hardware-modes` · **Status:** 🟡 In progress (implementation + local Windows validation complete; awaiting `macos-15` CI green + iPhone 17 Pro Max sideload verification)
+
+> Strict stage fence: Stage 9A does **not** replace `AVCaptureVideoPreviewLayer` with `MTKView` live preview and does **not** add the 21 film stock JSONs (Stage 9B), and does **not** redesign the full framed Viewfinder / Darkroom layout (Stage 9C). The only UI work here is the P0 Darkroom safe-area crash fix plus a temporary capture mode / resolution / physical lens selector bar for on-device testing.
+
+### 1. P0 forensic fix — blown-out white/magenta Darkroom & export renders
+
+- [x] `RawDemosaic.swift` — `CIRAWFilter` neutral recipe hardened: `baselineExposure = 0`, `exposure = 0`, `shadowBias = 0`, `boostAmount = 0`, `boostShadowAmount = 0`, `localToneMapAmount = 0`, `contrastAmount = 0`, `detailAmount = 0`, `luminanceNoiseReductionAmount = 0`, `colorNoiseReductionAmount = 0`, `extendedDynamicRangeAmount = 0`, `isGamutMappingEnabled = false`, `isDraftModeEnabled = false`; as-shot `neutralChromaticity` preserved (optional validated override); highlight recovery explicitly enabled on iOS 26+ (availability-guarded for iOS 18 target). Core Image now renders into a tightly packed `RGBAh` bitmap, which is sanitized (non-finite/negative → 0, clamped to `maximumLinearRadiance = 64`) and uploaded with IEEE-754 half bits (`bytesPerRow = width × 8`) into `rgba16Float` — never Float32/UInt16 raw bits. `LinearExposureHealth` rejects pathological RAW decodes (> 95 % clipped, or mean > 2.0 with > 50 % clipped) and falls back to the companion HEIF, as it also does when `CIRAWFilter` fails
+- [x] `RawDemosaic.linearFromEncodedImage` — EXIF orientation baked via ImageIO transforming thumbnail, sRGB color space, exact inverse sRGB EOTF (`[0, 1]` linear), 64-byte aligned `bytesPerRow` for both the 32-bit float RGBA context (`premultipliedLast | floatComponents`) and the 8-bit RGBA fallback (`byteOrder32Big | premultipliedLast`), with row-by-row readback using the actual stride
+- [x] `PhotoKitSaver` — 8-bit `CGImage` now uses canonical `byteOrder32Big | noneSkipLast`; deep 16-bit image uses `floatComponents | byteOrder16Little | noneSkipLast` (16-bit IEEE half RGBA, `bytesPerRow = width × 8`) with 16-bit integer fallback; every display sample passes `sanitizedDisplayValue` (NaN → 0, +Inf → 1, negative → 0, clamp `[0, 1]`); paired Photos save API (`save(encodedData:rawDNGData:rawIsPrimary:)` → `.photo` + `.alternatePhoto`)
+- [x] `FilmPipeline.readDisplayRGB` + `MasterRenderCoordinator` optical-only path sanitize/clamp display samples to finite `[0, 1]` before CGImage / HEIC encoding; `OpticalPipeline.readDownsampledTextureRGB` / `makeDepthRGBProbe` sanitize linear preview/depth probes (`sanitizedLinearValue`, ceiling 64)
+- [x] `LabTimingEngine` — `negativeExposureEVRange = -2.5...2.5`, `clampNegativeExposureEV` applied to auto timing and resolved manual overrides (NaN → 0)
+- [x] `LensFinishing.metal` `opticalSrgbExportKernel` — exact sRGB OETF on `[0, 0.8]` with a C1-continuous rational filmic shoulder above `0.8` approaching `1.0` asymptotically (`1.0 → 0.90`, `2.0 → 0.97`, `8.0 → 0.996`); non-finite samples neutralised (+Inf → white, NaN/−Inf → black); audited `PSFGather.metal` / `BokehSplatRL.metal` composite + splat normalization (weights divided by `max(wsum, 1e-6)`, alpha clamped, norm `> 1e-12` guards, finite fallbacks — no zero-alpha division or exploded splat weights)
+- [x] `Tests/CineGlassTests/RenderPipelineSanityTests.swift` — synthetic mid-gray + 6-patch 8-bit sRGB chart (mean ≈ 0.45, zero clipped): `RawDemosaic` → `.opticalOnly` → `CGImage` readback (mean within ±0.08, PSNR > 32 dB, zero NaN/Inf, < 2 % clipped, encoded HEIC matches texture); Process Zero / Film Only / Cinema Full means in `[0.18, 0.72]` (never > 0.90); HDR 12.0-linear specular shoulder test; half-float sanitizer + health detection; byteOrder32Big + float16 bitmap round-trips; ±2.5 EV clamp; Process Zero math invariants
+
+### 2. Universal physical hardware lens & resolution auto-discovery
+
+- [x] `Sources/Camera/HardwareLensCatalog.swift` — discovers only physical rear cameras (`.builtInUltraWideCamera`, `.builtInWideAngleCamera`, `.builtInTelephotoCamera`), focal length from `activeFormat.videoFieldOfView` snapped to standard stops (13 / 24·26·28 / 52·77·100·120 mm), 48MP-class crop stops (Main 24 → 24/28/35/48mm; Tele 100 → 100/200mm), dynamic photo resolutions from `supportedMaxPhotoDimensions` on `isHighestPhotoQualitySupported` formats, real per-lens ISO / exposure / custom-exposure / WB / focus / RAW / depth capabilities, and pure `bestMatch(targetFocalLength35mm:in:)`
+- [x] `CameraActor` + `CapturePipeline` refactored onto physical lenses: default Main 24mm, clean input swap inside `beginConfiguration()` / `commitConfiguration()`, highest photo-quality format selection, `photoOutput.maxPhotoDimensions` advertised per active format, RAW / depth capabilities refreshed after every input change, Apple ProRAW ↔ Bayer RAW pipeline toggled inside configuration for Process Zero / 12MP Native Film vs 24/48MP ProRAW; manual shutter / ISO / focus / WB now target physical devices (`isExposureModeSupported(.custom) == true`)
+- [x] Cinema Glass profiles decoupled from hardware: `selectLens` routes via `bestMatch` (`Q 28` → Main 24 @ 1.17×; `HC 80` 51mm → Main 24 @ 2.12×; `HC 150` 93mm → Main 24 @ 3.88×; Batis 85 → Main 24 @ 3.54×); direct physical lens / crop selection via `selectPhysicalLens(_:cropFocalLength35mm:)`; manual focal scrub routes to the best physical lens
+- [x] RAW + DEPTH conflict fixed: `isDepthDataDeliveryEnabled` is **never** enabled on RAW capture settings; processed captures only request native `AVDepthData` when `photoOutput.isDepthDataDeliverySupported && isDepthDataDeliveryEnabled` and the active lens supports depth (RAW modes rely on Depth Pro 2)
+
+### 3. Four dedicated capture & processing modes
+
+- [x] `Sources/Models/CaptureProcessingMode.swift` — `.processZero`, `.nativeFilm`, `.appleProRAW`, `.appleMaxProcessed` with per-mode RAW kind, quality prioritization (`.speed` / `.balanced` / `.quality`), resolution caps/filters (`PhotoDimensions`, `Resolution` 12/24/48MP), `targetDimensions`, `fallbackResolution`, `defaultResolution`, accessibility + pipeline tags
+- [x] `Sources/FilmEngine/ProcessZeroMath.swift` + `Shaders/ProcessZero.metal` + `ProcessZeroPipeline.swift` — Halide-style Process Zero: neutral linear decode → gray-world linear WB (50 % strength, clamped 0.75–1.35) → scene-key exposure to mid-gray 0.18 (±2 EV) → gentle toe (0.25 / knee 0.035) → soft shoulder (0.72 → 1.0) → exact sRGB OETF + honest luminance-weighted organic grain (0.012, zero at black/white); 64-byte `ProcessZeroParams` ABI; HEIF/JPEG encode with `"pipeline": "ProcessZero"` EXIF
+- [x] `PhotoKitSaver.save(encodedData:rawDNGData:rawIsPrimary:)` pairs untouched Bayer DNG (Process Zero / Native Film) or ProRAW Max DNG (primary) with the rendered / companion image via `PHAssetCreationRequest` `.photo` + `.alternatePhoto`
+- [x] `AppState` capture dispatch: `.processZero` → Process Zero pipeline → paired Bayer DNG + HEIF + Darkroom session; `.nativeFilm` → Film V2 / Optical 23 master → paired RAW DNG + 10-bit HEIF + session; `.appleProRAW` → untouched ProRAW Max DNG (up to 48MP) + companion HEIF + session; `.appleMaxProcessed` → Apple 10-bit HEIF/JPEG (12/24/48MP) + session; sessions persisted on every path (including render-failure fallbacks, with a source-only retry)
+- [x] Temporary `Stage9ACaptureBar` (in `ViewfinderHUD`, hidden while panels are open) — mode / dynamic resolution / physical-lens + crop menus for immediate iPhone 17 Pro Max testing before Stage 9C
+
+### 4. Faster, higher-resolution Depth Pro 2 CoreML engine
+
+- [x] `Sources/Depth/DepthPro2ModelTier.swift` — official S (`51 MB`), B (`188 MB`, Pro Recommended), L (`891 MB`, Ultra) packages with `apple/DepthPro2-coreml` Hugging Face tree URLs, `DepthPro2ResolutionFunction` (`res_1280x720`, `res_1138x640`, `res_896x512`, `res_854x480`, `res_640x360`), `DepthPro2TierPolicy` execution plans
+- [x] `MLModelConfiguration.computeUnits = .all` (16-core Neural Engine + GPU Neural Accelerators + CPU) in `DepthPro2CoreMLEstimator.makeConfiguration`
+- [x] `DepthPro2CoreMLEstimator` — auto-selects the active / RAM-recommended compiled package, hot-swaps on tier change, loads the policy function with step-down fallbacks; 11.4 GB devices → `res_1280x720` single pass, Ultra Export → `res_1138x640` 2×2 tiles; 8 GB → `res_896x512`; 6 GB → `res_854x480` safe tiering; L capped at `res_1138x640` below 16 GB; `MemoryBudgetMonitor` step-down to `res_854x480` single pass under pressure; fresh `MLState` per pass preserved
+- [x] `ModelDownloader` — tier-aware state (`activeTier`, `selectTier`, persisted `model-selection.json`, `installedTiers`, `deleteAllInstalledModels`, `installFromHuggingFace(tier:)`), existing S manifest / tests kept compatible
+- [x] `ModelInstallerModel` + `ModelDownloadSheet` — S / B / L package picker (size, recommended badge, installed check), active resolution function chip, dynamic CTA / status / metadata copy, live byte progress preserved
+
+### 5. Quick P0 safe-area unblock
+
+- [x] `DarkroomEditorView` — root `.ignoresSafeArea()` removed; only the Obsidian backdrop bleeds full-screen; `DarkroomTopBar` hosted in `.safeAreaInset(edge: .top)` so Close / Compare / Depth model / Export are always below the status bar & Dynamic Island and tappable; export HUD aligned inside the safe content area
+- [x] `AppState` persists every capture across all 4 modes into `DarkroomSessionStore` (`lastCaptureSessionId`, library lists `1 OF 25`, …)
+
+### 6. Tests & local Windows validation
+
+- [x] `Tests/CineGlassTests/RenderPipelineSanityTests.swift`, `HardwareLensCatalogTests.swift`, `DepthPro2TierTests.swift`
+- [x] `swiftc -parse` clean on **188 Swift files**; `project.yml` / workflow / `Info.plist` / asset JSON parse OK
+- [x] Windows Swift 6.4 logic harness (`build/stage9a_check`): **`STAGE9A_SWIFT_LOGIC checks=163 failures=0`** (4 modes + dynamic 12/24/48MP filtering, 17 Pro Max mock, 6 Cinema Glass best-match profiles, S/B/L manifests + `.all` + high-res function selection, Process Zero math, ±2.5 EV clamp)
+- [x] Python golden reference untouched: `python -m pytest Tests/PythonReference -q` → **32 passed**
+- [x] Static audit: zero new force unwraps / `try!` / `fatalError` / `Task.detached` / GCD; only documented `LiveHistogramTap` `DispatchQueue`
+- [ ] `macos-15` CI green: all Simulator tests (95 existing + new Stage 9A suites) with 0 Swift / 0 Metal warnings and `CineGlass-unsigned.ipa` uploaded
+- [ ] iPhone 17 Pro Max sideload verification: all 4 modes + 12/24/48MP + 13/24/28/35/48/100/200mm lenses, manual shutter/ISO, Darkroom top bar tappable, no blown-out white frames, Depth Pro 2 B / `res_1280x720` install + speed
+
+---
+
+## Stage 9B — Metal Live Preview (`MTKView`) + 21 Film Stock JSONs (not started)
+
+**Tag:** `stage-9b-metal-preview-film-stocks` · **Status:** ⬜ Not started
+
+- [ ] Replace `AVCaptureVideoPreviewLayer` with `MTKView` live Metal preview (in-engine look at 60 fps)
+- [ ] Add 21 calibrated film stock JSON profiles (schema-compatible with the 4 V2 stocks) + selector
+
+---
+
+## Stage 9C — Full Framed Viewfinder & Darkroom Visual Redesign (not started)
+
+**Tag:** `stage-9c-viewfinder-darkroom-redesign` · **Status:** ⬜ Not started
+
+- [ ] Full framed Viewfinder layout (absorbing `Stage9ACaptureBar` into the final design), Darkroom visual redesign
+- [ ] 4-skill UI review gate (0 P0/P1) + physical-device feel check

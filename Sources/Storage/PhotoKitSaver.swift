@@ -35,7 +35,21 @@ actor PhotoKitSaver {
 
     /// Saves encoded image bytes (HEIC with JPEG fallback) to the Photos library.
     func save(encodedData: Data) async throws {
-        guard !encodedData.isEmpty else {
+        try await save(encodedData: encodedData, rawDNGData: nil, rawIsPrimary: false)
+    }
+
+    /// Saves a rendered / processed image and, when present, its untouched RAW DNG as a single
+    /// paired Photos asset (`PHAssetCreationRequest` with a primary `.photo` resource and a
+    /// paired `.alternatePhoto` resource).
+    ///
+    /// * `rawIsPrimary == false` (Process Zero / Native Film): rendered 10-bit HEIF is primary,
+    ///   untouched Bayer / ProRAW DNG is attached as the paired RAW resource.
+    /// * `rawIsPrimary == true` (Apple ProRAW Max): untouched full-resolution DNG is the primary
+    ///   resource (Photos shows the ProRAW badge), with the companion HEIF as the alternate.
+    func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws {
+        let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
+        let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
+        guard encoded != nil || raw != nil else {
             throw PhotoKitSaveError.encodingFailed
         }
         let status = await Self.requestAddAuthorization()
@@ -45,7 +59,21 @@ actor PhotoKitSaver {
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: encodedData, options: nil)
+                let rawOptions = PHAssetResourceCreationOptions()
+                rawOptions.uniformTypeIdentifier = UTType.dng.identifier
+                if rawIsPrimary, let raw {
+                    request.addResource(with: .photo, data: raw, options: rawOptions)
+                    if let encoded {
+                        request.addResource(with: .alternatePhoto, data: encoded, options: nil)
+                    }
+                } else {
+                    if let encoded {
+                        request.addResource(with: .photo, data: encoded, options: nil)
+                    }
+                    if let raw {
+                        request.addResource(with: .alternatePhoto, data: raw, options: rawOptions)
+                    }
+                }
             }
         } catch {
             throw PhotoKitSaveError.saveFailed
@@ -134,6 +162,11 @@ actor PhotoKitSaver {
     // MARK: CGImage creation from Film V2 display pixels
 
     /// Converts display-encoded sRGB floats `[0, 1]` into an 8-bit opaque sRGB `CGImage`.
+    ///
+    /// Uses the canonical RGBA-8888 layout (`byteOrder32Big | noneSkipLast`: R, G, B, pad in
+    /// memory) and sanitizes every sample first — NaN becomes 0, +Inf saturates to 1, −Inf and
+    /// negatives become 0 — so HDR spikes or non-finite values can never wrap around into
+    /// horizontal glitch stripes or neon chroma noise.
     static func makeSRGBImage(fromRGB rgb: [Float], width: Int, height: Int) throws -> CGImage {
         guard width > 0, height > 0, rgb.count == width * height * 3 else {
             throw PhotoKitSaveError.encodingFailed
@@ -153,7 +186,9 @@ actor PhotoKitSaver {
         guard let provider = CGDataProvider(data: Data(bytes) as CFData) else {
             throw PhotoKitSaveError.encodingFailed
         }
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
         guard let image = CGImage(
             width: width,
             height: height,
@@ -172,13 +207,77 @@ actor PhotoKitSaver {
         return image
     }
 
-    /// Converts display-encoded sRGB floats into a 16-bit-per-component sRGB `CGImage`
-    /// (used for the 10-bit HEIC encode attempt; returns `nil` if 64-bpp is unavailable).
+    /// Converts display-encoded sRGB floats into a 16-bit-per-component sRGB `CGImage` used for
+    /// the 10-bit HEIC encode attempt.
+    ///
+    /// Primary layout: IEEE-754 half-float RGBA (`floatComponents | byteOrder16Little | noneSkipLast`,
+    /// 64 bits per pixel, `bytesPerRow = width × 8`), which preserves the full display-encoded
+    /// `[0, 1]` range without 8-bit quantization. If CoreGraphics rejects the float image on the
+    /// current OS, falls back to a 16-bit unsigned integer RGBA image with the same stride.
     static func makeDeepSRGBImage(fromRGB rgb: [Float], width: Int, height: Int) -> CGImage? {
         guard width > 0, height > 0, rgb.count == width * height * 3,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
             return nil
         }
+        if let floatImage = makeHalfFloatSRGBImage(fromRGB: rgb, width: width, height: height, colorSpace: colorSpace) {
+            return floatImage
+        }
+        return make16BitIntegerSRGBImage(fromRGB: rgb, width: width, height: height, colorSpace: colorSpace)
+    }
+
+    /// 16-bit IEEE half-float RGBA sRGB `CGImage` (display-encoded values sanitized to `[0, 1]`).
+    static func makeHalfFloatSRGBImage(
+        fromRGB rgb: [Float],
+        width: Int,
+        height: Int,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        guard width > 0, height > 0, rgb.count == width * height * 3 else { return nil }
+        var words = [UInt16](repeating: Float16(1.0).bitPattern, count: width * height * 4)
+        let one = Float16(1.0).bitPattern
+        for index in 0..<(width * height) {
+            let source = index * 3
+            let target = index * 4
+            words[target] = Float16(Self.sanitizedDisplayValue(rgb[source])).bitPattern
+            words[target + 1] = Float16(Self.sanitizedDisplayValue(rgb[source + 1])).bitPattern
+            words[target + 2] = Float16(Self.sanitizedDisplayValue(rgb[source + 2])).bitPattern
+            words[target + 3] = one
+        }
+        let data = words.withUnsafeBytes { raw -> Data in
+            guard let base = raw.baseAddress else { return Data() }
+            return Data(bytes: base, count: raw.count)
+        }
+        guard let provider = CGDataProvider(data: data as CFData) else {
+            return nil
+        }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: width * 8,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    /// 16-bit unsigned integer RGBA sRGB `CGImage` fallback for the deep HEIC encode attempt.
+    static func make16BitIntegerSRGBImage(
+        fromRGB rgb: [Float],
+        width: Int,
+        height: Int,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        guard width > 0, height > 0, rgb.count == width * height * 3 else { return nil }
         var words = [UInt16](repeating: 65535, count: width * height * 4)
         for index in 0..<(width * height) {
             let source = index * 3
@@ -265,13 +364,21 @@ actor PhotoKitSaver {
         return output as Data
     }
 
-    private static func quantize8(_ value: Float) -> UInt8 {
-        let clamped = min(max(value, 0.0), 1.0)
+    /// Clamps any display-encoded sample to a finite `[0, 1]` value: NaN → 0, +Inf → 1, −Inf → 0.
+    static func sanitizedDisplayValue(_ value: Float) -> Float {
+        guard value.isFinite else {
+            return value > 0 ? 1.0 : 0.0
+        }
+        return min(max(value, 0.0), 1.0)
+    }
+
+    static func quantize8(_ value: Float) -> UInt8 {
+        let clamped = sanitizedDisplayValue(value)
         return UInt8(clamping: Int((clamped * 255.0).rounded()))
     }
 
-    private static func quantize16(_ value: Float) -> UInt16 {
-        let clamped = min(max(value, 0.0), 1.0)
+    static func quantize16(_ value: Float) -> UInt16 {
+        let clamped = sanitizedDisplayValue(value)
         return UInt16(clamping: Int((clamped * 65535.0).rounded()))
     }
 

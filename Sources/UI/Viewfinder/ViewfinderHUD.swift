@@ -34,8 +34,30 @@ struct ViewfinderHUD: View {
 
             toastStack
             panelHost
+
+            if showsCaptureBar {
+                Stage9ACaptureBar(
+                    appState: appState,
+                    width: captureBarWidth
+                )
+                .offset(x: layout.contentRect.minX, y: layout.toastTopY)
+            }
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
+    }
+
+    // MARK: - Temporary Stage 9A capture bar (mode · resolution · physical lens)
+
+    /// The temporary bar is hidden while a floating glass panel is open (the panel owns the region).
+    private var showsCaptureBar: Bool {
+        appState.activePanel == nil
+    }
+
+    private var captureBarWidth: CGFloat {
+        if layout.orientation == .landscape {
+            return min(layout.contentRect.width, 420)
+        }
+        return layout.contentRect.width
     }
 
     // MARK: - Floating auto-zoom / notice toasts
@@ -62,7 +84,8 @@ struct ViewfinderHUD: View {
             value: appState.statusNoticeMessage
         )
         .allowsHitTesting(false)
-        .offset(x: layout.contentRect.minX, y: layout.toastTopY)
+        // When the temporary Stage 9A capture bar is visible, toasts stack just below it.
+        .offset(x: layout.contentRect.minX, y: layout.toastTopY + (showsCaptureBar ? 50 : 0))
     }
 
     private var toastTransition: AnyTransition {
