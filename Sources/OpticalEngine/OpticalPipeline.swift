@@ -373,62 +373,6 @@ actor OpticalPipeline {
 
     static let totalStages = 23
 
-    // TEMP-DIAG (Stage 9A.2 investigation; removed before close-out): per-pixel stage probe.
-    nonisolated(unsafe) static var debugProbePixel: (x: Int, y: Int)?
-    nonisolated(unsafe) static var debugProbeLines: [String] = []
-
-    nonisolated static func probeReadPixel(
-        deviceBox: QueueConfinedBox<MTLDevice>,
-        textureBox: QueueConfinedBox<MTLTexture>,
-        x: Int,
-        y: Int
-    ) -> String {
-        let texture = textureBox.value
-        let device = deviceBox.value
-        guard x >= 0, x < texture.width, y >= 0, y < texture.height else { return "oob" }
-        let bytesPerPixel: Int
-        switch texture.pixelFormat {
-        case .r32Uint, .r32Float: bytesPerPixel = 4
-        case .rgba16Float: bytesPerPixel = 8
-        case .rgba32Float: bytesPerPixel = 16
-        default: return "fmt \(texture.pixelFormat.rawValue)"
-        }
-        let aligned = ((texture.width * bytesPerPixel + 255) / 256) * 256
-        guard let buffer = device.makeBuffer(length: aligned * texture.height, options: .storageModeShared),
-              let queue = device.makeCommandQueue(),
-              let commandBuffer = queue.makeCommandBuffer(),
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
-            return "allocfail"
-        }
-        blit.copy(
-            from: texture,
-            sourceSlice: 0,
-            sourceLevel: 0,
-            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-            sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
-            to: buffer,
-            destinationOffset: 0,
-            destinationBytesPerRow: aligned,
-            destinationBytesPerImage: aligned * texture.height
-        )
-        blit.endEncoding()
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        let pointer = buffer.contents().advanced(by: y * aligned + x * bytesPerPixel)
-        switch texture.pixelFormat {
-        case .r32Uint:
-            return "uint \(pointer.assumingMemoryBound(to: UInt32.self).pointee)"
-        case .r32Float:
-            return "r \(pointer.assumingMemoryBound(to: Float.self).pointee)"
-        case .rgba16Float:
-            let p = pointer.assumingMemoryBound(to: UInt16.self)
-            return "(\(Float(Float16(bitPattern: p[0]))), \(Float(Float16(bitPattern: p[1]))), \(Float(Float16(bitPattern: p[2]))), \(Float(Float16(bitPattern: p[3]))))"
-        default:
-            let p = pointer.assumingMemoryBound(to: Float.self)
-            return "(\(p[0]), \(p[1]), \(p[2]), \(p[3]))"
-        }
-    }
-
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let library: MTLLibrary
@@ -596,20 +540,6 @@ actor OpticalPipeline {
             height = targetHeight
         }
 
-        let probePixel = Self.debugProbePixel
-        let probeActive = probePixel != nil && width == 384 && height == 512
-        let probeDeviceBox = QueueConfinedBox(device)
-        func probeTexture(_ label: String, _ texture: MTLTexture) {
-            guard probeActive, let probe = probePixel else { return }
-            let value = Self.probeReadPixel(
-                deviceBox: probeDeviceBox,
-                textureBox: QueueConfinedBox(texture),
-                x: probe.x,
-                y: probe.y
-            )
-            Self.debugProbeLines.append("\(label) = \(value)")
-        }
-        probeTexture("source", workingTexture)
         let depthMeters: [Float] = autoreleasepool {
             Self.depthMeters(from: depthMap, width: width, height: height)
         }
@@ -703,7 +633,6 @@ actor OpticalPipeline {
             persistentOutput: true
         )
         let bgInpainted = inpaintResult.filled
-        probeTexture("bgInpainted", bgInpainted)
         emit(progress, 11, "Propagating Structure Tensor Along Background Edges")
 
         emit(progress, 12, "Extracting Background Specular Points")
@@ -798,11 +727,6 @@ actor OpticalPipeline {
         )
         let layerCount = partition.layerCount
         let layerIndexTexture = partition.layerIndexTexture
-        if probeActive {
-            Self.debugProbeLines.append("layerCount = \(layerCount) centersSigned = \(partition.centersCoc)")
-        }
-        probeTexture("layerIndex", layerIndexTexture)
-        probeTexture("cocPx", cocResult.cocPxTexture)
 
         emit(progress, 15, "Gathering Background Bokeh (\(backgroundSamples) samples)")
         let bgCoc = try await runBackgroundCocFill(
@@ -906,7 +830,6 @@ actor OpticalPipeline {
                 buffers: buffers,
                 persistentOutput: false
             )
-            probeTexture("L\(layer) fgCleanAlpha", fgCleanAlpha)
 
             emit(progress, 18, "Preparing Foreground Speculars L\(layer)")
             let fgParams = SpecularExtractUniforms.make(
@@ -974,8 +897,6 @@ actor OpticalPipeline {
                 buffers: buffers,
                 persistentOutput: false
             )
-            probeTexture("L\(layer) fgFilled", fgFilled)
-            probeTexture("L\(layer) fgPremul", fgPremul)
             let fgMipChain = try await buildMipChain(
                 source: fgPremul,
                 maxLevels: 6,
@@ -985,10 +906,6 @@ actor OpticalPipeline {
                 persistentLevels: false,
                 buffers: buffers
             )
-            if fgMipChain.count > 2 {
-                probeTexture("L\(layer) fgMip1", fgMipChain[1])
-                probeTexture("L\(layer) fgMip2", fgMipChain[2])
-            }
             let support = try await runSupportMask(
                 alphaTexture: fgCleanAlpha,
                 width: width,
@@ -1017,8 +934,6 @@ actor OpticalPipeline {
                 shared: false,
                 buffers: buffers
             )
-            probeTexture("L\(layer) support", support)
-            probeTexture("L\(layer) layerGather", layerGather)
             emit(progress, 20, "Splatting Foreground Bokeh L\(layer)")
             let layerWithSpec: MTLTexture
             if fgCount > 0 {
@@ -1052,10 +967,6 @@ actor OpticalPipeline {
             } else {
                 layerWithSpec = layerGather
             }
-            if probeActive {
-                Self.debugProbeLines.append("L\(layer) fgCount=\(fgCount)")
-            }
-            probeTexture("L\(layer) layerWithSpec", layerWithSpec)
 
             // Far-to-near premultiplied Porter-Duff "over".
             let compositeInput = composite
@@ -1075,7 +986,6 @@ actor OpticalPipeline {
                 encoder.setTexture(compositeOut, index: 2)
             }
             try await commitAndWait(compositeBuffer)
-            probeTexture("L\(layer) compositeOut", compositeOut)
             composite = compositeOut
 
             // Alias per-layer transients (plus the consumed composite input) before
@@ -1130,10 +1040,6 @@ actor OpticalPipeline {
             transient.removeAll()
         }
 
-        probeTexture("finalLinear", finalLinear)
-        if probeActive {
-            Self.debugProbeLines.append("bgCount=\(bgCount) fgSpecTotal=\(foregroundSpecularTotal) rl=\(rlIterations) maxCoCPx=\(maxCoCPx) maxSplatRadius=\(maxSplatRadius)")
-        }
         let renderMilliseconds = Self.milliseconds(from: totalStart, to: clock.now)
         return OpticalRenderResult(
             width: width,
@@ -2774,7 +2680,9 @@ private extension OpticalPipeline {
             bindUniform(uniforms, to: encoder, index: 0)
             encoder.setBuffer(table, offset: 0, index: 1)
         }
-        try encode1D(commandBuffer, kernel: OpticalKernelName.psfWeightNormalize, threads: cols * 3) { encoder in
+        // Stage 9A.2: one thread per atlas column normalizes all RGB channels together
+        // (3-thread-per-column channel RMW raced on the same float4 table entries).
+        try encode1D(commandBuffer, kernel: OpticalKernelName.psfWeightNormalize, threads: cols) { encoder in
             bindUniform(uniforms, to: encoder, index: 0)
             encoder.setBuffer(table, offset: 0, index: 1)
         }

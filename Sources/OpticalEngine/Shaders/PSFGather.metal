@@ -276,29 +276,37 @@ kernel void psfWeightNormalizeKernel(
 {
     uint cols = max(u.kernelParams.z, 1u);
     uint samples = max(u.kernelParams.x, 1u);
-    uint channel = gid % 3u;
-    uint col = gid / 3u;
+    // Stage 9A.2 data-race fix: ONE thread owns an entire column (all three channels).
+    // Previously three threads per column each normalized one channel and wrote the whole
+    // float4 back — racing on the same entries and dropping two channels' normalization, so
+    // the foreground gather multiplied G/B by raw weight sums (~0.03) and crushed foreground
+    // colours into neon red/magenta. Each entry is now read-normalized-written exactly once.
+    uint col = gid;
     if (col >= cols) {
         return;
     }
-    float sum = 0.0f;
+    float sumR = 0.0f;
+    float sumG = 0.0f;
+    float sumB = 0.0f;
     for (uint s = 0; s < samples; ++s) {
         float4 w = weights[col * samples + s];
-        float value = (channel == 0u) ? w.x : ((channel == 1u) ? w.y : w.z);
-        sum += value;
+        sumR += w.x;
+        sumG += w.y;
+        sumB += w.z;
     }
-    bool degenerate = sum <= 1e-12f;
-    float inv = degenerate ? (1.0f / float(samples)) : (1.0f / sum);
+    bool degenerateR = sumR <= 1e-12f;
+    bool degenerateG = sumG <= 1e-12f;
+    bool degenerateB = sumB <= 1e-12f;
+    float uniformWeight = 1.0f / float(samples);
+    float invR = degenerateR ? uniformWeight : (1.0f / sumR);
+    float invG = degenerateG ? uniformWeight : (1.0f / sumG);
+    float invB = degenerateB ? uniformWeight : (1.0f / sumB);
     for (uint s = 0; s < samples; ++s) {
         uint index = col * samples + s;
         float4 w = weights[index];
-        if (channel == 0u) {
-            w.x = degenerate ? inv : (w.x * inv);
-        } else if (channel == 1u) {
-            w.y = degenerate ? inv : (w.y * inv);
-        } else {
-            w.z = degenerate ? inv : (w.z * inv);
-        }
+        w.x = degenerateR ? invR : (w.x * invR);
+        w.y = degenerateG ? invG : (w.y * invG);
+        w.z = degenerateB ? invB : (w.z * invB);
         weights[index] = w;
     }
 }
