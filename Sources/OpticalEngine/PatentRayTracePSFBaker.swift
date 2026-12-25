@@ -467,9 +467,14 @@ actor PatentRayTracePSFBaker {
         return texture
     }
 
+    /// Allocates a buffer pre-filled with `bytes`. Shared storage is used for every baker buffer
+    /// (total footprint is only a few MB): `makeBuffer(bytes:length:options:.storageModePrivate)`
+    /// was observed to arrive zero-filled in the iOS Simulator's paravirtual Metal device, which
+    /// silently turned the ray tracer into a no-op. Shared buffers guarantee the initial copy.
     private func makeBuffer<T>(bytes: [T], length: Int, shared: Bool) throws -> MTLBuffer {
+        _ = shared
         guard length > 0 else { throw PatentRayTraceError.bufferAllocationFailed }
-        let options: MTLResourceOptions = shared ? .storageModeShared : .storageModePrivate
+        let options: MTLResourceOptions = .storageModeShared
         return try bytes.withUnsafeBytes { raw -> MTLBuffer in
             guard let base = raw.baseAddress, let buffer = device.makeBuffer(bytes: base, length: length, options: options) else {
                 throw PatentRayTraceError.bufferAllocationFailed
@@ -479,7 +484,8 @@ actor PatentRayTracePSFBaker {
     }
 
     private func makeEmptyBuffer(length: Int, shared: Bool) throws -> MTLBuffer {
-        let options: MTLResourceOptions = shared ? .storageModeShared : .storageModePrivate
+        _ = shared
+        let options: MTLResourceOptions = .storageModeShared
         guard length > 0, let buffer = device.makeBuffer(length: length, options: options) else {
             throw PatentRayTraceError.bufferAllocationFailed
         }
