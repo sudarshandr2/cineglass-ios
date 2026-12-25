@@ -69,9 +69,9 @@ struct LensProfileDecodingTests {
                     #expect(sign.locaScaleRGB.count == 3)
                     #expect(sign.chromaShiftU.count == 3)
                     #expect(sign.chromaShiftV.count == 3)
-                    #expect(sign.locaScaleRGB.allSatisfy(\.isFinite))
-                    #expect(sign.chromaShiftU.allSatisfy(\.isFinite))
-                    #expect(sign.chromaShiftV.allSatisfy(\.isFinite))
+                    #expect(sign.locaScaleRGB.allSatisfy { $0.isFinite })
+                    #expect(sign.chromaShiftU.allSatisfy { $0.isFinite })
+                    #expect(sign.chromaShiftV.allSatisfy { $0.isFinite })
                 }
             }
         }
