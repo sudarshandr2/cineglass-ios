@@ -68,7 +68,8 @@ struct DarkroomCanvasView: View {
 
     @ViewBuilder
     private func imageSurface(size: CGSize) -> some View {
-        if isCompareEnabled, let originalImage, let afterImage = renderedImage ?? originalImage {
+        if isCompareEnabled, let originalImage {
+            let afterImage = renderedImage ?? originalImage
             CompareSplitView(
                 beforeImage: originalImage,
                 afterImage: afterImage,

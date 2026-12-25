@@ -898,7 +898,7 @@ final class DarkroomState {
     /// Builds a `CapturedFramePayload` from the active session's original bytes with metadata
     /// rewritten for the currently selected lens, virtual aperture, and film stock.
     private func makePayload() -> CapturedFramePayload? {
-        guard let data = activeSourceData, let lens = selectedLens, let stock = selectedFilmStock else {
+        guard let data = activeSourceData, let lens = selectedLens else {
             return nil
         }
         let isRaw = activeSourceFormat == .dng

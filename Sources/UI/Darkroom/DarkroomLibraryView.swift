@@ -69,10 +69,13 @@ struct DarkroomLibraryView: View {
     // MARK: - Import
 
     private var importCard: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
+        // Read MainActor state before the PhotosPicker label closure (which is nonisolated).
+        let isImporting = darkroom.isImportingPhoto
+        let isBusy = darkroom.isImportingPhoto || darkroom.isOpeningSession
+        return VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 HStack(spacing: 8) {
-                    if darkroom.isImportingPhoto {
+                    if isImporting {
                         ProgressView()
                             .controlSize(.small)
                             .tint(ThemeTokens.obsidian)
@@ -80,7 +83,7 @@ struct DarkroomLibraryView: View {
                         Image(systemName: "photo.on.rectangle")
                             .font(.footnote.weight(.semibold))
                     }
-                    Text(darkroom.isImportingPhoto ? "IMPORTING PHOTO…" : "IMPORT FROM PHOTOS")
+                    Text(isImporting ? "IMPORTING PHOTO…" : "IMPORT FROM PHOTOS")
                         .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -91,8 +94,8 @@ struct DarkroomLibraryView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(CineGlassPressStyle())
-            .disabled(darkroom.isImportingPhoto || darkroom.isOpeningSession)
-            .opacity(darkroom.isImportingPhoto ? 0.7 : 1)
+            .disabled(isBusy)
+            .opacity(isImporting ? 0.7 : 1)
             .accessibilityLabel("Import a photo from Photos")
             .accessibilityHint("Choose a ProRAW DNG, HEIF, or JPEG to re-create in the Darkroom")
 
