@@ -1440,6 +1440,11 @@ struct OpticalPipeline23Tests {
                     metadata: nil,
                     request: request
                 )
+                // TEMP-DIAG: probe the worst foreground pixel inside the optical pipeline.
+                if mode == .opticalOnly {
+                    OpticalPipeline.debugProbePixel = lens.id == "leica_q_28_f17" ? (250, 299) : (253, 302)
+                    OpticalPipeline.debugProbeLines = []
+                }
                 let master = try await coordinator.renderLinear(
                     linearRGB: scene.rgb,
                     width: width,
@@ -1448,6 +1453,9 @@ struct OpticalPipeline23Tests {
                     metadata: nil,
                     request: request
                 )
+                let probeSummary = OpticalPipeline.debugProbeLines.joined(separator: " | ")
+                OpticalPipeline.debugProbePixel = nil
+                OpticalPipeline.debugProbeLines = []
                 let optical = try #require(master.optical)
                 let controlOptical = try #require(control.optical)
                 #expect(optical.width == width && optical.height == height)
@@ -1516,7 +1524,7 @@ struct OpticalPipeline23Tests {
                 let worstSourceB = worstFgIndex >= 0 ? Double(scene.rgb[worstSourceBase + 2]) : 0
                 #expect(
                     maxForegroundRedMinusGreen <= redMinusGreenLimit,
-                    "\(tag): foreground red-minus-green chroma exploded to \(maxForegroundRedMinusGreen) (limit \(redMinusGreenLimit)); worst at (\(worstFgIndex % width),\(worstFgIndex / width)) out=(\(worstFgRGB.r),\(worstFgRGB.g),\(worstFgRGB.b)) src=(\(worstSourceR),\(worstSourceG),\(worstSourceB))"
+                    "\(tag): foreground red-minus-green chroma exploded to \(maxForegroundRedMinusGreen) (limit \(redMinusGreenLimit)); worst at (\(worstFgIndex % width),\(worstFgIndex / width)) out=(\(worstFgRGB.r),\(worstFgRGB.g),\(worstFgRGB.b)) src=(\(worstSourceR),\(worstSourceG),\(worstSourceB)); PROBE[\(probeSummary)]"
                 )
                 #expect(magentaCount == 0, "\(tag): synthesized neon magenta pixels: \(magentaCount)")
                 #expect(redCollapseCount == 0, "\(tag): synthesized pure-red channel-collapse pixels: \(redCollapseCount)")
