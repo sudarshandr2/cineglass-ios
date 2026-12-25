@@ -1476,6 +1476,8 @@ struct OpticalPipeline23Tests {
                     ? scene.sourceForegroundMaxRedMinusGreen + 0.06
                     : 0.24
                 var maxForegroundRedMinusGreen = -Double.greatestFiniteMagnitude
+                var worstFgIndex = -1
+                var worstFgRGB = (r: 0.0, g: 0.0, b: 0.0)
                 var magentaCount = 0
                 var redCollapseCount = 0
                 var displayMagentaCount = 0
@@ -1493,7 +1495,11 @@ struct OpticalPipeline23Tests {
                     globalLumaSum += value
                     maxOpticalLuma = max(maxOpticalLuma, value)
                     if scene.foregroundMask[index] {
-                        maxForegroundRedMinusGreen = max(maxForegroundRedMinusGreen, r - g)
+                        if r - g > maxForegroundRedMinusGreen {
+                            maxForegroundRedMinusGreen = r - g
+                            worstFgIndex = index
+                            worstFgRGB = (r, g, b)
+                        }
                     } else if !scene.backgroundMask[index] {
                         transitionMaxLuma = max(transitionMaxLuma, value)
                     }
@@ -1504,9 +1510,13 @@ struct OpticalPipeline23Tests {
                     let displayB = Double(displayRGBA[base + 2])
                     if displayR > 0.65 && displayB > 0.55 && displayG < 0.22 { displayMagentaCount += 1 }
                 }
+                let worstSourceBase = worstFgIndex * 3
+                let worstSourceR = worstFgIndex >= 0 ? Double(scene.rgb[worstSourceBase]) : 0
+                let worstSourceG = worstFgIndex >= 0 ? Double(scene.rgb[worstSourceBase + 1]) : 0
+                let worstSourceB = worstFgIndex >= 0 ? Double(scene.rgb[worstSourceBase + 2]) : 0
                 #expect(
                     maxForegroundRedMinusGreen <= redMinusGreenLimit,
-                    "\(tag): foreground red-minus-green chroma exploded to \(maxForegroundRedMinusGreen) (limit \(redMinusGreenLimit))"
+                    "\(tag): foreground red-minus-green chroma exploded to \(maxForegroundRedMinusGreen) (limit \(redMinusGreenLimit)); worst at (\(worstFgIndex % width),\(worstFgIndex / width)) out=(\(worstFgRGB.r),\(worstFgRGB.g),\(worstFgRGB.b)) src=(\(worstSourceR),\(worstSourceG),\(worstSourceB))"
                 )
                 #expect(magentaCount == 0, "\(tag): synthesized neon magenta pixels: \(magentaCount)")
                 #expect(redCollapseCount == 0, "\(tag): synthesized pure-red channel-collapse pixels: \(redCollapseCount)")
