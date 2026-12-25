@@ -167,7 +167,7 @@ struct ModelDownloadSheet: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(badgeText)
-                .font(ThemeTokens.monoDigits(.system(size: 9, weight: .bold)))
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
                 .opacity(0.86)
