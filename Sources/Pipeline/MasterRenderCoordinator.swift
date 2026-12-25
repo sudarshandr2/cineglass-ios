@@ -148,7 +148,7 @@ final class MasterRenderCoordinator: Sendable {
     // MARK: - Mode dispatch
 
     private func renderResolved(
-        inputTexture: MTLTexture,
+        inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         depthMap: MetricDepthMap?,
         depthArchive: DepthMapArchive?,
@@ -188,7 +188,7 @@ final class MasterRenderCoordinator: Sendable {
     }
 
     private func runFilmOnly(
-        inputTexture: MTLTexture,
+        inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         request: RenderRequest,
         demosaicMilliseconds: Double
@@ -224,7 +224,7 @@ final class MasterRenderCoordinator: Sendable {
     }
 
     private func runOpticalOnly(
-        inputTexture: MTLTexture,
+        inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         depthMap: MetricDepthMap?,
         depthArchive: DepthMapArchive?,
@@ -313,7 +313,7 @@ final class MasterRenderCoordinator: Sendable {
     }
 
     private func runCinemaFull(
-        inputTexture: MTLTexture,
+        inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         depthMap: MetricDepthMap?,
         depthArchive: DepthMapArchive?,
