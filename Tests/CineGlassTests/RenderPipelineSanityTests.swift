@@ -20,7 +20,7 @@ struct RenderPipelineSanityTests {
     /// chart has zero clipped pixels and a mean sRGB value near `0.45`.
     private static func makeChartRGB(width: Int = chartWidth, height: Int = chartHeight) -> [Float] {
         var rgb = [Float](repeating: 0.45, count: width * height * 3)
-        let background = 0.45
+        let background: Float = 0.45
         for index in 0..<(width * height) {
             rgb[index * 3] = background
             rgb[index * 3 + 1] = background
@@ -263,7 +263,8 @@ struct RenderPipelineSanityTests {
 
         // Texture readback (rgba16Float display) must be finite and inside [0, 1].
         let opticalPipeline = try #require(OpticalPipeline.shared)
-        let displayRGBA = try await opticalPipeline.readResultTextureRGBA(result, display: true)
+        let opticalResult = try #require(result.optical)
+        let displayRGBA = try await opticalPipeline.readResultTextureRGBA(opticalResult, display: true)
         let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA)
         #expect(Self.allFinite(displayRGB))
         #expect(displayRGB.allSatisfy { $0 >= 0.0 && $0 <= 1.0 + 1e-4 })
