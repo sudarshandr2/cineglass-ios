@@ -14,6 +14,8 @@ using namespace metal;
 //         when MF is active, sRGB display encoding.
 //
 // Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4) in LivePreviewRenderer.swift.
+// extra.w carries the selected film stock's saturation (1.0 = neutral) and
+// meta.xy carries landscape-normalized source dimensions (meta.z bit0 = full range).
 // ===========================================================================
 
 struct LivePreviewUniforms {
@@ -21,9 +23,9 @@ struct LivePreviewUniforms {
     float4 look;       // x=mode (0 processZero,1 nativeFilm,2 appleProRAW,3 appleMaxProcessed), y=vignette, z=tintStrength, w=glareStrength
     float4 tint;       // rgb glass tint, w=distortionK1
     float4 halation;   // x=threshold, y=strength, z=radius, w=peakingThreshold
-    float4 extra;      // x=peakingGain, y=contrast, z=glowTintStrength, w=sourceGlowScale
+    float4 extra;      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
     float4 crop;       // x=originX, y=originY, z=width, w=height (normalized center crop of the rotated frame)
-    uint4 meta;        // x=sourceWidth, y=sourceHeight, z=flags (bit0=fullRange), w=reserved
+    uint4 meta;        // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags (bit0=fullRange), w=reserved
 };
 
 inline float3 liveEncodeSRGB(float3 x) {
@@ -167,8 +169,32 @@ inline float4 liveCompositePixel(
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     uint steps = uint(u.viewport.z + 0.5f) & 3u;
     bool fullRange = (u.meta.z & 1u) != 0u;
+    // Landscape-normalized sensor aspect (immune to a portrait 90° width/height swap).
+    float metaW = max(float(u.meta.x), 1.0f);
+    float metaH = max(float(u.meta.y), 1.0f);
+    float sensorAspect = max(metaW, metaH) / max(min(metaW, metaH), 1.0f);
+    float rotatedAspect = (steps % 2u == 1u) ? (1.0f / sensorAspect) : sensorAspect;
+    float cropW = max(u.crop.z, 1e-5f);
+    float cropH = max(u.crop.w, 1e-5f);
+    float workingAspect = rotatedAspect * cropW / cropH;
+    float drawableAspect = max(u.viewport.x, 1.0f) / max(u.viewport.y, 1.0f);
+    // Exact aspect-fit of the active-ratio working frame inside the drawable: letterbox /
+    // pillarbox Matte Obsidian bars when the drawable differs, never an extra hidden crop.
+    float2 frameUV = clamp(viewUV, float2(0.0f), float2(1.0f));
+    if (workingAspect > 0.0f && abs(drawableAspect - workingAspect) > 1e-3f) {
+        if (drawableAspect > workingAspect) {
+            float widthFraction = max(workingAspect / drawableAspect, 1e-4f);
+            frameUV.x = (viewUV.x - (1.0f - widthFraction) * 0.5f) / widthFraction;
+        } else {
+            float heightFraction = max(drawableAspect / workingAspect, 1e-4f);
+            frameUV.y = (viewUV.y - (1.0f - heightFraction) * 0.5f) / heightFraction;
+        }
+        if (frameUV.x < 0.0f || frameUV.x > 1.0f || frameUV.y < 0.0f || frameUV.y > 1.0f) {
+            return float4(0.035f, 0.035f, 0.043f, 1.0f);
+        }
+    }
     // Working aspect crop inside the rotated sensor frame.
-    float2 rotatedUV = u.crop.xy + clamp(viewUV, float2(0.0f), float2(1.0f)) * u.crop.zw;
+    float2 rotatedUV = u.crop.xy + frameUV * u.crop.zw;
     // Subtle radial distortion around the crop center.
     float k1 = u.tint.w;
     float2 centered = rotatedUV - float2(0.5f);
@@ -206,6 +232,14 @@ inline float4 liveCompositePixel(
     } else {
         // Apple Max Processed: Apple's standard contrasty ISP-like look.
         linear = pow(max(linear, float3(0.0f)), float3(contrast));
+    }
+
+    // Film stock saturation from the selected catalog profile (0 = B&W Tri-X, 1 = neutral,
+    // > 1 = Velvia); `extra.w == 1.0` for the legacy/unstocked live configuration.
+    float stockSaturation = clamp(u.extra.w, 0.0f, 1.5f);
+    if (abs(stockSaturation - 1.0f) > 1e-4f) {
+        float luma = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
+        linear = max(float3(luma) + (linear - float3(luma)) * stockSaturation, float3(0.0f));
     }
 
     // Live LensProfile character: glass tint + cos^4-style vignette.

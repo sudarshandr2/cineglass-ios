@@ -110,83 +110,102 @@ enum RawDemosaic {
         device: MTLDevice,
         neutralChromaticity: CGPoint? = nil
     ) throws -> (texture: MTLTexture, health: LinearExposureHealth) {
-        guard let filter = CIRAWFilter(imageData: data) else {
-            throw RawDemosaicError.rawFilterUnavailable
-        }
-        configureNeutralFilter(filter, neutralChromaticity: neutralChromaticity)
+        // Render inside an autoreleasepool so CIRAWFilter / CIImage / CIContext ObjC temporaries
+        // (and their full-resolution intermediate buffers) release before the Metal upload.
+        let rendered: (bits: [UInt16], width: Int, height: Int) = try autoreleasepool {
+            guard let filter = CIRAWFilter(imageData: data) else {
+                throw RawDemosaicError.rawFilterUnavailable
+            }
+            configureNeutralFilter(filter, neutralChromaticity: neutralChromaticity)
 
-        guard let outputImage = filter.outputImage else {
-            throw RawDemosaicError.rawFilterUnavailable
-        }
-        let extent = outputImage.extent.integral
-        let width = Int(extent.width)
-        let height = Int(extent.height)
-        guard width > 0, height > 0 else {
-            throw RawDemosaicError.rawFilterUnavailable
-        }
-        guard let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB) else {
-            throw RawDemosaicError.renderFailed
-        }
-        let pixelCount = width * height
-        var halfBits = [UInt16](repeating: 0, count: pixelCount * 4)
-
-        let normalized = outputImage.transformed(
-            by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
-        )
-        let options: [CIContextOption: Any] = [
-            .workingColorSpace: linearSpace,
-            .outputColorSpace: linearSpace,
-            .cacheIntermediates: false
-        ]
-        let context = autoreleasepool { CIContext(mtlDevice: device, options: options) }
-        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        let rendered: Bool = halfBits.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            context.render(
-                normalized,
-                toBitmap: base,
-                rowBytes: width * 4 * MemoryLayout<UInt16>.stride,
-                bounds: bounds,
-                format: .RGBAh,
-                colorSpace: linearSpace
+            guard let outputImage = filter.outputImage else {
+                throw RawDemosaicError.rawFilterUnavailable
+            }
+            let extent = outputImage.extent.integral
+            let width = Int(extent.width)
+            let height = Int(extent.height)
+            guard width > 0, height > 0 else {
+                throw RawDemosaicError.rawFilterUnavailable
+            }
+            guard let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB) else {
+                throw RawDemosaicError.renderFailed
+            }
+            var halfBits = [UInt16](repeating: 0, count: width * height * 4)
+            let normalized = outputImage.transformed(
+                by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
             )
-            return true
-        }
-        guard rendered else {
-            throw RawDemosaicError.renderFailed
+            let options: [CIContextOption: Any] = [
+                .workingColorSpace: linearSpace,
+                .outputColorSpace: linearSpace,
+                .cacheIntermediates: false
+            ]
+            let context = CIContext(mtlDevice: device, options: options)
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let didRender: Bool = halfBits.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                context.render(
+                    normalized,
+                    toBitmap: base,
+                    rowBytes: width * 4 * MemoryLayout<UInt16>.stride,
+                    bounds: bounds,
+                    format: .RGBAh,
+                    colorSpace: linearSpace
+                )
+                return true
+            }
+            guard didRender else {
+                throw RawDemosaicError.renderFailed
+            }
+            return (halfBits, width, height)
         }
         let health = sanitizeHalfFloatRGBAInPlace(
-            &halfBits,
-            pixelCount: pixelCount,
+            &rendered.bits,
+            pixelCount: rendered.width * rendered.height,
             maximumLinearValue: maximumLinearRadiance
         )
-        let texture = try makeHalfFloatTexture(bits: halfBits, width: width, height: height, device: device)
+        let texture = try makeHalfFloatTexture(
+            bits: rendered.bits,
+            width: rendered.width,
+            height: rendered.height,
+            device: device
+        )
         return (texture, health)
     }
 
     /// Applies the canonical linear ProRAW / Bayer RAW recipe (WWDC21 "Capture and process ProRAW"):
     /// zero baseline exposure, shadow bias, boost, local tone map, contrast, detail, noise
     /// reduction, EDR and gamut mapping. The camera's as-shot neutral chromaticity is preserved.
+    ///
+    /// Every optional setter is guarded with `responds(to:)` because Core Image's
+    /// `CIRAWFilterImpl` on newer iOS releases does not implement every SDK-declared property
+    /// (`setDraftModeEnabled:` throws an unrecognized-selector exception on iOS 27).
     static func configureNeutralFilter(
         _ filter: CIRAWFilter,
         neutralChromaticity: CGPoint? = nil
     ) {
-        filter.isDraftModeEnabled = false
+        let rawFilter = filter
+        func apply(_ selector: String, _ body: () -> Void) {
+            guard (rawFilter as NSObject).responds(to: NSSelectorFromString(selector)) else { return }
+            body()
+        }
+        // Draft mode is not needed for a one-shot capture and is absent on newer CIRAWFilterImpl.
+        apply("setDraftModeEnabled:") { rawFilter.isDraftModeEnabled = false }
         // Exposure & tone controls: all neutral ⇒ linear scene response (mid-gray ≈ 0.18).
-        filter.baselineExposure = 0
-        filter.exposure = 0
-        filter.shadowBias = 0
-        filter.boostAmount = 0
-        filter.boostShadowAmount = 0
-        filter.localToneMapAmount = 0
-        filter.contrastAmount = 0
-        filter.detailAmount = 0
+        apply("setBaselineExposure:") { rawFilter.baselineExposure = 0 }
+        apply("setExposure:") { rawFilter.exposure = 0 }
+        apply("setShadowBias:") { rawFilter.shadowBias = 0 }
+        apply("setBoostAmount:") { rawFilter.boostAmount = 0 }
+        apply("setBoostShadowAmount:") { rawFilter.boostShadowAmount = 0 }
+        apply("setLocalToneMapAmount:") { rawFilter.localToneMapAmount = 0 }
+        apply("setContrastAmount:") { rawFilter.contrastAmount = 0 }
+        apply("setDetailAmount:") { rawFilter.detailAmount = 0 }
+        apply("setSharpnessAmount:") { rawFilter.sharpnessAmount = 0 }
         // Noise reduction & domain shaping are disabled: film grain / optical halation need
         // honest sensor data, and Apple's NR / gamut mapping / EDR all distort linear light.
-        filter.luminanceNoiseReductionAmount = 0
-        filter.colorNoiseReductionAmount = 0
-        filter.extendedDynamicRangeAmount = 0
-        filter.isGamutMappingEnabled = false
+        apply("setLuminanceNoiseReductionAmount:") { rawFilter.luminanceNoiseReductionAmount = 0 }
+        apply("setColorNoiseReductionAmount:") { rawFilter.colorNoiseReductionAmount = 0 }
+        apply("setExtendedDynamicRangeAmount:") { rawFilter.extendedDynamicRangeAmount = 0 }
+        apply("setGamutMappingEnabled:") { rawFilter.isGamutMappingEnabled = false }
         // Highlight recovery (enabled by default in CIRAWFilter) reconstructs over-exposed
         // channels from neighboring data and avoids magenta sensor-clip artifacts, so it is left
         // at its default: the explicit `isHighlightRecoveryEnabled` toggle only exists in newer
@@ -196,7 +215,7 @@ enum RawDemosaic {
            neutralChromaticity.x.isFinite, neutralChromaticity.y.isFinite,
            neutralChromaticity.x > 0.05, neutralChromaticity.x < 0.95,
            neutralChromaticity.y > 0.05, neutralChromaticity.y < 0.95 {
-            filter.neutralChromaticity = neutralChromaticity
+            apply("setNeutralChromaticity:") { rawFilter.neutralChromaticity = neutralChromaticity }
         }
     }
 

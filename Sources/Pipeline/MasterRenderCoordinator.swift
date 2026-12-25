@@ -195,7 +195,93 @@ final class MasterRenderCoordinator: Sendable {
 
     // MARK: - Mode dispatch
 
+    /// Working long-edge cap for `.fullCinemaExport`: `3072 px` on ≥ 10 GB devices, `2048 px`
+    /// on 6–8 GB devices. Prevents full-sensor 48MP film/optical heap allocations from stacking
+    /// past the iOS per-process jetsam limit.
+    static func fullExportWorkingLongEdge(totalPhysicalBytes: UInt64) -> Int {
+        totalPhysicalBytes >= 10_000_000_000 ? 3072 : 2048
+    }
+
     private func renderResolved(
+        inputTexture: sending MTLTexture,
+        metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
+        depthArchive: DepthMapArchive?,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        demosaicMilliseconds: Double
+    ) async throws -> MasterRenderResult {
+        // Cap `.fullCinemaExport` working resolution BEFORE Film V2 / Optical allocate textures:
+        // a 48MP rgba32Float frame alone is 774 MB, so 5-6 transient stages would exceed 6 GB.
+        if request.qualityTier == .fullCinemaExport,
+           max(inputTexture.width, inputTexture.height) > 1,
+           let device = MTLCreateSystemDefaultDevice() {
+            let cap = Self.fullExportWorkingLongEdge(
+                totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
+            )
+            let sourceWidth = max(inputTexture.width, 1)
+            let sourceHeight = max(inputTexture.height, 1)
+            if max(sourceWidth, sourceHeight) > cap {
+                let resized = try await opticalPipeline.readDownsampledTextureRGB(
+                    inputTexture,
+                    maxLongEdge: cap
+                )
+                let workingTexture: MTLTexture = try autoreleasepool {
+                    try Self.makeLinearTexture(
+                        rgb: resized.rgb,
+                        width: resized.width,
+                        height: resized.height,
+                        device: device
+                    )
+                }
+                // Tap-to-focus pixels are expressed in source-sensor coordinates: rescale them
+                // into the capped working texture so retroactive focus stays on the tapped subject.
+                let scaleX = Double(resized.width) / Double(sourceWidth)
+                let scaleY = Double(resized.height) / Double(sourceHeight)
+                let workingRequest = RenderRequest(
+                    mode: request.mode,
+                    stock: request.stock,
+                    lens: request.lens,
+                    aperture: request.aperture,
+                    manualFocalLengthMM: request.manualFocalLengthMM,
+                    manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+                    focusTapX: request.focusTapX.map {
+                        min(max(Int((Double($0) * scaleX).rounded()), 0), max(resized.width - 1, 0))
+                    },
+                    focusTapY: request.focusTapY.map {
+                        min(max(Int((Double($0) * scaleY).rounded()), 0), max(resized.height - 1, 0))
+                    },
+                    overrides: request.overrides,
+                    qualityTier: request.qualityTier,
+                    applyGlare: request.applyGlare,
+                    applyDistortion: request.applyDistortion,
+                    maxCoCPx: request.maxCoCPx,
+                    backgroundSamplesOverride: request.backgroundSamplesOverride,
+                    foregroundSamplesOverride: request.foregroundSamplesOverride
+                )
+                return try await dispatchResolved(
+                    inputTexture: workingTexture,
+                    metadata: metadata,
+                    depthMap: depthMap,
+                    depthArchive: depthArchive,
+                    request: workingRequest,
+                    progress: progress,
+                    demosaicMilliseconds: demosaicMilliseconds
+                )
+            }
+        }
+        return try await dispatchResolved(
+            inputTexture: inputTexture,
+            metadata: metadata,
+            depthMap: depthMap,
+            depthArchive: depthArchive,
+            request: request,
+            progress: progress,
+            demosaicMilliseconds: demosaicMilliseconds
+        )
+    }
+
+    private func dispatchResolved(
         inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         depthMap: MetricDepthMap?,

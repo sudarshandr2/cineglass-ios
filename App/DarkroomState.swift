@@ -39,9 +39,12 @@ final class DarkroomState {
     // MARK: - Dependencies
 
     let lenses: [LensProfile]
+    /// Complete 26-lens catalog (6 calibrated legacy + 20 Surface & Stop patent lenses).
+    let lensCatalog: [LensProfile]
     /// Legacy 4-stock Film V2 roster (kept intact for Stage 4 parity + existing tests).
     let filmStocks: [FilmStockProfile]
-    /// Stage 9B complete 23-stock calibrated catalog (4 legacy + 19 new) used for discovery.
+    /// Stage 9B complete 23-stock calibrated catalog (4 legacy + 19 new) used for discovery and
+    /// by-id binding end-to-end.
     let filmCatalog: [FilmStockProfile]
     let sessionStore: DarkroomSessionStore
     let presetStore: PresetStore
@@ -156,6 +159,7 @@ final class DarkroomState {
 
     init(
         lenses: [LensProfile]? = nil,
+        lensCatalog: [LensProfile]? = nil,
         filmStocks: [FilmStockProfile]? = nil,
         filmCatalog: [FilmStockProfile]? = nil,
         sessionStore: DarkroomSessionStore = .shared,
@@ -168,6 +172,7 @@ final class DarkroomState {
         let loadedLenses = lenses ?? LensProfileLoader.loadAll(from: .main)
         let loadedStocks = filmStocks ?? FilmStockLoader.loadAll(from: .main)
         self.lenses = loadedLenses
+        self.lensCatalog = lensCatalog ?? LensProfileLoader.loadAllCatalog(from: .main)
         self.filmStocks = loadedStocks
         self.filmCatalog = filmCatalog ?? FilmStockLoader.loadCatalog(from: .main)
         self.sessionStore = sessionStore
@@ -195,13 +200,15 @@ final class DarkroomState {
     // MARK: - Derived state
 
     var selectedLens: LensProfile? {
-        lenses.first { $0.id == selectedLensId } ?? lenses.first
+        lenses.first { $0.id == selectedLensId }
+            ?? lensCatalog.first { $0.id == selectedLensId }
+            ?? lenses.first
     }
 
+    /// Active film stock bound directly by `FilmStockProfile.id` (no silent vision3 fallback).
     var selectedFilmStock: FilmStockProfile? {
         filmCatalog.first { $0.id == selectedFilmStockId }
             ?? filmStocks.first { $0.id == selectedFilmStockId }
-            ?? filmStocks.first
     }
 
     var hasActiveSession: Bool { activeSessionId != nil }
@@ -377,9 +384,10 @@ final class DarkroomState {
         activeSourceFormat = record.sourceFormat
         activeBaseMetadata = record.captureMetadata
         selectedLensId = record.lensId
-        let range = CameraControlState.apertureRange(
-            for: lenses.first(where: { $0.id == record.lensId }) ?? lenses.first
-        )
+        let savedLens = lenses.first(where: { $0.id == record.lensId })
+            ?? lensCatalog.first(where: { $0.id == record.lensId })
+            ?? lenses.first
+        let range = CameraControlState.apertureRange(for: savedLens)
         aperture = min(max(record.aperture, range.lowerBound), range.upperBound)
         focusPoint = record.focusPoint
         focusDistanceMeters = record.focusDistanceMeters
@@ -467,7 +475,9 @@ final class DarkroomState {
     }
 
     func selectLens(id: String) {
-        guard let lens = lenses.first(where: { $0.id == id }) else { return }
+        guard let lens = lensCatalog.first(where: { $0.id == id }) ?? lenses.first(where: { $0.id == id }) else {
+            return
+        }
         selectLens(lens)
     }
 
@@ -501,8 +511,11 @@ final class DarkroomState {
         resolvedFocusDistanceMeters = nil
     }
 
+    /// Binds any of the 23 calibrated film stocks by `FilmStockProfile.id` (stocks 5–23 included).
     func selectFilmStock(id: String) {
-        guard let stock = filmStocks.first(where: { $0.id == id }), selectedFilmStockId != id else { return }
+        guard let stock = filmCatalog.first(where: { $0.id == id })
+            ?? filmStocks.first(where: { $0.id == id }),
+              selectedFilmStockId != id else { return }
         selectedFilmStockId = id
         negativeFadeEnabled = stock.negativeFade.enabled
         printFadeEnabled = stock.printFade.enabled
@@ -539,12 +552,14 @@ final class DarkroomState {
 
     /// Applies a saved recipe to the current session and preview.
     func applyRecipe(_ recipe: CineGlassRecipe) {
-        if lenses.contains(where: { $0.id == recipe.lensId }) {
+        if lensCatalog.contains(where: { $0.id == recipe.lensId })
+            || lenses.contains(where: { $0.id == recipe.lensId }) {
             selectedLensId = recipe.lensId
         }
         let range = CameraControlState.apertureRange(for: selectedLens)
         aperture = min(max(recipe.aperture, range.lowerBound), range.upperBound)
-        if filmStocks.contains(where: { $0.id == recipe.filmStockId }) {
+        if filmCatalog.contains(where: { $0.id == recipe.filmStockId })
+            || filmStocks.contains(where: { $0.id == recipe.filmStockId }) {
             selectedFilmStockId = recipe.filmStockId
         }
         pipelineMode = recipe.pipelineMode
@@ -832,6 +847,15 @@ final class DarkroomState {
             exportErrorMessage = "Open a session before exporting."
             return
         }
+        ActionBreadcrumb.write("export:prepare")
+        // Free the resident CoreML Depth Pro 2 model BEFORE `.fullCinemaExport` allocates
+        // full-resolution Metal textures: depth is already cached, so CoreML RAM never overlaps
+        // the optical/film render heaps.
+        if depthMap != nil {
+            let estimator = DepthPro2CoreMLEstimator.shared
+            await estimator.unloadModel()
+            depthRuntime = await estimator.runtimeSnapshot()
+        }
         exportGeneration += 1
         let generation = exportGeneration
         isExporting = true
@@ -849,6 +873,7 @@ final class DarkroomState {
             if generation == exportGeneration {
                 isExporting = false
                 exportProgress = nil
+                ActionBreadcrumb.finish()
             }
         }
         do {
@@ -859,6 +884,7 @@ final class DarkroomState {
                 width: fullPixelWidth,
                 height: fullPixelHeight
             )
+            ActionBreadcrumb.write("export:render")
             let result = try await coordinator.render(
                 payload: payload,
                 request: request,
@@ -880,10 +906,12 @@ final class DarkroomState {
             guard result.encodedData != nil else {
                 throw MasterRenderError.encodingFailed
             }
+            ActionBreadcrumb.write("export:encode")
             // Stage 9B working aspect crop: reframes the exported HEIF/JPEG while the full
             // uncropped RAW DNG stays in DarkroomSessionStore.
             let exportData = try croppedMasterExportData(result: result, lens: lens, stock: stock)
             exportProgress = .savingPhase
+            ActionBreadcrumb.write("export:save")
             try await photoSaver.save(encodedData: exportData)
             guard generation == exportGeneration else { return }
             lastExportMilliseconds = result.totalMilliseconds
@@ -904,6 +932,7 @@ final class DarkroomState {
 
     private func handleExportProgress(_ event: OpticalStageProgress, generation: Int) {
         guard generation == exportGeneration, isExporting else { return }
+        ActionBreadcrumb.write("export:stage-\(event.stage)")
         exportProgress = RenderProgressState(opticalEvent: event)
         guard event.stage >= event.total else { return }
         // Stage 23 is the final optical pass; Film V2 Steps 6–15 run immediately after it.
@@ -913,6 +942,7 @@ final class DarkroomState {
             guard !Task.isCancelled, let self, self.exportGeneration == generation, self.isExporting else {
                 return
             }
+            ActionBreadcrumb.write("export:film")
             self.exportProgress = .filmPhase
         }
     }
@@ -933,6 +963,11 @@ final class DarkroomState {
             exportErrorMessage = ChromagraphExporterError.engineUnavailable.errorDescription
             return
         }
+        ActionBreadcrumb.write("export:chromagraph-prepare")
+        // Chromagraph export never needs CoreML depth: unload it before full-res GPU decode.
+        let estimator = DepthPro2CoreMLEstimator.shared
+        await estimator.unloadModel()
+        depthRuntime = await estimator.runtimeSnapshot()
         isExporting = true
         exportErrorMessage = nil
         exportSuccessMessage = nil
@@ -948,6 +983,7 @@ final class DarkroomState {
             if generation == exportGeneration {
                 isExporting = false
                 exportProgress = nil
+                ActionBreadcrumb.finish()
             }
         }
         do {
@@ -964,6 +1000,10 @@ final class DarkroomState {
                 lensNativeGuide: lens.aspectRatioGuide,
                 orientation: exportOrientation
             )
+            ActionBreadcrumb.write("export:chromagraph-decode")
+            let workingCap = MasterRenderCoordinator.fullExportWorkingLongEdge(
+                totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
+            )
             let result = try await exporter.export(
                 dngData: dngData,
                 label: "\(sessionId.uuidString).dng",
@@ -971,11 +1011,12 @@ final class DarkroomState {
                 metadata: metadata,
                 filmTag: tag,
                 lutCubeText: nil,
-                maxLongEdge: nil,
+                maxLongEdge: CGFloat(workingCap),
                 crop: crop
             )
             guard generation == exportGeneration else { return }
             exportProgress = .savingPhase
+            ActionBreadcrumb.write("export:chromagraph-save")
             try await photoSaver.save(encodedData: result.encodedData)
             guard generation == exportGeneration else { return }
             lastExportMilliseconds = result.renderMilliseconds

@@ -16,7 +16,7 @@ struct FilmLabPopover: View {
         VStack(alignment: .leading, spacing: 10) {
             GlassPanelHeader(
                 title: "Film Lab",
-                subtitle: appState.selectedFilmStock.displayName,
+                subtitle: appState.selectedFilmStockDisplayName,
                 trailingText: appState.filmLab.isCustomized ? "CUSTOM" : nil,
                 onClose: { appState.dismissPanel() }
             )
@@ -56,25 +56,34 @@ struct FilmLabPopover: View {
     // MARK: - Stock
 
     private var stockRow: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ForEach(FilmStockOption.allCases) { option in
-                    stockChip(option)
+        Group {
+            if appState.filmCatalog.isEmpty {
+                Text("No film stocks bundled.")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+                    .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget, alignment: .leading)
+            } else {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(appState.filmCatalog) { profile in
+                            stockChip(profile)
+                        }
+                    }
+                    .padding(.vertical, 1)
                 }
+                .scrollIndicators(.hidden)
             }
-            .padding(.vertical, 1)
         }
-        .scrollIndicators(.hidden)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Film stock")
     }
 
-    private func stockChip(_ option: FilmStockOption) -> some View {
-        let isSelected = appState.selectedFilmStock == option
+    private func stockChip(_ profile: FilmStockProfile) -> some View {
+        let isSelected = appState.selectedFilmStockProfile?.id == profile.id
         return Button {
-            appState.selectFilmStock(option)
+            appState.selectFilmStock(id: profile.id)
         } label: {
-            Text(option.pillLabel)
+            Text(profile.resolvedShortCode)
                 .font(ThemeTokens.monoDigits(.caption, weight: .bold))
                 .lineLimit(1)
                 .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
@@ -93,7 +102,7 @@ struct FilmLabPopover: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel(option.displayName)
+        .accessibilityLabel(profile.displayName)
         .accessibilityValue(isSelected ? "Selected" : "")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }

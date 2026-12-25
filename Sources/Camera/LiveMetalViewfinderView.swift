@@ -25,6 +25,14 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         MTLCreateSystemDefaultDevice() != nil
     }
 
+    /// Landscape-normalized sensor aspect (`width >= height`), so a Portrait 90° swap can never
+    /// invert the tap-to-focus crop math.
+    var resolvedSensorLandscapeAspectRatio: Double {
+        let ratio = sensorLandscapeAspectRatio
+        guard ratio.isFinite, ratio > 0.05 else { return 4.0 / 3.0 }
+        return ratio >= 1.0 ? ratio : 1.0 / ratio
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -132,13 +140,30 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 x: min(max(location.x / view.bounds.width, 0), 1),
                 y: min(max(location.y / view.bounds.height, 0), 1)
             )
+            let sensorAspect = parent.resolvedSensorLandscapeAspectRatio
             let crop = AspectCropper.normalizedDisplayCrop(
                 workingLandscapeAspectRatio: parent.configuration.workingAspectRatio,
                 rotationSteps: parent.rotationSteps,
-                sensorLandscapeAspectRatio: parent.sensorLandscapeAspectRatio
+                sensorLandscapeAspectRatio: sensorAspect
             )
+            // Mirror the shader's centered aspect-fit: map the drawable tap into the fitted working
+            // frame and ignore taps on Matte Obsidian letterbox / pillarbox bars.
+            let workingAspect = LivePreviewUniforms.workingDisplayAspectRatio(
+                rotationSteps: parent.rotationSteps,
+                sensorLandscapeAspectRatio: sensorAspect,
+                crop: crop
+            )
+            let fit = LivePreviewUniforms.aspectFitNormalizedRect(
+                workingDisplayAspect: workingAspect,
+                drawableWidth: max(Int(view.bounds.width.rounded()), 1),
+                drawableHeight: max(Int(view.bounds.height.rounded()), 1)
+            )
+            let frameX = (viewNormalized.x - fit.origin.x) / max(fit.width, 1e-6)
+            let frameY = (viewNormalized.y - fit.origin.y) / max(fit.height, 1e-6)
+            guard frameX >= 0, frameX <= 1, frameY >= 0, frameY <= 1 else { return }
+            let frameNormalized = CGPoint(x: frameX, y: frameY)
             let sensorPoint = AspectCropper.sensorNormalizedPoint(
-                fromViewNormalized: viewNormalized,
+                fromViewNormalized: frameNormalized,
                 rotationSteps: parent.rotationSteps,
                 normalizedCrop: crop
             )

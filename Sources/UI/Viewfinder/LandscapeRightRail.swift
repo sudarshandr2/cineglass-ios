@@ -68,7 +68,7 @@ struct LandscapeRightRail: View {
         let isActive = appState.activePanel == .filmLab || appState.filmLab.isCustomized
         return GlassCircleButton(
             label: "Film Lab",
-            value: "\(appState.selectedFilmStock.displayName)\(appState.filmLab.isCustomized ? ", custom timing" : "")",
+            value: "\(appState.selectedFilmStockDisplayName)\(appState.filmLab.isCustomized ? ", custom timing" : "")",
             hint: "Opens stock, printer lights, halation, and grain.",
             diameter: layout.railReelButton.width,
             isActive: isActive,

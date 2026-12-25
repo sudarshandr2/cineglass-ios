@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import simd
 
@@ -8,9 +9,63 @@ struct LivePreviewUniforms: Sendable, Equatable {
     var look: SIMD4<Float>       // x=mode, y=vignette, z=tintStrength, w=glareStrength
     var tint: SIMD4<Float>       // rgb=glassTint, w=distortionK1
     var halation: SIMD4<Float>   // x=threshold, y=strength, z=radius, w=peakingThreshold
-    var extra: SIMD4<Float>      // x=peakingGain, y=contrast, z=glowTintStrength, w=sourceGlowScale
+    var extra: SIMD4<Float>      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
     var crop: SIMD4<Float>       // x=originX, y=originY, z=width, w=height (normalized rotated-frame crop)
-    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight, z=flags(bit0 fullRange), w=reserved
+    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange), w=reserved
+
+    /// Landscape-normalized sensor dimensions (`width >= height`) + display rotation steps.
+    ///
+    /// A portrait-oriented buffer (as delivered in some Portrait configurations) is swapped to
+    /// landscape `width >= height` so the aspect ratio is never accidentally inverted 90°; the
+    /// working crop + rotation math then runs identically in Portrait and Landscape.
+    static func normalizedSensorSize(
+        sourceWidth: Int,
+        sourceHeight: Int
+    ) -> (width: Int, height: Int) {
+        let w = max(sourceWidth, 1)
+        let h = max(sourceHeight, 1)
+        return w >= h ? (w, h) : (h, w)
+    }
+
+    /// Display aspect ratio (`width ÷ height`) of the working frame after rotation + crop.
+    static func workingDisplayAspectRatio(
+        rotationSteps: Int,
+        sensorLandscapeAspectRatio: Double,
+        crop: CGRect
+    ) -> Double {
+        let raw = sensorLandscapeAspectRatio.isFinite && sensorLandscapeAspectRatio > 0
+            ? sensorLandscapeAspectRatio
+            : 4.0 / 3.0
+        let sensor = raw >= 1.0 ? raw : 1.0 / raw
+        let steps = ((rotationSteps % 4) + 4) % 4
+        let rotatedAspect = steps % 2 == 1 ? 1.0 / sensor : sensor
+        let cropWidth = crop.width.isFinite && crop.width > 0 ? crop.width : 1.0
+        let cropHeight = crop.height.isFinite && crop.height > 0 ? crop.height : 1.0
+        let aspect = rotatedAspect * cropWidth / cropHeight
+        return aspect.isFinite && aspect > 0 ? aspect : rotatedAspect
+    }
+
+    /// Centered normalized sub-rect (`0...1`) of the drawable where the working frame is
+    /// aspect-fit (letterboxed / pillarboxed). Mirrors `liveCompositePixel` in
+    /// `LiveViewfinder.metal`; identical inputs yield `(0, 0, 1, 1)` (1.0× FOV scale).
+    static func aspectFitNormalizedRect(
+        workingDisplayAspect: Double,
+        drawableWidth: Int,
+        drawableHeight: Int
+    ) -> CGRect {
+        let w = Double(max(drawableWidth, 1))
+        let h = Double(max(drawableHeight, 1))
+        guard workingDisplayAspect.isFinite, workingDisplayAspect > 0.001 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let drawableAspect = w / h
+        if drawableAspect > workingDisplayAspect {
+            let widthFraction = workingDisplayAspect / drawableAspect
+            return CGRect(x: (1.0 - widthFraction) * 0.5, y: 0, width: widthFraction, height: 1)
+        }
+        let heightFraction = drawableAspect / workingDisplayAspect
+        return CGRect(x: 0, y: (1.0 - heightFraction) * 0.5, width: 1, height: heightFraction)
+    }
 
     /// Builds the ABI block for one drawable + live frame size. The working-aspect center crop is
     /// derived from the actual rotated sensor dimensions (`sourceWidth × sourceHeight`), so a 4:3
@@ -23,10 +78,11 @@ struct LivePreviewUniforms: Sendable, Equatable {
         sourceHeight: Int,
         fullRange: Bool = true
     ) -> LivePreviewUniforms {
+        let sensor = normalizedSensorSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
         let crop = AspectCropper.normalizedDisplayCrop(
             workingLandscapeAspectRatio: configuration.workingAspectRatio,
             rotationSteps: configuration.rotationSteps,
-            sensorLandscapeAspectRatio: Double(max(sourceWidth, 1)) / Double(max(sourceHeight, 1))
+            sensorLandscapeAspectRatio: Double(sensor.width) / Double(sensor.height)
         )
         return LivePreviewUniforms(
             viewport: SIMD4<Float>(
@@ -57,7 +113,7 @@ struct LivePreviewUniforms: Sendable, Equatable {
                 configuration.peakingGain,
                 configuration.contrast,
                 configuration.glowTintStrength,
-                1.0
+                configuration.stockSaturation
             ),
             crop: SIMD4<Float>(
                 Float(crop.origin.x),
@@ -66,8 +122,8 @@ struct LivePreviewUniforms: Sendable, Equatable {
                 Float(crop.size.height)
             ),
             meta: SIMD4<UInt32>(
-                UInt32(clamping: max(sourceWidth, 1)),
-                UInt32(clamping: max(sourceHeight, 1)),
+                UInt32(clamping: sensor.width),
+                UInt32(clamping: sensor.height),
                 fullRange ? 1 : 0,
                 0
             )

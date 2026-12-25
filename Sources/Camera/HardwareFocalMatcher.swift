@@ -114,18 +114,111 @@ enum HardwareFocalMatcher {
         return (total, zoom, cropZone, min(effectiveMP, megapixels))
     }
 
-    /// Selects the optimal physical rear camera + zoom for a 35mm-equivalent target focal length.
+    /// Selects the physical rear camera + zoom for a 35mm-equivalent target focal length.
+    ///
+    /// Explicit focal-range routing (iPhone 17 Pro Max = 13mm Ultra Wide / 24mm Main Wide /
+    /// 100mm Telephoto):
+    /// * `< 24mm` (`12`, `13`, `21mm`) → Ultra Wide at `max(1.0, f / 13)` (wide-limited below 13mm).
+    /// * `24–99mm` → Main Wide at `f / 24` (or the device's Telephoto once `f` reaches that tele's
+    ///   native focal length, e.g. 77mm on iPhone 14 Pro, 120mm on iPhone 15/16 Pro).
+    /// * `100mm+` → Telephoto at `f / 100` when the physical tele exists and is not longer than
+    ///   the target (iPhone 17 Pro Max 100mm), otherwise the best feasible camera (wide-limited).
     static func match(
         targetFocalLength35mm target: Double,
         in descriptors: [PhysicalLensDescriptor]
     ) -> HardwareFocalMatch? {
         guard !descriptors.isEmpty else { return nil }
         let targetFocal = target.isFinite && target > 0 ? target : 24.0
+
+        let ultraWide = descriptors
+            .filter { $0.kind == .ultraWide && $0.nativeFocalLength35mm > 0 }
+            .min { lhs, rhs in
+                if lhs.nativeFocalLength35mm != rhs.nativeFocalLength35mm {
+                    return lhs.nativeFocalLength35mm < rhs.nativeFocalLength35mm
+                }
+                return lhs.id < rhs.id
+            }
+        let wide = descriptors
+            .filter { $0.kind == .wide && $0.nativeFocalLength35mm > 0 }
+            .min { lhs, rhs in
+                let lhsDelta = abs(lhs.nativeFocalLength35mm - 24.0)
+                let rhsDelta = abs(rhs.nativeFocalLength35mm - 24.0)
+                if lhsDelta != rhsDelta { return lhsDelta < rhsDelta }
+                return lhs.id < rhs.id
+            }
+        let telephoto = descriptors
+            .filter { $0.kind == .telephoto && $0.nativeFocalLength35mm > 0 }
+            .min { lhs, rhs in
+                if lhs.nativeFocalLength35mm != rhs.nativeFocalLength35mm {
+                    return lhs.nativeFocalLength35mm < rhs.nativeFocalLength35mm
+                }
+                return lhs.id < rhs.id
+            }
+
+        // 1. Ultra-wide first lens (< 24mm): route directly to the widest physical Ultra Wide.
+        if targetFocal < 24.0, let ultraWide {
+            let native = max(ultraWide.nativeFocalLength35mm, 1.0)
+            let zoom = max(1.0, targetFocal / native)
+            let effective = native * zoom
+            let limited = targetFocal < native - 1e-9
+            let scored = score(descriptor: ultraWide, targetFocalLength35mm: max(targetFocal, native))
+            return makeMatch(
+                descriptor: ultraWide,
+                target: targetFocal,
+                zoom: zoom,
+                effective: effective,
+                score: scored.score,
+                isOpticalCropZone: scored.isOpticalCropZone,
+                effectiveMP: scored.effectiveMegapixels,
+                isWideLimited: limited
+            )
+        }
+
+        // 2. Telephoto reach: when the physical tele's native focal is not longer than the target
+        //    (100mm+ on iPhone 17 Pro Max; 77mm+/120mm+ on older Pro telephotos). Targets below
+        //    the tele's native focal (e.g. 93mm with a 100mm tele) stay on the Main Wide.
+        if let telephoto,
+           telephoto.nativeFocalLength35mm <= targetFocal + 1e-9 {
+            let native = max(telephoto.nativeFocalLength35mm, 1.0)
+            let zoom = max(1.0, targetFocal / native)
+            let effective = native * zoom
+            let scored = score(descriptor: telephoto, targetFocalLength35mm: targetFocal)
+            return makeMatch(
+                descriptor: telephoto,
+                target: targetFocal,
+                zoom: zoom,
+                effective: effective,
+                score: scored.score,
+                isOpticalCropZone: scored.isOpticalCropZone,
+                effectiveMP: scored.effectiveMegapixels,
+                isWideLimited: false
+            )
+        }
+
+        // 3. Main Wide: 24–99mm on iPhone 17 Pro Max (and any target below the tele's native focal).
+        if let wide {
+            let native = max(wide.nativeFocalLength35mm, 1.0)
+            let zoom = max(1.0, targetFocal / native)
+            let effective = native * zoom
+            let limited = targetFocal < native - 1e-9
+            let scored = score(descriptor: wide, targetFocalLength35mm: max(targetFocal, native))
+            return makeMatch(
+                descriptor: wide,
+                target: targetFocal,
+                zoom: zoom,
+                effective: effective,
+                score: scored.score,
+                isOpticalCropZone: scored.isOpticalCropZone,
+                effectiveMP: scored.effectiveMegapixels,
+                isWideLimited: limited
+            )
+        }
+
+        // 4. Unusual catalog fallback (no wide / ultra-wide kind): keep the published S(c) ranking.
         let feasible = descriptors.filter {
             $0.nativeFocalLength35mm > 0 && $0.nativeFocalLength35mm <= targetFocal * feasibleApertureMargin
         }
         if feasible.isEmpty {
-            // Wide-limited fallback: widest physical camera at 1.0× (target is wider than hardware).
             guard let widest = descriptors.min(by: { lhs, rhs in
                 if lhs.nativeFocalLength35mm != rhs.nativeFocalLength35mm {
                     return lhs.nativeFocalLength35mm < rhs.nativeFocalLength35mm
@@ -134,18 +227,15 @@ enum HardwareFocalMatcher {
             }) else { return nil }
             let native = max(widest.nativeFocalLength35mm, 1.0)
             let evaluated = score(descriptor: widest, targetFocalLength35mm: native)
-            return HardwareFocalMatch(
-                descriptorID: widest.id,
-                lensKind: widest.kind,
-                nativeFocalLength35mm: widest.nativeFocalLength35mm,
-                targetFocalLength35mm: targetFocal,
-                zoomFactor: 1.0,
-                effectiveFocalLength35mm: native,
+            return makeMatch(
+                descriptor: widest,
+                target: targetFocal,
+                zoom: 1.0,
+                effective: native,
                 score: evaluated.score,
-                isHardwareWideLimited: true,
                 isOpticalCropZone: false,
-                effectiveMegapixels: maximumMegapixels(of: widest),
-                nativeApertureN: nativeApertureEstimate(for: widest.kind)
+                effectiveMP: evaluated.effectiveMegapixels,
+                isWideLimited: true
             )
         }
         var best: (descriptor: PhysicalLensDescriptor, score: Double, zoom: Double, crop: Bool, effectiveMP: Double)?
@@ -162,18 +252,40 @@ enum HardwareFocalMatcher {
         }
         guard let winner = best else { return nil }
         let native = max(winner.descriptor.nativeFocalLength35mm, 1.0)
-        return HardwareFocalMatch(
-            descriptorID: winner.descriptor.id,
-            lensKind: winner.descriptor.kind,
-            nativeFocalLength35mm: winner.descriptor.nativeFocalLength35mm,
-            targetFocalLength35mm: targetFocal,
-            zoomFactor: winner.zoom,
-            effectiveFocalLength35mm: native * winner.zoom,
+        return makeMatch(
+            descriptor: winner.descriptor,
+            target: targetFocal,
+            zoom: winner.zoom,
+            effective: native * winner.zoom,
             score: winner.score,
-            isHardwareWideLimited: false,
             isOpticalCropZone: winner.crop,
-            effectiveMegapixels: winner.effectiveMP,
-            nativeApertureN: nativeApertureEstimate(for: winner.descriptor.kind)
+            effectiveMP: winner.effectiveMP,
+            isWideLimited: false
+        )
+    }
+
+    private static func makeMatch(
+        descriptor: PhysicalLensDescriptor,
+        target: Double,
+        zoom: Double,
+        effective: Double,
+        score: Double,
+        isOpticalCropZone: Bool,
+        effectiveMP: Double,
+        isWideLimited: Bool
+    ) -> HardwareFocalMatch {
+        HardwareFocalMatch(
+            descriptorID: descriptor.id,
+            lensKind: descriptor.kind,
+            nativeFocalLength35mm: descriptor.nativeFocalLength35mm,
+            targetFocalLength35mm: target,
+            zoomFactor: zoom,
+            effectiveFocalLength35mm: effective,
+            score: score,
+            isHardwareWideLimited: isWideLimited,
+            isOpticalCropZone: isOpticalCropZone,
+            effectiveMegapixels: effectiveMP,
+            nativeApertureN: nativeApertureEstimate(for: descriptor.kind)
         )
     }
 

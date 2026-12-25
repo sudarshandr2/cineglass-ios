@@ -54,6 +54,9 @@ actor CameraActor {
     private var isConfigured = false
     private var isRunning = false
     private var isStarting = false
+    /// `true` while one capture transaction is in flight: blocks lens / zoom / ProRAW mode
+    /// reconfiguration from interleaving with validated photo settings until the shot finishes.
+    private var isCaptureInFlight = false
     /// `true` when the session rolled back to `.photo` + built-in wide after an aggressive failure.
     private(set) var didUseSafeFallback = false
 
@@ -145,7 +148,10 @@ actor CameraActor {
             if let clamped = Self.clampedPhotoDimensions(of: target) {
                 session.beginConfiguration()
                 defer { session.commitConfiguration() }
-                pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                pipeline.prepareForActiveFormat(
+                    maxPhotoDimensions: clamped,
+                    activeFormatSupported: Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
+                )
             }
             pipeline.updateVideoRotationAngle(rotation)
 
@@ -269,21 +275,34 @@ actor CameraActor {
         captureMode = mode
         let resolved = resolvedCaptureResolution(requested: resolution, mode: mode)
         captureResolution = resolved
-        if isConfigured {
+        if isConfigured, !isCaptureInFlight {
             // Pre-warm the RAW pipeline at mode selection so the shutter press does not pay the
             // Apple ProRAW ↔ Bayer RAW reconfiguration cost.
-            await ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolved))
+            await ensureRawPipeline(
+                prefersProRAW: prefersProRAW(
+                    mode: mode,
+                    resolution: resolved,
+                    zoomFactor: Double(device?.videoZoomFactor ?? 1.0)
+                )
+            )
         }
         return resolved
     }
 
-    /// `true` when the requested mode / resolution needs Apple ProRAW formats (24MP+ Native Film
-    /// or ProRAW Max); Process Zero and 12MP Native Film prefer true single-frame Bayer RAW.
-    private func prefersProRAW(mode: CaptureProcessingMode, resolution: CaptureProcessingMode.Resolution?) -> Bool {
+    /// `true` when the requested mode / resolution (or the current hardware zoom) needs Apple
+    /// ProRAW formats: 24MP+ Native Film, ProRAW Max, or any RAW request while the camera is
+    /// zoomed (Bayer RAW is only legal at strictly 1.0x hardware zoom).
+    private func prefersProRAW(
+        mode: CaptureProcessingMode,
+        resolution: CaptureProcessingMode.Resolution?,
+        zoomFactor: Double = 1.0
+    ) -> Bool {
+        let isZoomed = zoomFactor.isFinite && zoomFactor > 1.0 + 1e-3
         switch mode {
-        case .appleProRAW: true
-        case .nativeFilm: (resolution?.rawValue ?? 12) > CaptureProcessingMode.Resolution.mp12.rawValue
-        case .processZero, .appleMaxProcessed: false
+        case .appleProRAW: return true
+        case .nativeFilm: return isZoomed || (resolution?.rawValue ?? 12) > CaptureProcessingMode.Resolution.mp12.rawValue
+        case .processZero: return isZoomed
+        case .appleMaxProcessed: return false
         }
     }
 
@@ -337,6 +356,7 @@ actor CameraActor {
     /// @ 2.125×, `Q 28` → Main 24mm @ 1.17×, `HC 150` 93mm → Main 24mm @ 3.875×).
     @discardableResult
     func selectLens(_ lens: LensProfile, autoZoom: Bool = true) async throws -> CameraTelemetry {
+        guard !isCaptureInFlight else { return makeTelemetry() }
         // Stage 9B: patent-prescription lenses route through the optimal physical camera + zoom
         // selector (`HardwareFocalMatcher`) instead of the legacy focal-length mapper.
         if lens.prescription != nil {
@@ -367,6 +387,7 @@ actor CameraActor {
     /// `effectiveFocalLength35mm` is retained for Depth Pro 2 capture metadata.
     @discardableResult
     func selectCinemaLens(_ lens: LensProfile, autoZoom: Bool = true) async throws -> CameraTelemetry {
+        guard !isCaptureInFlight else { return makeTelemetry() }
         activeLens = lens
         controlState.lensID = lens.id
         controlState.aperture = lens.defaultAperture
@@ -420,6 +441,7 @@ actor CameraActor {
     /// applies the exact zoom instantly for zero-latency scrubbing.
     @discardableResult
     func setManualFocalLength(_ focalLength35mm: Double) async throws -> CameraTelemetry {
+        guard !isCaptureInFlight else { return makeTelemetry() }
         let clamped = FocalLengthMapper.clampFocalLength35mm(focalLength35mm)
         controlState.isFocalLengthManual = true
         controlState.targetFocalLength35mm = clamped
@@ -442,6 +464,7 @@ actor CameraActor {
         _ descriptorID: String,
         cropFocalLength35mm: Double? = nil
     ) async throws -> CameraTelemetry {
+        guard !isCaptureInFlight else { return makeTelemetry() }
         guard let descriptor = catalog.first(where: { $0.id == descriptorID }),
               let targetDevice = devicesByID[descriptorID] else {
             throw CameraError.configurationFailed("That physical lens is not available on this device.")
@@ -574,9 +597,10 @@ actor CameraActor {
         }
         controlState = state
         captureMode = mode
+        isCaptureInFlight = true
+        defer { isCaptureInFlight = false }
         let resolvedResolution = resolvedCaptureResolution(requested: resolution, mode: mode)
         captureResolution = resolvedResolution
-        await ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolvedResolution))
         let activeDescriptor = activePhysicalLens() ?? descriptor
 
         let clampedTarget = FocalLengthMapper.clampFocalLength35mm(state.targetFocalLength35mm)
@@ -591,6 +615,22 @@ actor CameraActor {
         }
 
         let zoomFactor = Double(device.videoZoomFactor)
+        // Decide RAW flavour AFTER the capture-time zoom adjustment: Bayer RAW is only legal at
+        // strictly 1.0x, so zoomed Process Zero / 12MP Native Film must enable Apple ProRAW first.
+        await ensureRawPipeline(
+            prefersProRAW: prefersProRAW(
+                mode: mode,
+                resolution: resolvedResolution,
+                zoomFactor: zoomFactor
+            )
+        )
+        // Re-validate after the ensureRawPipeline suspension: a lens/format switch could have
+        // interleaved while awaiting; never build settings against a stale device snapshot.
+        guard let liveDevice = self.device,
+              liveDevice.uniqueID == device.uniqueID,
+              isConfigured, isRunning else {
+            throw CameraError.captureFailed("The camera changed during capture; tap the shutter again.")
+        }
         let shutterSeconds = CMTimeGetSeconds(device.exposureDuration)
         let iso = device.iso
         let aperture = ManualExposureController.clampedAperture(state.aperture, for: activeLens)
@@ -623,8 +663,109 @@ actor CameraActor {
             flashMode: flashMode,
             lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData
         )
-        let settings = pipeline.makeSettings(for: request, lens: activeDescriptor)
-        return try await runCapture(settings: settings, metadata: metadata)
+        return try await captureValidated(
+            request: request,
+            descriptor: activeDescriptor,
+            on: device,
+            metadata: metadata
+        )
+    }
+
+    /// Atomic capture transaction on `CameraSessionQueue`: verifies `session.isRunning` + photo
+    /// output video connection, synchronizes `photoOutput.maxPhotoDimensions` to an exact active
+    /// format member, refreshes capabilities, builds validated settings AND invokes
+    /// `capturePhoto(with:delegate:)` inside ONE serial-queue closure. No actor reentrancy or
+    /// concurrent session reconfiguration can interleave between validation and capture.
+    private func captureValidated(
+        request: CapturePipelineRequest,
+        descriptor: PhysicalLensDescriptor,
+        on device: AVCaptureDevice,
+        metadata: CaptureMetadata
+    ) async throws -> CapturedFramePayload {
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let deviceBox = QueueConfinedBox(device)
+        let descriptorBox = QueueConfinedBox(descriptor)
+        let requestBox = QueueConfinedBox(request)
+        let metadataBox = QueueConfinedBox(metadata)
+        let sessionQueue = self.sessionQueue
+        let captureIDBox = CaptureIDBox()
+
+        do {
+            let payload: CapturedFramePayload = try await withCheckedThrowingContinuation { continuation in
+                Task {
+                    do {
+                        _ = try await sessionQueue.run {
+                            let session = sessionBox.value
+                            let pipeline = pipelineBox.value
+                            let target = deviceBox.value
+                            guard session.isRunning else {
+                                throw CameraError.captureFailed("The capture session is not running.")
+                            }
+                            guard let connection = pipeline.photoOutput.connection(with: .video),
+                                  connection.isActive else {
+                                throw CameraError.captureFailed("The photo output video connection is inactive.")
+                            }
+                            // Resolve the LIVE physical device from the session input: if a lens
+                            // switch interleaved before this serial-queue transaction, fail with a
+                            // catchable error BEFORE touching photoOutput with stale format data.
+                            let liveDevice = session.inputs
+                                .compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+                                .first
+                            guard let liveDevice,
+                                  liveDevice.uniqueID == target.uniqueID else {
+                                throw CameraError.captureFailed("The active lens changed before capture; tap the shutter again.")
+                            }
+                            let supported = Self.photoDimensions(from: liveDevice.activeFormat.supportedMaxPhotoDimensions)
+                            if let clamped = CameraSessionPolicy.clampedPhotoDimensions(nil, supported: supported) {
+                                let current = pipeline.photoOutput.maxPhotoDimensions
+                                let isExactMember = supported.contains {
+                                    $0.width == Int(current.width) && $0.height == Int(current.height)
+                                }
+                                if !isExactMember
+                                    || current.width != Int32(clamping: clamped.width)
+                                    || current.height != Int32(clamping: clamped.height) {
+                                    session.beginConfiguration()
+                                    _ = pipeline.syncMaxPhotoDimensions(clamped, activeFormatSupported: supported)
+                                    session.commitConfiguration()
+                                }
+                            }
+                            _ = pipeline.refreshCapabilities()
+                            let context = CaptureOutputContext(
+                                isSessionRunning: session.isRunning,
+                                isVideoConnectionActive: connection.isActive,
+                                activeFormatMaxPhotoDimensions: supported,
+                                videoZoomFactor: Double(liveDevice.videoZoomFactor)
+                            )
+                            let settings = try pipeline.makeSettings(
+                                for: requestBox.value,
+                                lens: descriptorBox.value,
+                                context: context
+                            )
+                            captureIDBox.set(settings.uniqueID)
+                            pipeline.startCapture(
+                                settings: settings,
+                                metadata: metadataBox.value,
+                                continuation: continuation
+                            )
+                            return true
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            if let captureID = captureIDBox.get() {
+                pipeline.releaseDelegate(for: captureID)
+            }
+            return payload
+        } catch {
+            if let captureID = captureIDBox.get() {
+                pipeline.releaseDelegate(for: captureID)
+            }
+            if let typed = error as? CameraError { throw typed }
+            throw CameraError.captureFailed(error.localizedDescription)
+        }
     }
 
     // MARK: - Telemetry
@@ -822,20 +963,53 @@ actor CameraActor {
         geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
     }
 
-    /// Highest photo-quality format that offers more pixels than the device's active format
-    /// (48MP-capable on modern Pro iPhones), or `nil` when the active format is already best.
+    /// Highest photo-quality **full-sensor 4:3 photo format** on the device (48MP-class 4:3 on
+    /// modern Pro iPhones), never a pre-cropped 16:9 video format. 4:3 is the sensor's native
+    /// still-photo field of view, so 24mm (1×) framing matches Apple's Camera FOV exactly.
     private static func bestPhotoFormat(for target: AVCaptureDevice) -> AVCaptureDevice.Format? {
         let currentDim = largestPhotoDimension(of: target.activeFormat)
-        let candidates = target.formats.filter(\.isHighestPhotoQualitySupported)
+        let currentCount = max(currentDim.pixelCount, formatPixelCount(target.activeFormat))
+        let currentIs43 = isFullSensor4By3(target.activeFormat)
+        let highestQuality = target.formats.filter(\.isHighestPhotoQualitySupported)
+        let fourThreeHighest = highestQuality.filter(isFullSensor4By3)
+        let fourThreeAll = target.formats.filter(isFullSensor4By3)
+        let candidates: [AVCaptureDevice.Format]
+        if !fourThreeHighest.isEmpty {
+            candidates = fourThreeHighest
+        } else if !fourThreeAll.isEmpty {
+            candidates = fourThreeAll
+        } else {
+            candidates = highestQuality
+        }
         guard let best = candidates.max(by: {
-            largestPhotoDimension(of: $0).pixelCount < largestPhotoDimension(of: $1).pixelCount
+            let lhs = max(largestPhotoDimension(of: $0).pixelCount, formatPixelCount($0))
+            let rhs = max(largestPhotoDimension(of: $1).pixelCount, formatPixelCount($1))
+            if lhs != rhs { return lhs < rhs }
+            return !$0.isHighestPhotoQualitySupported && $1.isHighestPhotoQualitySupported
         }) else { return nil }
         let bestDim = largestPhotoDimension(of: best)
-        guard bestDim.isValid else { return nil }
-        let isBetter = bestDim.pixelCount > currentDim.pixelCount
-            || (!target.activeFormat.isHighestPhotoQualitySupported && bestDim.pixelCount >= currentDim.pixelCount)
+        let bestCount = max(bestDim.pixelCount, formatPixelCount(best))
+        let bestIs43 = isFullSensor4By3(best)
+        guard bestDim.isValid || bestCount > 0 else { return nil }
+        let isBetter = bestCount > currentCount
+            || (!target.activeFormat.isHighestPhotoQualitySupported && bestCount >= currentCount)
+            || (!currentIs43 && bestIs43 && bestCount >= currentCount)
         guard isBetter, best != target.activeFormat else { return nil }
         return best
+    }
+
+    /// `true` when the format's frame is the sensor's native 4:3 still aspect.
+    private static func isFullSensor4By3(_ format: AVCaptureDevice.Format) -> Bool {
+        let dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        guard dimension.width > 0, dimension.height > 0 else { return false }
+        let long = Double(max(dimension.width, dimension.height))
+        let short = Double(min(dimension.width, dimension.height))
+        return abs(long / short - 4.0 / 3.0) <= 0.06
+    }
+
+    private static func formatPixelCount(_ format: AVCaptureDevice.Format) -> Int {
+        let dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return max(Int(dimension.width), 0) * max(Int(dimension.height), 0)
     }
 
     /// Upgrades the active device to the highest-quality format inside a `.inputPriority`
@@ -920,6 +1094,9 @@ actor CameraActor {
         if target.uniqueID == device?.uniqueID {
             return
         }
+        guard !isCaptureInFlight else {
+            throw CameraError.captureFailed("A capture is in progress; try again.")
+        }
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
         let targetBox = QueueConfinedBox(target)
@@ -962,7 +1139,10 @@ actor CameraActor {
                 session.addInput(newInput)
                 Self.applyBestPhotoFormat(on: newDevice)
                 if let clamped = Self.clampedPhotoDimensions(of: newDevice) {
-                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                    pipeline.prepareForActiveFormat(
+                        maxPhotoDimensions: clamped,
+                        activeFormatSupported: Self.photoDimensions(from: newDevice.activeFormat.supportedMaxPhotoDimensions)
+                    )
                 }
                 pipeline.updateVideoRotationAngle(rotation)
                 let inspected = HardwareLensCatalog.inspect(newDevice)
@@ -1196,15 +1376,6 @@ actor CameraActor {
         }
     }
 
-    private func runCapture(settings: AVCapturePhotoSettings, metadata: CaptureMetadata) async throws -> CapturedFramePayload {
-        let captureID = settings.uniqueID
-        defer { pipeline.releaseDelegate(for: captureID) }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            pipeline.startCapture(settings: settings, metadata: metadata, continuation: continuation)
-        }
-    }
-
     private func makeTelemetry() -> CameraTelemetry {
         guard let device else {
             return CameraTelemetry(
@@ -1248,5 +1419,24 @@ actor CameraActor {
             rawAvailable: pipeline.hasRawSupport,
             depthAvailable: pipeline.isDepthEnabled
         )
+    }
+}
+
+/// Lock-protected capture-settings unique ID handoff from the atomic session-queue capture
+/// transaction back to the `CameraActor` delegate-release cleanup.
+private final class CaptureIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int64?
+
+    func set(_ id: Int64) {
+        lock.lock()
+        value = id
+        lock.unlock()
+    }
+
+    func get() -> Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

@@ -87,7 +87,7 @@ struct ViewfinderTopBar: View {
         } label: {
             HStack(spacing: 5) {
                 FilmCanisterIcon(size: min(19, max(15, layout.filmStockPill.height * 0.42)))
-                Text(appState.selectedFilmStock.pillLabel)
+                Text(appState.selectedFilmStockPillLabel)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(ThemeTokens.tungstenAmber)
                     .lineLimit(1)
@@ -105,7 +105,7 @@ struct ViewfinderTopBar: View {
         }
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel("Film stock")
-        .accessibilityValue(appState.selectedFilmStock.displayName)
+        .accessibilityValue(appState.selectedFilmStockDisplayName)
         .accessibilityHint("Opens the film stock selector.")
     }
 

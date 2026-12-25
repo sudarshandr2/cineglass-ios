@@ -14,6 +14,9 @@ import UIKit
 @Observable
 final class AppState {
     let lenses: [LensProfile]
+    /// Complete 26-lens catalog (6 legacy + 20 Surface & Stop patent lenses) for the focal wheel
+    /// and Lens & Aperture sheet.
+    let lensCatalog: [LensProfile]
     /// Four real Stage 3 Film V2 profiles (`Resources/FilmStocks/*.json`) in deterministic roster order.
     let filmStocks: [FilmStockProfile]
     /// Stage 9B complete 23-stock calibrated catalog (4 legacy + 19 new) for discovery & selection.
@@ -113,7 +116,9 @@ final class AppState {
         sessionStore: DarkroomSessionStore = .shared
     ) {
         let loadedLenses = LensProfileLoader.loadAll(from: bundle)
+        let loadedLensCatalog = LensProfileLoader.loadAllCatalog(from: bundle)
         let loadedFilmStocks = FilmStockLoader.loadAll(from: bundle)
+        let loadedFilmCatalog = FilmStockLoader.loadCatalog(from: bundle)
         let initialLens = loadedLenses.first
         let initialControlState = initialLens.map { CameraControlState.auto(for: $0) } ?? .neutral
         let initialGeometry = HardwareCameraGeometry.iphoneProTriple
@@ -139,8 +144,14 @@ final class AppState {
         self.photoSaver = photoSaver
         self.sessionStore = sessionStore
         self.lenses = loadedLenses
+        self.lensCatalog = loadedLensCatalog
         self.filmStocks = loadedFilmStocks
-        self.filmCatalog = FilmStockLoader.loadCatalog(from: bundle)
+        self.filmCatalog = loadedFilmCatalog
+        let defaultStockID = loadedFilmCatalog.first?.id
+            ?? loadedFilmStocks.first?.id
+            ?? FilmStockOption.default.rawValue
+        self.selectedFilmStockID = defaultStockID
+        self.selectedFilmStock = FilmStockOption(rawValue: defaultStockID) ?? .default
         self.selectedLens = initialLens
         self.controlState = initialControlState
         self.geometry = initialGeometry
@@ -407,7 +418,7 @@ final class AppState {
         haptics.play(.manualTick)
     }
 
-    /// Current live Metal viewfinder configuration (active mode, lens, MF peaking, aspect crop).
+    /// Current live Metal viewfinder configuration (active mode, lens, stock, MF peaking, aspect crop).
     var livePreviewConfiguration: LivePreviewConfiguration {
         LivePreviewConfiguration.make(
             processingMode: captureMode,
@@ -415,7 +426,8 @@ final class AppState {
             focusPeaking: controlState.focusMode == .manual,
             lens: selectedLens,
             aspectOption: selectedAspectRatio,
-            orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation
+            orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation,
+            stock: selectedFilmStockProfile
         )
     }
 
@@ -745,20 +757,32 @@ final class AppState {
         return nil
     }
 
-    /// Active Film V2 profile bound 1:1 to the Stage 2 `FilmStockOption` roster identifier.
+    /// Active Film stock profile bound directly by `FilmStockProfile.id` end-to-end (no silent
+    /// legacy `vision3_500t_2383` fallback for catalog stocks 5–23).
     var selectedFilmStockProfile: FilmStockProfile? {
-        if let selectedFilmStockID,
-           let match = filmCatalog.first(where: { $0.id == selectedFilmStockID }) {
-            return match
+        if let selectedFilmStockID {
+            return filmCatalog.first(where: { $0.id == selectedFilmStockID })
+                ?? filmStocks.first(where: { $0.id == selectedFilmStockID })
         }
-        return FilmStockLoader.profile(for: selectedFilmStock, in: filmStocks)
-            ?? filmCatalog.first(where: { $0.id == selectedFilmStock.rawValue })
-            ?? filmStocks.first
+        return filmCatalog.first(where: { $0.id == selectedFilmStock.rawValue })
     }
 
-    /// Lenses ordered by ascending 35mm-equivalent focal length (28, 31, 43, 51, 85, 93).
+    /// Compact stock pill label for any of the 23 catalog stocks (`Portra 400`, `800T`, …).
+    var selectedFilmStockPillLabel: String {
+        if let profile = selectedFilmStockProfile {
+            return profile.resolvedShortCode
+        }
+        return selectedFilmStock.pillLabel
+    }
+
+    /// Full selected stock name for VoiceOver / Film Lab headers.
+    var selectedFilmStockDisplayName: String {
+        selectedFilmStockProfile?.displayName ?? selectedFilmStock.displayName
+    }
+
+    /// Lenses ordered by ascending 35mm-equivalent focal length (widest lens first, all 26).
     var focalOrderedLenses: [LensProfile] {
-        lenses.sorted { lhs, rhs in
+        lensCatalog.sorted { lhs, rhs in
             if lhs.equivalentFocalLength35mm != rhs.equivalentFocalLength35mm {
                 return lhs.equivalentFocalLength35mm < rhs.equivalentFocalLength35mm
             }
@@ -1055,12 +1079,22 @@ final class AppState {
         case .whiteBalance:
             ParameterScale.whiteBalance.index(nearestTo: controlState.whiteBalanceKelvin)
         case .filmStock:
-            selectedFilmStock.rosterIndex
+            filmCatalog.firstIndex(where: { $0.id == selectedFilmStockProfile?.id }) ?? 0
         }
     }
 
     /// Applies a detent from the scrubber (or VoiceOver adjustable action) as a manual override.
     func applyStep(_ stepIndex: Int, for parameter: ActiveParameterPopover) {
+        if case .filmStock = parameter {
+            let previousIndex = currentStepIndex(for: parameter)
+            guard !filmCatalog.isEmpty else { return }
+            let index = min(max(stepIndex, 0), filmCatalog.count - 1)
+            selectFilmStock(id: filmCatalog[index].id)
+            if currentStepIndex(for: parameter) != previousIndex {
+                haptics.play(.manualTick)
+            }
+            return
+        }
         let previousIndex = currentStepIndex(for: parameter)
         let wasManual = isParameterManual(parameter)
         let activeScale = scale(for: parameter)
@@ -1080,9 +1114,7 @@ final class AppState {
         case .whiteBalance:
             setManualWhiteBalance(kelvin: value)
         case .filmStock:
-            let options = FilmStockOption.allCases
-            guard options.indices.contains(index) else { return }
-            selectedFilmStock = options[index]
+            break
         }
 
         let didChange = currentStepIndex(for: parameter) != previousIndex || wasManual != isParameterManual(parameter)
@@ -1106,7 +1138,7 @@ final class AppState {
             controlState.resetWhiteBalanceToAuto()
             resetAutoWhiteBalanceOnCamera()
         case .filmStock:
-            selectedFilmStock = .default
+            selectFilmStock(.default)
         }
         haptics.play(.resetAuto)
     }
@@ -1131,7 +1163,7 @@ final class AppState {
         case .manualFocus:
             ParameterScale.manualFocus.index(nearestTo: Double(controlState.focusLensPosition ?? 0.5))
         case .filmStockPicker:
-            selectedFilmStock.rosterIndex
+            filmCatalog.firstIndex(where: { $0.id == selectedFilmStockProfile?.id }) ?? 0
         case .lensAperture, .optics, .filmLab:
             ParameterScale.aperture(for: selectedLens).index(nearestTo: controlState.aperture)
         }
@@ -1159,10 +1191,11 @@ final class AppState {
                 haptics.play(.manualTick)
             }
         case .filmStockPicker:
-            let options = FilmStockOption.allCases
-            let index = min(max(stepIndex, 0), options.count - 1)
-            if options.indices.contains(index), options[index] != selectedFilmStock {
-                selectFilmStock(options[index])
+            guard !filmCatalog.isEmpty else { return }
+            let index = min(max(stepIndex, 0), filmCatalog.count - 1)
+            let profile = filmCatalog[index]
+            if profile.id != selectedFilmStockProfile?.id {
+                selectFilmStock(id: profile.id)
             }
         case .lensAperture:
             let activeScale = ParameterScale.aperture(for: selectedLens)
@@ -1207,7 +1240,7 @@ final class AppState {
         case .lensAperture:
             controlState.isApertureManual || controlState.isFocalLengthManual
         case .filmStockPicker:
-            selectedFilmStock != .default
+            selectedFilmStockProfile?.id != FilmStockOption.default.rawValue
         case .optics, .filmLab:
             false
         }
@@ -1222,7 +1255,7 @@ final class AppState {
             case .shutter: ParameterScale.formatShutter(seconds: displayedShutterSeconds)
             case .iso: "ISO " + ParameterScale.formatISO(displayedISO)
             case .whiteBalance: ParameterScale.formatKelvin(controlState.whiteBalanceKelvin)
-            case .filmStock: selectedFilmStock.shortName
+            case .filmStock: selectedFilmStockProfile?.resolvedShortCode ?? selectedFilmStock.shortName
             }
         case .exposureBias:
             ParameterScale.formatExposureBias(controlState.exposureBiasEV) + " EV"
@@ -1234,7 +1267,7 @@ final class AppState {
                 return meters.formatted(.number.precision(.fractionLength(1)).grouping(.never)) + " m"
             } ?? "∞"
         case .filmStockPicker:
-            selectedFilmStock.shortName
+            selectedFilmStockProfile?.resolvedShortCode ?? selectedFilmStock.shortName
         case .lensAperture, .optics, .filmLab:
             ParameterScale.formatAperture(controlState.aperture)
         }
@@ -1472,11 +1505,17 @@ final class AppState {
         isCapturing = true
         let mode = captureMode
         let resolution = effectiveCaptureResolution
+        ActionBreadcrumb.write("capture:prepare")
         Task {
-            defer { isCapturing = false }
+            defer {
+                isCapturing = false
+                ActionBreadcrumb.finish()
+            }
             do {
+                ActionBreadcrumb.write("capture:photo")
                 let payload = try await camera.capturePhoto(state: controlState, mode: mode, resolution: resolution)
                 cameraError = nil
+                ActionBreadcrumb.write("capture:render-\(mode.rawValue)")
                 switch mode {
                 case .processZero:
                     await captureProcessZero(payload: payload)
@@ -1489,6 +1528,7 @@ final class AppState {
                 case .appleProRAW, .appleMaxProcessed:
                     await saveDirectAppleCapture(payload: payload, mode: mode)
                 }
+                ActionBreadcrumb.write("capture:persist")
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
@@ -1673,6 +1713,11 @@ final class AppState {
             await renderAndSaveFilmV2(payload: payload)
             return
         }
+        // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
+        // encoding / session persistence so peak RAM stays under the jetsam budget.
+        let estimator = DepthPro2CoreMLEstimator.shared
+        await estimator.unloadModel()
+        depthRuntime = await estimator.runtimeSnapshot()
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
         lastThumbnailData = result.encodedData ?? payload.heifData
         await persistCaptureSession(payload: payload, depthMap: result.depthMap)
@@ -1999,5 +2044,114 @@ final class AppState {
         } else {
             cameraError = .configurationFailed(error.localizedDescription)
         }
+    }
+}
+
+/// Tiny synchronous crash breadcrumb persisted at `Application Support/last_action_breadcrumb.txt`
+/// across `capture:*` and `export:*` stages. A process killed mid-render leaves a non-`complete`
+/// marker that Settings (`ModelDownloadSheet`) surfaces on the next launch.
+enum ActionBreadcrumb {
+    static let fileName = "last_action_breadcrumb.txt"
+    static let completeMarker = "complete"
+
+    private static let storage = ActionBreadcrumbStorage()
+
+    private static var fileURL: URL? {
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent(fileName)
+    }
+
+    /// Overwrites the breadcrumb with the stage currently executing (synchronous, tiny file).
+    /// Preserves an unresolved previous-run crash marker in memory the first time a new action
+    /// starts, so Settings still reports the crash even if a newer capture/export overwrites the
+    /// file before the user opens Settings.
+    static func write(_ stage: String) {
+        let isStage = stage != completeMarker
+        if isStage, storage.needsInspection() {
+            storage.archivePreviousIfNeeded(readFileStage())
+        }
+        writeFile(stage)
+    }
+
+    /// Marks the last action as cleanly finished so the next launch shows no crash notice.
+    static func finish() {
+        write(completeMarker)
+    }
+
+    /// Returns the stage of an unclean previous run, or `nil` when the last action completed.
+    static func incomplete() -> String? {
+        if let archived = storage.archivedPrevious() {
+            return archived
+        }
+        return readFileStage()
+    }
+
+    /// Clears the stored breadcrumb after the user acknowledges the Settings notice.
+    static func clear() {
+        storage.clearArchived()
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func readFileStage() -> String? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let first = text
+            .split(separator: "\n")
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !first.isEmpty, !first.hasPrefix(completeMarker) else { return nil }
+        return first.components(separatedBy: " @").first ?? first
+    }
+
+    private static func writeFile(_ stage: String) {
+        guard let url = fileURL else { return }
+        let directory = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let line = "\(stage) @\(Int(Date().timeIntervalSince1970))\n"
+        try? Data(line.utf8).write(to: url, options: .atomic)
+    }
+}
+
+/// Lock-protected in-memory archive of an unresolved previous-run breadcrumb.
+private final class ActionBreadcrumbStorage: @unchecked Sendable {
+    private let lock = NSLock()
+    private var archived: String?
+    private var didInspectProcess = false
+
+    func needsInspection() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !didInspectProcess
+    }
+
+    func archivePreviousIfNeeded(_ previous: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !didInspectProcess else { return }
+        didInspectProcess = true
+        if let previous, !previous.isEmpty {
+            archived = previous
+        }
+    }
+
+    func archivedPrevious() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return archived
+    }
+
+    func clearArchived() {
+        lock.lock()
+        archived = nil
+        lock.unlock()
     }
 }

@@ -448,4 +448,79 @@ struct FilmStockSearchAndCatalogTests {
         #expect(MemoryLayout<PhotochemicalUniforms>.offset(of: \.scanner) == 112)
         #expect(MemoryLayout<PhotochemicalUniforms>.offset(of: \.dims) == 128)
     }
+
+    @Test("Real-Metal MasterRenderCoordinator renders five calibrated stocks to pairwise distinct outputs (pixel MAD > 0.02)")
+    func realMetalFilmStocksRenderDistinctly() async throws {
+        let coordinator = try #require(MasterRenderCoordinator.shared)
+        let catalog = FilmStockLoader.loadCatalog(from: .main)
+        let byID = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "hc_80_f28" }))
+
+        let width = 48
+        let height = 32
+        let columns = 4
+        let rows = 3
+        let palette: [[Float]] = [
+            [0.45, 0.08, 0.04], [0.55, 0.22, 0.10], [0.62, 0.42, 0.26], [0.18, 0.34, 0.07],
+            [0.05, 0.22, 0.50], [0.30, 0.10, 0.42], [0.36, 0.36, 0.34], [0.18, 0.18, 0.18],
+            [0.70, 0.55, 0.12], [0.08, 0.30, 0.32], [0.40, 0.16, 0.28], [0.60, 0.60, 0.58]
+        ]
+        var rgb = [Float]()
+        rgb.reserveCapacity(width * height * 3)
+        for y in 0..<height {
+            for x in 0..<width {
+                let column = min(columns - 1, x * columns / width)
+                let row = min(rows - 1, y * rows / height)
+                let patch = palette[(row * columns + column) % palette.count]
+                let ramp = 0.85 + 0.30 * (Float(x) / Float(width))
+                rgb.append(patch[0] * ramp)
+                rgb.append(patch[1] * ramp)
+                rgb.append(patch[2] * ramp)
+            }
+        }
+
+        let stockIDs = [
+            "vision3_500t_2383", "kodak_portra_400", "cinestill_800t", "fuji_velvia_50", "kodak_trix_400"
+        ]
+        let overrides = LabTimingOverrides(grainScale: 0.35, grainEnabled: true, grainSeed: 23)
+        var outputs: [String: [Float]] = [:]
+        for id in stockIDs {
+            let stock = try #require(byID[id])
+            let request = RenderRequest(
+                mode: .filmOnly,
+                stock: stock,
+                lens: lens,
+                overrides: overrides,
+                qualityTier: .fullCinemaExport
+            )
+            let result = try await coordinator.renderLinear(
+                linearRGB: rgb,
+                width: width,
+                height: height,
+                depthMap: nil,
+                metadata: nil,
+                request: request
+            )
+            let display = try #require(result.filmRender?.displayRGB(), "missing display output for \(id)")
+            #expect(display.count == width * height * 3)
+            #expect(display.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0001 })
+            outputs[id] = display
+        }
+
+        for i in 0..<stockIDs.count {
+            for j in (i + 1)..<stockIDs.count {
+                let a = try #require(outputs[stockIDs[i]])
+                let b = try #require(outputs[stockIDs[j]])
+                var sum = 0.0
+                for index in 0..<a.count {
+                    sum += Double(abs(a[index] - b[index]))
+                }
+                let mad = sum / Double(a.count)
+                #expect(
+                    mad > 0.02,
+                    "\(stockIDs[i]) vs \(stockIDs[j]) pixel MAD \(mad) must exceed 0.02"
+                )
+            }
+        }
+    }
 }

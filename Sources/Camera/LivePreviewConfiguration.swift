@@ -34,6 +34,8 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var glowTintStrength: Float = 1.0
     /// Working aspect-ratio crop expressed as landscape `width ÷ height` (3:2 = 1.5, 16:9 = 1.777…).
     var workingAspectRatio: Double = 1.5
+    /// Film stock colour saturation (`0` = monochrome B&W, `1` = neutral, `> 1` = Velvia-style).
+    var stockSaturation: Float = 1.0
 
     /// Shader mode index: `0` Process Zero, `1` Native Film, `2` ProRAW, `3` Apple Max.
     var modeIndex: Int {
@@ -45,14 +47,19 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         }
     }
 
-    /// Builds the live configuration from the app's current camera + lens + aspect state.
+    /// Builds the live configuration from the app's current camera + lens + stock + aspect state.
+    ///
+    /// When `stock` is supplied, its calibrated halation threshold / strength / radius, colour
+    /// balance cast, print contrast and saturation (monochrome B&W → `0`) reach the live Metal
+    /// uniforms so every one of the 23 stocks reads distinctly in the viewfinder too.
     static func make(
         processingMode: CaptureProcessingMode,
         rotationSteps: Int,
         focusPeaking: Bool,
         lens: LensProfile?,
         aspectOption: AspectRatioOption,
-        orientation: CameraInterfaceOrientation
+        orientation: CameraInterfaceOrientation,
+        stock: FilmStockProfile? = nil
     ) -> LivePreviewConfiguration {
         var config = LivePreviewConfiguration()
         config.processingMode = processingMode
@@ -76,6 +83,19 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         config.glowTintStrength = processingMode == .nativeFilm ? 1.0 : 0.55
         let guide = lens?.aspectRatioGuide ?? "3:2"
         config.workingAspectRatio = AspectCropper.resolvedLandscapeAspectRatio(option: aspectOption, lensNativeGuide: guide)
+        if let stock {
+            let halation = stock.halation
+            config.halationThreshold = Float(min(max(halation.threshold, 0.45), 0.99))
+            config.halationStrength = Float(min(max(halation.strength, 0.04), 1.0))
+            config.halationRadius = 2.0 + 1.5 * Float(min(max(halation.radiusFraction / 0.014, 0.0), 1.0))
+            config.stockSaturation = Float(min(max(stock.export.saturation, 0.0), 1.4))
+            config.contrast *= Float(min(max(stock.timing.printContrast, 0.75), 1.35))
+            // Visible colour-balance cast: tungsten-balanced stocks run warmer than 5500K daylight.
+            let warmth = min(max((5500.0 - stock.resolvedColorBalanceKelvin) / 2300.0, -0.35), 0.55)
+            let cast = SIMD3<Float>(Float(1.0 + 0.10 * warmth), 1.0, Float(1.0 - 0.10 * warmth))
+            config.tintRGB *= cast
+            config.glowTintStrength *= Float(min(max(halation.strength * 1.4 + 0.35, 0.25), 1.2))
+        }
         return config
     }
 }

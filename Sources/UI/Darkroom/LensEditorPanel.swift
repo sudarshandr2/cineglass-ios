@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Lens tab: mount any of the 6 calibrated lenses retroactively, scrub the virtual aperture
+/// Lens tab: mount ANY of the 26 calibrated lenses (6 legacy + 20 Surface & Stop patent glass)
+/// retroactively — grouped cleanly by 35mm-equivalent focal length — scrub the virtual aperture
 /// (`open stop … f/16`), and choose the pipeline mode (`Cinema Full` / `Optical Only` / `Film Only`).
 struct LensEditorPanel: View {
     @Bindable var darkroom: DarkroomState
@@ -11,20 +12,43 @@ struct LensEditorPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: ThemeTokens.Spacing.md) {
-            lensGrid
+            lensRoster
             apertureControl
             pipelinePicker
         }
     }
 
-    // MARK: - Lens roster
+    // MARK: - Lens roster (all 26 catalog lenses, grouped by focal length)
 
-    private var lensGrid: some View {
+    private var focalGroups: [(focal: Int, lenses: [LensProfile])] {
+        let grouped = Dictionary(grouping: darkroom.lensCatalog) { lens in
+            Int(lens.equivalentFocalLength35mm.rounded())
+        }
+        return grouped.keys.sorted().map { focal in
+            (focal, (grouped[focal] ?? []).sorted { $0.id < $1.id })
+        }
+    }
+
+    private var lensRoster: some View {
         VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("LENS · RETROACTIVE SWAP")
-            LazyVGrid(columns: columns, spacing: ThemeTokens.Spacing.sm) {
-                ForEach(darkroom.lenses) { lens in
-                    lensChip(lens)
+            sectionTitle("LENS · RETROACTIVE SWAP · \(darkroom.lensCatalog.count) PROFILES")
+            if darkroom.lensCatalog.isEmpty {
+                Text("No lens profiles bundled.")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+            } else {
+                ForEach(focalGroups, id: \.focal) { group in
+                    VStack(alignment: .leading, spacing: ThemeTokens.Spacing.xs) {
+                        Text("\(group.focal)mm · \(group.lenses.count)")
+                            .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.80))
+                            .accessibilityAddTraits(.isHeader)
+                        LazyVGrid(columns: columns, spacing: ThemeTokens.Spacing.sm) {
+                            ForEach(group.lenses) { lens in
+                                lensChip(lens)
+                            }
+                        }
+                    }
                 }
             }
         }

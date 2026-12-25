@@ -47,6 +47,17 @@ struct CaptureOutputCapabilities: Sendable, Equatable {
     var isDepthReady: Bool { isDepthDataDeliverySupported && isOutputDepthDeliveryEnabled }
 }
 
+/// Live `AVCaptureSession` / active-format snapshot captured on `CameraSessionQueue`
+/// immediately before building photo settings, so `makeSettings` validates every field against
+/// the real state instead of stale values cached at configuration time.
+struct CaptureOutputContext: Sendable, Equatable {
+    let isSessionRunning: Bool
+    let isVideoConnectionActive: Bool
+    /// Exact `device.activeFormat.supportedMaxPhotoDimensions` members.
+    let activeFormatMaxPhotoDimensions: [PhotoDimensions]
+    let videoZoomFactor: Double
+}
+
 /// Owns `AVCapturePhotoOutput` and bridges per-capture delegate callbacks into Swift concurrency.
 ///
 /// Actor-isolated through `CameraActor`: every method is called from inside `CameraActor` only.
@@ -117,26 +128,40 @@ final class CapturePipeline {
     /// `true` when the photo output currently allows depth data delivery (output-level flag).
     var isOutputDepthDeliveryEnabled: Bool { photoOutput.isDepthDataDeliveryEnabled }
 
+    /// Sets `photoOutput.maxPhotoDimensions` to an exact member of `activeFormatSupported`.
+    /// Never writes a synthesized or out-of-range dimension (the setter throws on non-members).
+    @discardableResult
+    func syncMaxPhotoDimensions(
+        _ requested: PhotoDimensions?,
+        activeFormatSupported: [PhotoDimensions]
+    ) -> CMVideoDimensions? {
+        guard let chosen = CameraSessionPolicy.clampedPhotoDimensions(requested, supported: activeFormatSupported),
+              chosen.isValid else {
+            return nil
+        }
+        let target = CMVideoDimensions(width: Int32(clamping: chosen.width), height: Int32(clamping: chosen.height))
+        let current = photoOutput.maxPhotoDimensions
+        if current.width != target.width || current.height != target.height {
+            photoOutput.maxPhotoDimensions = target
+        }
+        return target
+    }
+
     /// Advertises the active format's clamped photo dimensions so 12 / 24 / 48MP ProRAW and HEIF
     /// captures are permitted. Call inside `session.beginConfiguration()` /
     /// `commitConfiguration()` after the device input + photo output are attached and the
     /// compatible format has been committed.
     ///
     /// * `isAppleProRAWSupported` is only checked here (never during `attach`).
-    /// * `maxPhotoDimensions` must be an exact member of `device.activeFormat.supportedMaxPhotoDimensions`;
-    ///   `CameraSessionPolicy.clampedPhotoDimensions` performs that clamping at the call site.
-    func prepareForActiveFormat(maxPhotoDimensions: PhotoDimensions) {
+    /// * `maxPhotoDimensions` is synchronized strictly to an exact member of `activeFormatSupported`.
+    func prepareForActiveFormat(
+        maxPhotoDimensions: PhotoDimensions,
+        activeFormatSupported: [PhotoDimensions]
+    ) {
         if photoOutput.isAppleProRAWSupported, !photoOutput.isAppleProRAWEnabled {
             photoOutput.isAppleProRAWEnabled = true
         }
-        if maxPhotoDimensions.isValid {
-            let width = Int32(clamping: maxPhotoDimensions.width)
-            let height = Int32(clamping: maxPhotoDimensions.height)
-            let current = photoOutput.maxPhotoDimensions
-            if current.width != width || current.height != height {
-                photoOutput.maxPhotoDimensions = CMVideoDimensions(width: width, height: height)
-            }
-        }
+        _ = syncMaxPhotoDimensions(maxPhotoDimensions, activeFormatSupported: activeFormatSupported)
     }
 
     /// Rolls the photo output back to minimal safe flags inside the fallback configuration block
@@ -218,24 +243,38 @@ final class CapturePipeline {
 
     // MARK: - Settings
 
-    /// Builds fresh single-use photo settings for the next capture across all four modes.
+    /// Builds fresh single-use photo settings validated against the live `AVCapturePhotoOutput`
+    /// state and active format, throwing a typed error instead of ever passing an incompatible
+    /// request into the uncatchable `capturePhoto(with:delegate:)` exception boundary.
     ///
-    /// * `.processZero`: 12-bit Bayer RAW (ProRAW only if Bayer is unavailable), `.speed`
-    ///   prioritization, ≤ 12MP, no depth delivery.
-    /// * `.nativeFilm`: Bayer RAW at 12MP, or Apple ProRAW at 24 / 48MP, `.balanced`, no depth
-    ///   delivery on RAW captures.
-    /// * `.appleProRAW`: Apple ProRAW Max at the selected resolution up to 48MP, `.quality`, no
-    ///   depth delivery.
-    /// * `.appleMaxProcessed`: 10-bit HEIF / JPEG at the selected resolution up to 48MP, `.quality`,
-    ///   with native `AVDepthData` when the physical lens and format support it.
+    /// * `.processZero`: Bayer RAW (`photoQualityPrioritization == .speed`, zoom `1.0`), ProRAW
+    ///   fallback when the lens only exposes ProRAW, or processed HEIF/JPEG if raw is invalid.
+    /// * `.nativeFilm`: Bayer RAW at 12MP when zoom is `1.0`, Apple ProRAW at 24/48MP, `.balanced`.
+    /// * `.appleProRAW`: Apple ProRAW at up to 48MP, `.quality`, no depth delivery.
+    /// * `.appleMaxProcessed`: 10-bit HEIF / JPEG at up to 48MP, native `AVDepthData` when ready.
     func makeSettings(
         for request: CapturePipelineRequest,
-        lens: PhysicalLensDescriptor
-    ) -> AVCapturePhotoSettings {
+        lens: PhysicalLensDescriptor,
+        context: CaptureOutputContext
+    ) throws -> AVCapturePhotoSettings {
+        guard context.isSessionRunning else {
+            throw CameraError.captureFailed("The capture session is not running.")
+        }
+        guard context.isVideoConnectionActive else {
+            throw CameraError.captureFailed("The photo output video connection is inactive.")
+        }
+        let liveRawFormats = photoOutput.availableRawPhotoPixelFormatTypes
+        guard let processedCodec = Self.preferredProcessedCodec(from: photoOutput.availablePhotoCodecTypes) else {
+            throw CameraError.captureFailed("The photo output advertises no usable processed photo codec.")
+        }
+        // Refresh RAW / depth / codec capabilities from the live photo output right before capture.
+        let caps = refreshCapabilities()
         let mode = request.mode
-        let supported = lens.photoResolutions
-        let supportsBayer = capabilities.supportsBayerRAW
-        let supportsProRAW = capabilities.supportsAppleProRAW
+        let supported = context.activeFormatMaxPhotoDimensions.isEmpty
+            ? lens.photoResolutions
+            : context.activeFormatMaxPhotoDimensions
+        let supportsBayer = caps.supportsBayerRAW
+        let supportsProRAW = caps.supportsAppleProRAW
 
         let availableResolutions = mode.availableResolutions(
             supported: supported,
@@ -266,104 +305,117 @@ final class CapturePipeline {
             rawKind = .none
         }
 
-        let processedFormat: [String: Any] = [AVVideoCodecKey: capabilities.processedCodec]
+        // RAW validation: live membership + Bayer zoom / ProRAW-enabled consistency. Any failure
+        // falls back cleanly to processed HEIF/JPEG instead of crashing AVFoundation.
         var rawPixelFormat: OSType = 0
-        switch rawKind {
-        case .bayerRAW:
-            rawPixelFormat = capabilities.bayerRawPixelFormatType
-        case .appleProRAW:
-            rawPixelFormat = capabilities.appleProRawPixelFormatType
-        case .none:
-            rawPixelFormat = 0
-        }
-        // Fall back to the other RAW flavour if the chosen one is unavailable.
-        if rawKind != .none, rawPixelFormat == 0 {
-            rawPixelFormat = supportsProRAW ? capabilities.appleProRawPixelFormatType : capabilities.bayerRawPixelFormatType
-        }
-
-        let settings: AVCapturePhotoSettings
-        let didRequestRaw: Bool
-        if rawKind != .none, rawPixelFormat != 0 {
-            settings = AVCapturePhotoSettings(rawPixelFormatType: rawPixelFormat, processedFormat: processedFormat)
-            didRequestRaw = true
-        } else {
-            settings = AVCapturePhotoSettings(format: processedFormat)
-            didRequestRaw = false
-        }
-
-        // Resolution: request the frame matching the chosen class (12 / 24 / 48MP), clamped to the
-        // active format's advertised maximum and only when the dimensions are actually supported.
-        let targetDimensions: PhotoDimensions?
-        if let resolution {
-            targetDimensions = mode.targetDimensions(for: resolution, supported: supported)
-                ?? supported.first(where: { $0.resolutionClass == resolution })
-        } else {
-            targetDimensions = nil
-        }
-        if let dims = targetDimensions {
-            let clamped = clampedDimensions(dims, maximumWidth: capabilities.maxPhotoWidth, maximumHeight: capabilities.maxPhotoHeight)
-            if clamped.isValid {
-                let requested = CMVideoDimensions(width: Int32(clamping: clamped.width), height: Int32(clamping: clamped.height))
-                if isDimensionSupported(requested, in: supported) {
-                    settings.maxPhotoDimensions = requested
+        if rawKind != .none {
+            let preferred: [OSType] = rawKind == .bayerRAW
+                ? [caps.bayerRawPixelFormatType, caps.appleProRawPixelFormatType]
+                : [caps.appleProRawPixelFormatType, caps.bayerRawPixelFormatType]
+            for candidate in preferred where candidate != 0 {
+                if let valid = validatedRawPixelFormat(
+                    candidate,
+                    liveRawFormats: liveRawFormats,
+                    zoomFactor: context.videoZoomFactor
+                ) {
+                    rawPixelFormat = valid
+                    break
                 }
             }
         }
-
-        // Quality prioritization: never exceed the photo output's advertised maximum.
-        // Stage 9B: pure Bayer RAW paths (Process Zero and 12MP Native Film) always request
-        // `.speed` so AVFoundation returns a single-frame 14-bit Bayer DNG without multi-frame
-        // Apple ISP fusion; 24/48MP ProRAW and Apple Max keep their calibrated priorities.
-        let bypassFusion = mode == .processZero || (mode == .nativeFilm && resolution == .mp12)
+        let isBayerSelected = rawPixelFormat != 0 && AVCapturePhotoOutput.isBayerRAWPixelFormat(rawPixelFormat)
+        let bypassFusion = isBayerSelected || mode == .processZero || (mode == .nativeFilm && resolution == .mp12)
         let requestedPriority: CaptureProcessingMode.QualityPriority = bypassFusion ? .speed : mode.qualityPriority
-        settings.photoQualityPrioritization = Self.avQualityPriority(
+
+        let processedFormat: [String: Any] = [AVVideoCodecKey: processedCodec]
+        let settings: AVCapturePhotoSettings
+        if rawPixelFormat != 0 {
+            settings = AVCapturePhotoSettings(rawPixelFormatType: rawPixelFormat, processedFormat: processedFormat)
+        } else {
+            settings = AVCapturePhotoSettings(format: processedFormat)
+        }
+
+        // Quality prioritization never exceeds the photo output's advertised maximum.
+        settings.photoQualityPrioritization = Self.clampedQualityPriority(
             requestedPriority,
             maximum: photoOutput.maxPhotoQualityPrioritization
         )
 
-        // Depth delivery: NEVER on a RAW capture (AVFoundation rejects simultaneous RAW + depth on
-        // physical lenses); processed captures use native AVDepthData when the lens supports it.
-        let wantsDepth = !didRequestRaw
-            && capabilities.isDepthReady
+        // Resolution: an exact member of BOTH the active format's supportedMaxPhotoDimensions and
+        // <= photoOutput.maxPhotoDimensions; otherwise leave AVFoundation's default untouched.
+        let outputMax = photoOutput.maxPhotoDimensions
+        if outputMax.width > 0, outputMax.height > 0 {
+            let activeSupported = CameraSessionPolicy.supportedPhotoDimensions(
+                from: context.activeFormatMaxPhotoDimensions
+            )
+            let maxWidth = Int(outputMax.width)
+            let maxHeight = Int(outputMax.height)
+            let allowed = activeSupported.filter {
+                $0.width <= maxWidth && $0.height <= maxHeight
+            }
+            if let resolution,
+               let target = mode.targetDimensions(for: resolution, supported: allowed),
+               activeSupported.contains(where: { $0.width == target.width && $0.height == target.height }),
+               allowed.contains(where: { $0.width == target.width && $0.height == target.height }) {
+                settings.maxPhotoDimensions = CMVideoDimensions(
+                    width: Int32(clamping: target.width),
+                    height: Int32(clamping: target.height)
+                )
+            }
+        }
+
+        // Depth delivery: NEVER on a RAW capture; processed captures use native AVDepthData when
+        // the lens + output pipeline are actually ready for it.
+        let wantsDepth = rawPixelFormat == 0
+            && caps.isDepthReady
             && request.lensSupportsDepthData
-        settings.isDepthDataDeliveryEnabled = wantsDepth
         if wantsDepth {
+            settings.isDepthDataDeliveryEnabled = true
             settings.embedsDepthDataInPhoto = true
             settings.isDepthDataFiltered = true
         }
 
-        // Flash: only for processed, non-quality-prioritized captures without depth delivery.
-        let avFlashMode = Self.avFlashMode(for: request.flashMode)
-        if !didRequestRaw,
-           !wantsDepth,
-           settings.photoQualityPrioritization != .quality,
-           photoOutput.supportedFlashModes.contains(avFlashMode) {
-            settings.flashMode = avFlashMode
+        // Flash: only when the requested mode is supported; RAW and depth captures force `.off`.
+        let requestedFlash = Self.avFlashMode(for: request.flashMode)
+        let desiredFlash: AVCaptureDevice.FlashMode = (rawPixelFormat == 0 && !wantsDepth)
+            ? requestedFlash
+            : .off
+        let resolvedFlash = photoOutput.supportedFlashModes.contains(desiredFlash) ? desiredFlash : .off
+        if photoOutput.supportedFlashModes.contains(resolvedFlash) {
+            settings.flashMode = resolvedFlash
         }
 
         updateVideoRotationAngle(videoRotationAngle)
         return settings
     }
 
-    private func clampedDimensions(_ dimensions: PhotoDimensions, maximumWidth: Int, maximumHeight: Int) -> PhotoDimensions {
-        guard dimensions.isValid else { return dimensions }
-        var width = dimensions.width
-        var height = dimensions.height
-        guard maximumWidth > 0, maximumHeight > 0 else { return dimensions }
-        if width > maximumWidth || height > maximumHeight {
-            // The requested frame exceeds what the photo output advertises: skip it so AVFoundation
-            // keeps its own default instead of receiving an unsupported dimension.
-            width = 0
-            height = 0
+    /// Preferred compressed codec from the photo output's live `availablePhotoCodecTypes`.
+    private static func preferredProcessedCodec(from available: [AVVideoCodecType]) -> AVVideoCodecType? {
+        if available.contains(.hevc) { return .hevc }
+        if available.contains(.jpeg) { return .jpeg }
+        return available.first
+    }
+
+    /// Validates one RAW pixel format against live availability and the documented capture rules.
+    private func validatedRawPixelFormat(
+        _ format: OSType,
+        liveRawFormats: [OSType],
+        zoomFactor: Double
+    ) -> OSType? {
+        guard format != 0, liveRawFormats.contains(format) else { return nil }
+        if AVCapturePhotoOutput.isBayerRAWPixelFormat(format) {
+            // Bayer RAW requires `.speed` prioritization and strictly 1.0x hardware zoom.
+            guard zoomFactor.isFinite, abs(zoomFactor - 1.0) <= 1e-3 else { return nil }
+            return format
         }
-        return PhotoDimensions(width: width, height: height)
+        if AVCapturePhotoOutput.isAppleProRAWPixelFormat(format) {
+            guard photoOutput.isAppleProRAWSupported, photoOutput.isAppleProRAWEnabled else { return nil }
+            return format
+        }
+        return nil
     }
 
-    private func isDimensionSupported(_ dimension: CMVideoDimensions, in supported: [PhotoDimensions]) -> Bool {
-        supported.contains(where: { $0.width == Int(dimension.width) && $0.height == Int(dimension.height) })
-    }
-
-    private static func avQualityPriority(
+    private static func clampedQualityPriority(
         _ priority: CaptureProcessingMode.QualityPriority,
         maximum: AVCapturePhotoOutput.QualityPrioritization
     ) -> AVCapturePhotoOutput.QualityPrioritization {
@@ -373,7 +425,10 @@ final class CapturePipeline {
         case .balanced: requested = .balanced
         case .quality: requested = .quality
         }
-        return requested.rawValue <= maximum.rawValue ? requested : maximum
+        let order: [AVCapturePhotoOutput.QualityPrioritization] = [.speed, .balanced, .quality]
+        let requestedIndex = order.firstIndex(of: requested) ?? 1
+        let maximumIndex = order.firstIndex(of: maximum) ?? (order.count - 1)
+        return order[min(requestedIndex, maximumIndex)]
     }
 
     private static func avFlashMode(for mode: CameraFlashMode) -> AVCaptureDevice.FlashMode {
@@ -384,7 +439,7 @@ final class CapturePipeline {
         }
     }
 
-    /// Starts a capture and retains its one-shot delegate until the continuation resumes.
+    /// Starts a capture and retains its one-shot delegate until `CameraActor` releases it.
     func startCapture(
         settings: AVCapturePhotoSettings,
         metadata: CaptureMetadata,

@@ -181,61 +181,69 @@ actor SceneLinearDecoder {
         maxLongEdge: CGFloat?,
         isProxy: Bool
     ) async throws -> DecodedLinearNegative {
-        let rawFilter = try makeRawFilter(source: source)
-
-        // Force every Apple ISP look / tone-map / NR / sharpening control to zero: linear sensor
-        // response + DNG ColorMatrix + as-shot white balance only.
-        rawFilter.boostAmount = 0.0
-        rawFilter.boostShadowAmount = 0.0
-        rawFilter.localToneMapAmount = 0.0
-        rawFilter.contrastAmount = 0.0
-        rawFilter.detailAmount = 0.0
-        rawFilter.sharpnessAmount = 0.0
-        rawFilter.luminanceNoiseReductionAmount = 0.0
-        rawFilter.colorNoiseReductionAmount = 0.0
-        rawFilter.extendedDynamicRangeAmount = 0.0
-        rawFilter.exposure = 0.0
-        rawFilter.baselineExposure = 0.0
-        rawFilter.shadowBias = 0.0
-        rawFilter.isGamutMappingEnabled = false
-
-        let fullSize = rawFilter.nativeSize
-        var scale: Float = 1.0
-        if let maxEdge = maxLongEdge, maxEdge > 1 {
-            let longest = max(fullSize.width, fullSize.height)
-            if longest > maxEdge {
-                scale = Float(maxEdge / longest)
-                rawFilter.scaleFactor = scale
-            }
-        }
-        guard let outputImage = rawFilter.outputImage else {
-            throw SceneLinearDecodeError.emptyOutputImage
-        }
-        let extent = outputImage.extent.integral
-        let width = Int(extent.width)
-        let height = Int(extent.height)
-        guard width > 0, height > 0 else {
-            throw SceneLinearDecodeError.emptyOutputImage
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .private
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
-            throw SceneLinearDecodeError.textureAllocationFailed
-        }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             throw SceneLinearDecodeError.commandBufferFailed
         }
-        let destination = CIRenderDestination(mtlTexture: texture, commandBuffer: commandBuffer)
-        destination.colorSpace = workingSpace.cgColorSpace
-        destination.isFlipped = true
-        _ = try ciContext.startTask(toRender: outputImage, from: extent, to: destination, at: .zero)
+
+        // Configure and schedule the Core Image render inside an autoreleasepool so CIRAWFilter,
+        // CIImage, CIContext and any full-resolution intermediate buffers release immediately
+        // once the GPU commands are encoded (never piling up across Darkroom / export passes).
+        // Keep the Core Image render task alive until the command buffer completes, even though
+        // the autoreleasepool drains the surrounding ObjC temporaries once encoding is scheduled.
+        let scheduled: (texture: MTLTexture, fullSize: CGSize, scale: Float, task: CIRenderTask) = try autoreleasepool {
+            let rawFilter = try makeRawFilter(source: source)
+            // Canonical neutral recipe: zero ISP look / tone-map / NR / sharpening controls,
+            // safely guarded per selector (newer CIRAWFilterImpl may omit SDK-declared setters).
+            RawDemosaic.configureNeutralFilter(rawFilter)
+
+            let filterObject = rawFilter as NSObject
+            let fullSize: CGSize
+            if filterObject.responds(to: NSSelectorFromString("nativeSize")) {
+                fullSize = rawFilter.nativeSize
+            } else if let output = rawFilter.outputImage {
+                fullSize = output.extent.size
+            } else {
+                throw SceneLinearDecodeError.emptyOutputImage
+            }
+            var scale: Float = 1.0
+            if let maxEdge = maxLongEdge, maxEdge > 1 {
+                let longest = max(fullSize.width, fullSize.height)
+                if longest > maxEdge {
+                    scale = Float(maxEdge / longest)
+                    if filterObject.responds(to: NSSelectorFromString("setScaleFactor:")) {
+                        rawFilter.scaleFactor = scale
+                    } else {
+                        scale = 1.0
+                    }
+                }
+            }
+            guard let outputImage = rawFilter.outputImage else {
+                throw SceneLinearDecodeError.emptyOutputImage
+            }
+            let extent = outputImage.extent.integral
+            let width = Int(extent.width)
+            let height = Int(extent.height)
+            guard width > 0, height > 0 else {
+                throw SceneLinearDecodeError.emptyOutputImage
+            }
+
+            let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            textureDescriptor.usage = [.shaderRead, .shaderWrite]
+            textureDescriptor.storageMode = .private
+            guard let texture = device.makeTexture(descriptor: textureDescriptor) else {
+                throw SceneLinearDecodeError.textureAllocationFailed
+            }
+            let destination = CIRenderDestination(mtlTexture: texture, commandBuffer: commandBuffer)
+            destination.colorSpace = workingSpace.cgColorSpace
+            destination.isFlipped = true
+            let renderTask = try ciContext.startTask(toRender: outputImage, from: extent, to: destination, at: .zero)
+            return (texture, fullSize, scale, renderTask)
+        }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             commandBuffer.addCompletedHandler { _ in
@@ -246,12 +254,13 @@ actor SceneLinearDecoder {
         if commandBuffer.status != .completed {
             throw SceneLinearDecodeError.renderFailed
         }
+        withExtendedLifetime(scheduled.task) {}
         return DecodedLinearNegative(
-            texture: texture,
+            texture: scheduled.texture,
             workingSpace: workingSpace,
-            fullSensorSize: fullSize,
+            fullSensorSize: scheduled.fullSize,
             isProxy: isProxy,
-            scaleFactor: scale
+            scaleFactor: scheduled.scale
         )
     }
 }

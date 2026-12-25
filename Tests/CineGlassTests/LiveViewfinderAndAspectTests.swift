@@ -610,6 +610,78 @@ struct LiveViewfinderAndAspectTests {
         try await Self.probe_realMetalHighlightExtract()
     }
 
+    @Test("Real-Metal live viewfinder aspect-fits the working frame with Obsidian letterbox/pillarbox bars")
+    func realMetalAspectFitBars() async throws {
+        try await Self.probe_realMetalAspectFitBars()
+    }
+
+    @MainActor
+    private static func probe_realMetalAspectFitBars() async throws {
+        let (device, queue, library) = try Self.makeDeviceAssets()
+        let sourceWidth = 64
+        let sourceHeight = 48
+        let luma = [UInt8](repeating: 128, count: sourceWidth * sourceHeight)
+        let yTexture = try Self.makeYTexture(device: device, width: sourceWidth, height: sourceHeight, y: luma)
+        let cbcrTexture = try Self.makeCbCrTexture(
+            device: device, lumaWidth: sourceWidth, lumaHeight: sourceHeight, cb: 128, cr: 128
+        )
+        let glow = try Self.makeGlowTexture(device: device)
+        var config = Self.cleanConfig()
+        // Native Film uniform mid-gray background inside the working frame.
+        config.processingMode = .nativeFilm
+
+        // Landscape pillarbox: 128×48 drawable (2.667) vs 4:3 working frame -> 0.5 width fraction,
+        // centered with 32 px Matte Obsidian bars on each side.
+        let wideWidth = 128
+        let wideHeight = 48
+        let wide = try await Self.runComposite(
+            device: device, queue: queue, library: library,
+            yTexture: yTexture, cbcrTexture: cbcrTexture, glowTexture: glow,
+            outputWidth: wideWidth, outputHeight: wideHeight, configuration: config
+        )
+        let bar = Self.pixel(wide, x: 8, y: 24, width: wideWidth)
+        let edgeBar = Self.pixel(wide, x: 28, y: 24, width: wideWidth)
+        let frameLeft = Self.pixel(wide, x: 40, y: 24, width: wideWidth)
+        let center = Self.pixel(wide, x: 64, y: 24, width: wideWidth)
+        #expect(abs(bar.x - 0.035) < 0.002 && abs(bar.y - 0.035) < 0.002 && abs(bar.z - 0.043) < 0.002)
+        #expect(abs(edgeBar.x - 0.035) < 0.002, "pillarbox bar extends to the frame edge")
+        #expect(frameLeft.x > 0.2 && center.x > 0.2, "working frame renders inside the fitted region")
+        #expect(abs(frameLeft.x - center.x) < 0.01, "working frame content is not stretched or cropped")
+        let wideFit = LivePreviewUniforms.aspectFitNormalizedRect(
+            workingDisplayAspect: 4.0 / 3.0,
+            drawableWidth: wideWidth,
+            drawableHeight: wideHeight
+        )
+        #expect(abs(wideFit.width - 0.5) < 1e-6)
+        #expect(abs(wideFit.origin.x - 0.25) < 1e-6)
+        #expect(wideFit.height == 1)
+
+        // Portrait letterbox: 48×96 drawable (0.5) vs rotated 3:4 working frame (0.75) -> 2/3
+        // height fraction, centered with 16 px bars top and bottom.
+        var portraitConfig = config
+        portraitConfig.rotationSteps = 1
+        let tallWidth = 48
+        let tallHeight = 96
+        let tall = try await Self.runComposite(
+            device: device, queue: queue, library: library,
+            yTexture: yTexture, cbcrTexture: cbcrTexture, glowTexture: glow,
+            outputWidth: tallWidth, outputHeight: tallHeight, configuration: portraitConfig
+        )
+        let topBar = Self.pixel(tall, x: 24, y: 6, width: tallWidth)
+        let bottomBar = Self.pixel(tall, x: 24, y: 90, width: tallWidth)
+        let centerTall = Self.pixel(tall, x: 24, y: 48, width: tallWidth)
+        #expect(abs(topBar.x - 0.035) < 0.002 && abs(bottomBar.x - 0.035) < 0.002)
+        #expect(centerTall.x > 0.2)
+        let tallFit = LivePreviewUniforms.aspectFitNormalizedRect(
+            workingDisplayAspect: 0.75,
+            drawableWidth: tallWidth,
+            drawableHeight: tallHeight
+        )
+        #expect(abs(tallFit.height - 2.0 / 3.0) < 1e-6)
+        #expect(abs(tallFit.origin.y - 1.0 / 6.0) < 1e-6)
+        #expect(tallFit.width == 1)
+    }
+
     @MainActor
     private static func probe_realMetalHighlightExtract() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()

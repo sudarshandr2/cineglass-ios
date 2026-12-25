@@ -19,6 +19,7 @@ struct ModelDownloadSheet: View {
     @State private var showsRemoveConfirmation = false
     @State private var showsCustomMirror = false
     @State private var importErrorMessage: String?
+    @State private var incompleteBreadcrumb: String?
 
     /// `.zip` archives plus CoreML package / folder types for direct `.mlpackage` / `.mlmodelc` import.
     private static let importContentTypes: [UTType] = {
@@ -39,6 +40,16 @@ struct ModelDownloadSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    if let crumb = incompleteBreadcrumb {
+                        DarkroomBannerView(
+                            kind: .error,
+                            message: "Previous session stopped during \(crumb)."
+                        ) {
+                            ActionBreadcrumb.clear()
+                            incompleteBreadcrumb = nil
+                        }
+                        .accessibilityLabel("Previous session stopped during \(crumb)")
+                    }
                     DepthRuntimeCard(installer: installer)
                     tierSelectorCard
                     statusCard
@@ -57,6 +68,9 @@ struct ModelDownloadSheet: View {
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .task {
+            if incompleteBreadcrumb == nil {
+                incompleteBreadcrumb = ActionBreadcrumb.incomplete()
+            }
             await installer.start()
             if !trimmedURL.isEmpty {
                 showsCustomMirror = true
