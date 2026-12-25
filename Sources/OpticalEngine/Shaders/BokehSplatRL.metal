@@ -338,12 +338,12 @@ struct BokehBox {
 };
 
 static inline BokehBox bokehBBox(float x0, float y0, float radius, int w, int h) {
-    int half = int(ceil(radius * 1.05f)) + 1;
+    int halfSpan = int(ceil(radius * 1.05f)) + 1;
     BokehBox box;
-    box.xa = max(int(floor(x0)) - half, 0);
-    box.xb = min(int(ceil(x0)) + half + 1, w);
-    box.ya = max(int(floor(y0)) - half, 0);
-    box.yb = min(int(ceil(y0)) + half + 1, h);
+    box.xa = max(int(floor(x0)) - halfSpan, 0);
+    box.xb = min(int(ceil(x0)) + halfSpan + 1, w);
+    box.ya = max(int(floor(y0)) - halfSpan, 0);
+    box.yb = min(int(ceil(y0)) + halfSpan + 1, h);
     return box;
 }
 
