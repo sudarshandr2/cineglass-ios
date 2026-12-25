@@ -149,6 +149,7 @@ jobs:
           # Decode the base64 secrets, stripping CR/LF from secret tooling.
           printf '%s' "$P12_BASE64" | tr -d '\r\n' | base64 -D > "$WORK/cert.p12"
           printf '%s' "$MOBILEPROVISION_BASE64" | tr -d '\r\n' | base64 -D > "$WORK/profile.mobileprovision"
+          echo "Decoded P12 bytes: $(wc -c < "$WORK/cert.p12" | tr -d ' ')"
 
           # Temporary keychain, always deleted on exit.
           KEYCHAIN="$WORK/signing.keychain-db"
@@ -157,7 +158,37 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$WORK/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -A -f pkcs12
+          if ! security import "$WORK/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -A -f pkcs12; then
+            # OpenSSL 3 defaults to PBES2/AES-256/SHA-256 containers that macOS `security import`
+            # cannot decode; re-export as legacy 3DES + SHA-1 MAC and import that instead.
+            OPENSSL_BIN=""
+            for candidate in \
+              "$(command -v openssl || true)" \
+              /opt/homebrew/opt/openssl@3/bin/openssl \
+              /usr/local/opt/openssl@3/bin/openssl \
+              /opt/homebrew/bin/openssl \
+              /usr/local/bin/openssl; do
+              if [ -n "$candidate" ] && [ -x "$candidate" ] \
+                && "$candidate" version 2>/dev/null | grep -q 'OpenSSL 3'; then
+                OPENSSL_BIN="$candidate"
+                break
+              fi
+            done
+            if [ -z "$OPENSSL_BIN" ] && command -v brew >/dev/null 2>&1; then
+              OPENSSL_BIN="$(brew --prefix openssl@3 2>/dev/null || true)/bin/openssl"
+            fi
+            if [ -z "$OPENSSL_BIN" ] || [ ! -x "$OPENSSL_BIN" ]; then
+              echo "No OpenSSL 3 binary available to convert the PKCS#12 container." >&2
+              exit 1
+            fi
+            "$OPENSSL_BIN" pkcs12 -in "$WORK/cert.p12" -nodes \
+              -passin env:P12_PASSWORD -out "$WORK/cert.pem"
+            "$OPENSSL_BIN" pkcs12 -export -in "$WORK/cert.pem" \
+              -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+              -passout env:P12_PASSWORD -out "$WORK/cert-legacy.p12"
+            rm -f "$WORK/cert.pem"
+            security import "$WORK/cert-legacy.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -A -f pkcs12
+          fi
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN"
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '$1 ~ /^[0-9]+\)$/ { print $2; exit }')"
