@@ -258,7 +258,7 @@ private final class OpticalTextureArena {
         )
         descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
-        let sizeAlign = device.heapTextureSizeAndAlign(with: descriptor)
+        let sizeAlign = device.heapTextureSizeAndAlign(descriptor: descriptor)
         for heap in heaps where heap.maxAvailableSize >= sizeAlign.size {
             if let texture = heap.makeTexture(descriptor: descriptor) {
                 heapTextureIDs.insert(ObjectIdentifier(texture as AnyObject))

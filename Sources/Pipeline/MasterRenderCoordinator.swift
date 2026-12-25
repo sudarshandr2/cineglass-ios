@@ -46,10 +46,9 @@ struct MasterRenderResult: @unchecked Sendable {
 ///   Stages 1–23 (scene-linear optics) → Film V2 Steps 6–15 (halation → export).
 /// * `.opticalOnly`: Linear demosaic → Optical Stages 1–23 → sRGB export.
 /// * `.filmOnly`: existing Stage 4 Film V2 path.
-actor MasterRenderCoordinator {
+final class MasterRenderCoordinator: Sendable {
     static let shared: MasterRenderCoordinator? = try? MasterRenderCoordinator()
 
-    private let device: MTLDevice
     private let filmPipeline: FilmPipeline
     private let opticalPipeline: OpticalPipeline
 
@@ -58,10 +57,9 @@ actor MasterRenderCoordinator {
         opticalPipeline: OpticalPipeline? = nil,
         depthEstimator: (any DepthEstimatorProtocol)? = nil
     ) throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
+        guard MTLCreateSystemDefaultDevice() != nil else {
             throw MasterRenderError.metalUnavailable
         }
-        self.device = device
         if let filmPipeline {
             self.filmPipeline = filmPipeline
         } else {
@@ -92,7 +90,9 @@ actor MasterRenderCoordinator {
     ) async throws -> MasterRenderResult {
         let clock = ContinuousClock()
         let start = clock.now
-        let metalDevice = device
+        guard let metalDevice = MTLCreateSystemDefaultDevice() else {
+            throw MasterRenderError.metalUnavailable
+        }
         let inputTexture: MTLTexture
         do {
             inputTexture = try autoreleasepool {
@@ -129,6 +129,9 @@ actor MasterRenderCoordinator {
     ) async throws -> MasterRenderResult {
         guard width > 0, height > 0, linearRGB.count == width * height * 3 else {
             throw MasterRenderError.invalidInput("Linear RGB buffer must be width * height * 3.")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw MasterRenderError.metalUnavailable
         }
         let inputTexture = try Self.makeLinearTexture(rgb: linearRGB, width: width, height: height, device: device)
         return try await renderResolved(
