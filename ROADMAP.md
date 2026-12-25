@@ -569,3 +569,17 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 - [ ] Full framed Viewfinder layout (absorbing `Stage9ACaptureBar` into the final design), Darkroom visual redesign
 - [ ] 4-skill UI review gate (0 P0/P1) + physical-device feel check
+
+---
+
+## Cleanup Slice 1 — Approved Dead-Code Deletion & Helper Merge
+
+**Status:** 🟡 Local validation green — verifier + `macos-15` CI pending. **Fence:** zero runtime behavior changes, zero Metal shader edits, single-stream.
+
+- [x] Deleted the 12 confirmed orphan files (Stage 0 / Stage 1 screens, Capture Inspector sheet chain, `LiveHistogramTap`, `DepthEstimationInput+Capture`, `ParameterScaleStep`); removed stale `LiveHistogramTap` comments in `CameraSessionQueue`, `LiveFrameBroker`, `DepthPro2WorkerQueue`; kept `CineGlassBootstrapInfo` as the smoke-test fixture.
+- [x] Merged `RAWCaptureManager`: `preferred14BitBayerFormats` + `preferredBayerPixelFormat(from:)` moved into `CapturePipeline`; `importExternalDNG(_:into:)` folded into `DarkroomSessionStore`; deleted `Sources/Camera/RAWCaptureManager.swift` and dead helpers (`CapturedRawNegative`, `bestBayerRAWFormat`, `is14BitBayer`, `storeCapturedDNG`, `dngUniformTypeIdentifier`, `RAWCaptureError`).
+- [x] Moved `FocusPlaneMath` median reference into `CoCAndPSFTests` as test-local `FocusPlaneReference`; deleted `Sources/OpticalEngine/FocusPlaneMath.swift`.
+- [x] Deleted the 67 confirmed dead §3 declarations; pruned `CaptureSummary` to live `timestamp` + `summaryText` (identical formatting computed at init); protected the 15 Stage 9C keepers and all 4 Photochemical files (only `ScannerProfile.shadowLift` / `printGamma` removed).
+- [x] Local Windows validation: `swiftc -parse` clean on 213 Swift files; `project.yml` / workflow / `Info.plist` / asset JSON parse OK; Python golden reference **32/32 passed** untouched.
+- [ ] Read-only `verifier` PASS, commit + push, `macos-15` CI green (0 Swift / 0 Metal warnings), unsigned IPA downloaded.
+- [ ] Physical iPhone 17 Pro Max there-and-back capture / Darkroom / live-viewfinder smoke check (zero behavior change expected).

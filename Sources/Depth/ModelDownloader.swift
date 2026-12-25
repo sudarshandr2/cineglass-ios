@@ -565,22 +565,6 @@ actor ModelDownloader {
         return stream
     }
 
-    /// Re-checks disk for an already compiled model (for a given manifest).
-    @discardableResult
-    func refreshInstalledState(for manifest: ModelManifest = .depthPro2) -> ModelAssetState {
-        let compiled = Self.compiledModelURL(in: modelsRootDirectory, manifest: manifest)
-        if fileManager.fileExists(atPath: compiled.path) {
-            let ready = ModelAssetState.ready(compiledURL: compiled)
-            setState(ready)
-            return ready
-        }
-        if case .ready = state {
-            setState(.notInstalled)
-            return .notInstalled
-        }
-        return state
-    }
-
     // MARK: - Installer settings (editable URL + optional SHA-256)
 
     func loadInstallerSettings() -> ModelInstallerSettings {

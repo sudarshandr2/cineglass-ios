@@ -107,11 +107,6 @@ struct CoCRenderResult: @unchecked Sendable {
     func inverseDepthValues() -> [Float] {
         CoCAndTileEngine.readR32Float(from: inverseDepthRefinedTexture) ?? []
     }
-
-    /// Signed CoC pixels (row-major; negative foreground, positive background).
-    func cocPxValues() -> [Float] {
-        CoCAndTileEngine.readR32Float(from: cocPxTexture) ?? []
-    }
 }
 
 /// Kernel names in `CoCAndTileBounds.metal`.

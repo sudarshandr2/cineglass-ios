@@ -24,15 +24,4 @@ enum CameraError: LocalizedError, Sendable, Equatable {
             "This camera does not support manual \(control)."
         }
     }
-
-    /// `true` for the exact real-device failure classes surfaced in the viewfinder's
-    /// "Camera Unavailable" card and capture banner.
-    var isActionableRealDeviceFailure: Bool {
-        switch self {
-        case .permissionDenied, .cameraUnavailable, .configurationFailed:
-            true
-        case .captureFailed, .unsupportedManualControl:
-            false
-        }
-    }
 }

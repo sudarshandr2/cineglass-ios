@@ -9,7 +9,7 @@ import Foundation
 /// Running them directly on an actor's cooperative executor starves other app tasks (Settings,
 /// Darkroom, Model Installer, manual lens buttons) while the camera binds on a physical iPhone.
 ///
-/// This is an intentional, justified `DispatchQueue` alongside `LiveHistogramTap`'s sample queue:
+/// This is an intentional, justified `DispatchQueue` (the camera session lifecycle queue):
 /// AVFoundation's session lifecycle is callback/queue based and `startRunning()` cannot be
 /// cancelled or suspended, so a dedicated FIFO queue is the only way to keep `MainActor` and the
 /// cooperative pool responsive. Every session mutation is funnelled through `run(_:)`; no UI hop

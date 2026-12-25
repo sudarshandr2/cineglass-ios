@@ -1308,20 +1308,6 @@ actor FilmPipeline {
         return try readRGB(output)
     }
 
-    func runNegativeFadeStage(
-        densityRGB: [Float],
-        width: Int,
-        height: Int,
-        fade: FilmStockProfile.NegativeFade,
-        enabled: Bool? = nil
-    ) async throws -> [Float] {
-        defer { texturePool.drain() }
-        let input = try writeRGBTexture(densityRGB, width: width, height: height)
-        let params = LabTimingEngine.negativeFadeParams(from: fade, enabled: enabled ?? fade.enabled)
-        let output = try await applyNegativeFadePhase(density: input, params: params)
-        return try readRGB(output)
-    }
-
     func runPrintStage(
         densityRGB: [Float],
         width: Int,

@@ -94,10 +94,6 @@ struct FilmLabSettings: Sendable, Equatable, Codable {
             || printFade != nil
     }
 
-    mutating func resetPrinterLightsToNeutral() {
-        printerLights = Self.neutralPrinterLights
-    }
-
     mutating func resetToAutomatic() {
         let kelvin = sceneIlluminantKelvinOverride
         self = FilmLabSettings()

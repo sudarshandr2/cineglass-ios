@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
 
 /// Per-capture request handed to `CapturePipeline.makeSettings(...)`.
@@ -44,7 +45,6 @@ struct CaptureOutputCapabilities: Sendable, Equatable {
     var supportsAppleProRAW: Bool { appleProRawPixelFormatType != 0 && isAppleProRAWEnabled }
     /// `true` when depth data can actually be requested on a processed capture.
     var isDepthReady: Bool { isDepthDataDeliverySupported && isOutputDepthDeliveryEnabled }
-    var processedCodecName: String { processedCodec == .hevc ? "HEIF" : "JPEG" }
 }
 
 /// Owns `AVCapturePhotoOutput` and bridges per-capture delegate callbacks into Swift concurrency.
@@ -68,10 +68,30 @@ final class CapturePipeline {
     private var inFlightDelegates: [Int64: PhotoCaptureDelegate] = [:]
     private var didAttachOutput = false
 
+    /// 14-bit pure Bayer CFA formats in preference order (RGGB, BGGR, GRBG, GBRG).
+    private static let preferred14BitBayerFormats: [OSType] = [
+        kCVPixelFormatType_14Bayer_RGGB,
+        kCVPixelFormatType_14Bayer_BGGR,
+        kCVPixelFormatType_14Bayer_GRBG,
+        kCVPixelFormatType_14Bayer_GBRG
+    ]
+
+    /// Best pure Bayer RAW pixel format among the formats advertised by `AVCapturePhotoOutput`.
+    ///
+    /// Prefers 14-bit RGGB/BGGR/GRBG/GBRG, then any other 14-bit Bayer, then 12-bit Bayer. Every
+    /// candidate is validated with `AVCapturePhotoOutput.isBayerRAWPixelFormat(_:)`, so Apple
+    /// ProRAW formats can never be selected here.
+    private static func preferredBayerPixelFormat(from availableRawFormats: [OSType]) -> OSType? {
+        let bayerFormats = availableRawFormats.filter { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+        guard !bayerFormats.isEmpty else { return nil }
+        if let preferred = preferred14BitBayerFormats.first(where: { bayerFormats.contains($0) }) {
+            return preferred
+        }
+        return bayerFormats.first
+    }
+
     var hasRawSupport: Bool { capabilities.supportsBayerRAW || capabilities.supportsAppleProRAW }
     var isDepthEnabled: Bool { capabilities.isDepthReady }
-    /// `true` when the photo output reports native depth support for the active physical lens/format.
-    var isDepthSupportedByHardware: Bool { capabilities.isDepthDataDeliverySupported }
 
     // MARK: - Session wiring
 
@@ -164,7 +184,7 @@ final class CapturePipeline {
         let proRAW = rawFormats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) ?? 0
         // Stage 9B: prefer true single-frame 14-bit Bayer CFA RAW (RGGB/BGGR/GRBG/GBRG) so
         // Process Zero and 12MP Native Film bypass Apple ISP fusion entirely.
-        let bayer = RAWCaptureManager.preferredBayerPixelFormat(from: rawFormats) ?? 0
+        let bayer = Self.preferredBayerPixelFormat(from: rawFormats) ?? 0
         let codec: AVVideoCodecType = photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
         let maxDims = photoOutput.maxPhotoDimensions
         capabilities = CaptureOutputCapabilities(

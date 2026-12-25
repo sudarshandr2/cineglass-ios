@@ -7,6 +7,67 @@ import Testing
 struct CoCAndPSFTests {
     private final class BundleToken: NSObject {}
 
+    // MARK: - Focus-plane median reference (CPU mirror for Stage 6)
+
+    private enum FocusPlaneReference {
+        /// Returns the median of valid positive finite values in a `(2r+1)` window around `(x, y)`.
+        static func medianFocusDistance(
+            depthMeters: [Float],
+            width: Int,
+            height: Int,
+            x: Int,
+            y: Int,
+            radius: Int = 2
+        ) -> Double? {
+            guard width > 0, height > 0, depthMeters.count >= width * height else { return nil }
+            let samples = windowSamples(
+                width: width,
+                height: height,
+                x: x,
+                y: y,
+                radius: radius
+            ) { px, py in
+                let value = Double(depthMeters[py * width + px])
+                guard value.isFinite, value > 0 else { return nil }
+                return value
+            }
+            guard !samples.isEmpty else { return nil }
+            let sorted = samples.sorted()
+            let middle = sorted.count / 2
+            if sorted.count % 2 == 1 {
+                return sorted[middle]
+            }
+            return 0.5 * (sorted[middle - 1] + sorted[middle])
+        }
+
+        private static func windowSamples(
+            width: Int,
+            height: Int,
+            x: Int,
+            y: Int,
+            radius: Int,
+            valueAt: (Int, Int) -> Double?
+        ) -> [Double] {
+            let clampedX = min(max(x, 0), width - 1)
+            let clampedY = min(max(y, 0), height - 1)
+            let r = max(radius, 0)
+            let yStart = max(clampedY - r, 0)
+            let yEnd = min(clampedY + r + 1, height)
+            let xStart = max(clampedX - r, 0)
+            let xEnd = min(clampedX + r + 1, width)
+            var samples = [Double]()
+            samples.reserveCapacity((2 * r + 1) * (2 * r + 1))
+            for py in yStart..<yEnd {
+                for px in xStart..<xEnd {
+                    if let value = valueAt(px, py) {
+                        samples.append(value)
+                    }
+                }
+            }
+            return samples
+        }
+    }
+
     // MARK: - Golden vector schema
 
     private struct GoldenRoot: Decodable {
@@ -857,7 +918,7 @@ struct CoCAndPSFTests {
         #expect(result.focusSampleCount == 25)
         #expect(abs(result.focusDistanceMeters - 1.5) < 1e-4)
         let cpuMedian = try #require(
-            FocusPlaneMath.medianFocusDistance(
+            FocusPlaneReference.medianFocusDistance(
                 depthMeters: depth,
                 width: width,
                 height: height,

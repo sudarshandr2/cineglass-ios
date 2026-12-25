@@ -800,23 +800,3 @@ struct LensFinishingUniforms: Sendable, Equatable {
         )
     }
 }
-
-// MARK: - Shared physical constants (mirror render_psf_chart.py)
-
-/// Shared numeric constants used by both Swift and Metal stages (not per-lens values).
-enum OpticalMathConstants {
-    static let locaRadiusGain = 0.125
-    static let lateralCAGain = 0.030
-    static let lateralFieldPower = 1.8
-    static let apertureSphericalExponent = 1.25
-    static let apertureComaExponent = 1.25
-    static let apertureLocaExponent = 1.0
-    static let apertureLateralExponent = 0.25
-    static let apertureGlowExponent = 0.70
-    static let atlasCols = 13
-    static let atlasRows = 8
-    static let atlasCellSize = 49
-    static let wavelengthRnm = 656.0
-    static let wavelengthGnm = 587.0
-    static let wavelengthBnm = 486.0
-}

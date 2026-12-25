@@ -1,56 +1,59 @@
 # AGENTS.md — CineGlass Engineering Contract
 
-CineGlass is a native iOS 18+ photography app (Swift 6, SwiftUI, AVFoundation, Metal 3, CoreML) that physically models real medium-format / full-frame lens optics (23-stage pipeline) and photochemical motion-picture film (Film V2 pipeline). It is authored **100% on Windows**; macOS builds happen only in GitHub Actions (`macos-15`) and produce an unsigned `.ipa` for sideloading via Sideloadly / SideStore.
+CineGlass is a native iOS 18+ photography app (Swift 6, SwiftUI, AVFoundation, Metal 3, CoreML) that physically models real lens optics (23-stage pipeline + Surface & Stop patent ray-tracing) and photochemical film (Film V2 + Chromagraph scene-linear pipeline). It is authored **100% on Windows**; macOS builds happen only in GitHub Actions (`macos-15`) and produce an unsigned `.ipa` for sideloading via Sideloadly / SideStore.
 
 **Authoritative documents**
 
-- `PLAN.md` — final master specification (product behavior, architecture, repository layout, 23-stage optical pipeline, Film V2 pipeline, lens/film roster, roadmap). Never contradict it. If reality forces a deviation, update `PLAN.md` and `ROADMAP.md` in the same change.
-- `ROADMAP.md` — live progress tracker for the 8 stages. Update checkboxes and status at the end of every stage.
+- `PLAN.md` — master specification (product behavior, architecture, 23-stage optical pipeline, Film V2 / Chromagraph pipeline, lens/film roster). Never contradict it; if reality forces a deviation, update `PLAN.md` and `ROADMAP.md` in the same change.
+- `ROADMAP.md` — live progress tracker across all stages and slices. Update checkboxes and status at the end of every slice.
+- `REPO_MAP.md` — canonical single-owner index of every file under `App/`, `Sources/`, `Resources/`, and `Tests/`. Read first every session and update whenever files are added, renamed, or deleted.
 
 ---
 
-## 1. Stage discipline — one stage at a time
+## 1. Stage & Slice Discipline — One Concern at a Time
 
-- Execute **only** the current stage from `PLAN.md` §10. Do **not** write code, files, shaders, or UI that belong to a later stage (strict stage fence).
-- Every stage ends with: exit-gate evidence → `ROADMAP.md` updated → git tag `stage-N-<name>` (see `ROADMAP.md`).
-- Out-of-scope issues discovered mid-stage are recorded in `ROADMAP.md` (or a note) — not fixed inline.
-- Never skip, stub, or fake an exit gate. "It compiles" is not "done". Every exit gate needs observable evidence (test output, CI run, screenshot, artifact).
+- Execute **only** the active stage or slice. Do **not** pull in unrelated subsystems or later-stage UI redesigns (strict fence).
+- Out-of-scope issues discovered mid-slice are recorded in `ROADMAP.md` (or `BLOAT_AUDIT.md`) — not fixed inline.
+- Never skip, stub, or fake an exit gate. "It compiles" is not "done". Every gate requires observable evidence (test output, green CI run, IPA artifact, and physical iPhone verification).
 
 ---
 
-## 2. Swift 6 & strict concurrency (non-negotiable)
+## 2. Swift 6 & Strict Concurrency (Non-Negotiable)
 
 - Swift 6 language mode: `SWIFT_VERSION = 6.0`, `SWIFT_STRICT_CONCURRENCY = complete` (set in `project.yml`). Zero concurrency warnings.
 - Shared observable state: `@Observable @MainActor final class …`, owned with `@State`, passed with `@Bindable` / `@Environment`.
 - **Never** use legacy `ObservableObject`, `@Published`, `@StateObject`, `@ObservedObject`, `@EnvironmentObject`, or `@AppStorage` inside `@Observable`.
 - `@State` properties are always `private`.
-- **No GCD**: no `DispatchQueue`, `DispatchGroup`, semaphores, or `DispatchQueue.main.async`. Use `async`/`await`, `Task`, actors, `AsyncStream`, and `Task.sleep(for:)`.
-- UI stays on `@MainActor`. `CameraActor` is a dedicated **non-`MainActor` serial `actor`** that exclusively owns `AVCaptureSession`, device configuration, zoom ramps, and capture delegates — zero AVFoundation session/device calls on `MainActor`. See `.agents/skills/camera-avfoundation/SKILL.md`.
-- No `Task.detached` without a written justification; prefer structured concurrency.
+- **Controlled concurrency / GCD policy:** Default to `async`/`await`, `Task`, actors, `AsyncStream`, and `Task.sleep(for:)`. Never use `DispatchQueue.main.async`, `DispatchGroup`, or semaphores. Dedicated private serial `DispatchQueue`s are permitted **strictly** for the three documented blocking Apple APIs (bridged via checked continuations / `AsyncStream`):
+  1. `CameraSessionQueue` — blocking `AVCaptureSession` configuration and `startRunning()`/`stopRunning()`.
+  2. `DepthPro2WorkerQueue` — blocking CoreML `MLModel` load, `makeState()`, and `prediction(from:using:)`.
+  3. `LiveFrameBroker` — `AVCaptureVideoDataOutput.setSampleBufferDelegate` callback queue.
+- UI stays on `@MainActor`. `CameraActor` exclusively owns `AVCaptureSession`, physical device switching, zoom ramps, and capture delegates — zero AVFoundation session/device calls on `MainActor`.
+- Guard every `AVCapturePhotoSettings` / `AVCaptureDevice` mutation against uncatchable Obj-C `NSInvalidArgumentException` (validate against `availableRawPhotoPixelFormatTypes`, `supportedMaxPhotoDimensions`, `supportedFlashModes`, and `videoMaxZoomFactor`).
+- No `Task.detached` without written justification; prefer structured concurrency.
 - Force unwraps (`!`), `try!`, and `fatalError` are banned in app code unless truly unrecoverable and documented.
-- **Zero deprecated APIs**: use `foregroundStyle` (not `foregroundColor`), `NavigationStack` (not `NavigationView`), `onChange(of:) { }` (not `onChange(of:perform:)`), `#Preview` (not `PreviewProvider`), `.animation(_:value:)` (never `.animation(_:)` without a value), `Task.sleep(for:)` (not `Task.sleep(nanoseconds:)`).
-- One type per Swift file; subviews are separate `View` structs in their own files; keep `body` small and extract logic into methods or `@Observable` models.
-- Dynamic Type via text styles; use `@ScaledMetric` only when a custom metric is unavoidable. SF Mono `.monospacedDigit()` for every live optical/exposure numeral.
+- **Zero deprecated APIs:** use `foregroundStyle` (not `foregroundColor`), `NavigationStack` (not `NavigationView`), `onChange(of:) { }` (not `onChange(of:perform:)`), `#Preview` (not `PreviewProvider`), `.animation(_:value:)`, `Task.sleep(for:)`, and modern `AVCapturePhotoSettings` APIs (never deprecated `isAutoStillImageStabilizationEnabled`).
+- One primary type per Swift file; keep `body` small and extract subviews/logic cleanly.
+- Dynamic Type via text styles; `@ScaledMetric` only when unavoidable; SF Mono `.monospacedDigit()` for every live optical/exposure numeral.
 
 ---
 
-## 3. XcodeGen-only project management
+## 3. XcodeGen-Only Project Management
 
-- `project.yml` is the single source of truth for targets, build settings, sources, schemes, and Info.plist wiring.
+- `project.yml` is the single source of truth for targets, build settings, sources, schemes, and `Info.plist` wiring.
 - **Never hand-edit `project.pbxproj`** or anything inside `CineGlass.xcodeproj/`. The `.xcodeproj` is generated by XcodeGen and is git-ignored.
-- On macOS / CI: `brew install xcodegen && xcodegen generate`. On Windows: edit `project.yml`, validate YAML with Python, and let CI regenerate.
 - `project.yml` includes `App/`, `Sources/`, and `Resources/` by directory, so ordinary Swift / Metal / JSON additions need no project edit. New targets, entitlements, capabilities, or build settings require a `project.yml` change plus a green CI run.
 - No third-party Swift packages, binary dependencies, or SDKs without explicit approval.
-- Never commit model weights (Depth Pro 2 is ~51 MB and is downloaded on demand with SHA-256 verification). Never commit `build/`, `DerivedData/`, `.ipa`, or `.xcarchive`.
+- Never commit CoreML model weights (Depth Pro 2 S/B/L/H+ and FoV models are downloaded on demand from Hugging Face or imported via Files). Never commit `build/`, `DerivedData/`, `.ipa`, or `.xcarchive`.
 
 ---
 
-## 4. Zero skipped or stubbed Metal shaders
+## 4. Zero Skipped or Stubbed Metal Shaders
 
-- Every `.metal` kernel listed for a stage must be **real, complete math** matching `PLAN.md` — no placeholder or pass-through kernels, no `TODO` branches, no `#if false`, no "temporary" CPU fallback pretending to be the GPU path, no skipped pipeline stages.
-- All kernels must compile cleanly on CI (default `.metal` library is built by `xcodebuild`) and be exercised by the stage's numerical tests.
-- Shader parity is proven against the Windows Python golden reference (`Tests/PythonReference`, Stage 3+) before a stage can pass. Film V2 parity target: PSNR > 45 dB. Optical PSF normalization: per-RGB-channel sum = 1.0 ± 1e-4.
-- If a kernel cannot be completed in the current stage, the stage is not complete — stop and report instead of stubbing.
+- Every `.metal` kernel must contain **real, complete math** matching `PLAN.md` — no pass-through stubs, `TODO` branches, `#if false`, or fake CPU fallbacks pretending to be GPU paths.
+- All kernels must compile with **zero Metal warnings** on `macos-15` CI and be exercised by numerical tests.
+- Keep Swift ↔ Metal uniform structs strictly 16-byte-aligned and field-mirrored.
+- Preserve Film V2 golden parity against `Tests/PythonReference` (32/32 tests, PSNR > 45 dB) and optical PSF RGB energy conservation ($\sum R = \sum G = \sum B = 1.0 \pm 10^{-4}$).
 
 ---
 
@@ -60,11 +63,11 @@ Installed skill packs and how they are scoped for this native iOS repo:
 
 | Skill directory | Source | Role in CineGlass |
 | :--- | :--- | :--- |
-| `apple-design-hig` | `dickwu/apple-design-skill` | **Apple HIG & Liquid Glass audit**: contrast ≥ 4.5:1, tap targets ≥ 44 × 44 pt, safe areas, Dynamic Type, one-handed thumb reach, Liquid Glass (iOS 26, guarded with `@available(iOS 26, *)`, `.ultraThinMaterial` fallback on iOS 18). *Restored under this name because Emil Kowalski's pack ships a different `apple-design` skill that overwrote it during install.* |
-| `swiftui-pro` | `twostraws/SwiftUI-Agent-Skill` | **Modern SwiftUI review**: `@Observable`, zero deprecated APIs, accessibility (VoiceOver, Dynamic Type, Reduce Motion), performance, data flow, code hygiene. |
-| `camera-avfoundation` | Repo-local (this repo) | **Mandatory camera rules**: `AVCaptureVideoPreviewLayer` preview only, non-MainActor `CameraActor`, < 400 ms launch-to-first-frame, Info.plist privacy keys, bottom thumb reach. |
-| `emil-design-eng` | `emilkowalski/skills` | Design-engineering craft (approved allowlist — see below). |
-| `apple-design` | `emilkowalski/skills` | Apple-style fluid motion & gesture craft, translated to native SwiftUI (approved allowlist — see below). |
+| `apple-design-hig` | `dickwu/apple-design-skill` | **Apple HIG & Liquid Glass audit:** contrast ≥ 4.5:1, tap targets ≥ 44 × 44 pt, safe areas (Dynamic Island Portrait & Landscape), Dynamic Type, thumb reach, Liquid Glass (`#if compiler(>=6.2)` + `@available(iOS 26, *)`, `.ultraThinMaterial` fallback on iOS 18). |
+| `swiftui-pro` | `twostraws/SwiftUI-Agent-Skill` | **Modern SwiftUI review:** `@Observable`, zero deprecated APIs, VoiceOver, Dynamic Type, Reduce Motion, performance, data flow. |
+| `camera-avfoundation` | Repo-local (this repo) | **Camera rules:** non-MainActor `CameraActor`, single `AVCaptureVideoDataOutput` (`LiveFrameBroker` driving `LiveMetalViewfinderView` + histogram without degrading 48MP/ProRAW/Bayer RAW), `< 400 ms` launch-to-first-frame, `Info.plist` privacy keys. |
+| `emil-design-eng` | `emilkowalski/skills` | Design-engineering craft (approved native allowlist). |
+| `apple-design` | `emilkowalski/skills` | Apple-style fluid motion & gesture craft translated to native SwiftUI (approved allowlist). |
 | `animate` | `emilkowalski/skills` | Animation decisions & construction (approved allowlist). |
 | `choreograph` | `emilkowalski/skills` | Multi-element motion coordination (approved allowlist). |
 | `gestures` | `emilkowalski/skills` | Drag / swipe / sheet interactions, 1:1 tracking, interruptibility (approved allowlist). |
@@ -72,69 +75,97 @@ Installed skill packs and how they are scoped for this native iOS repo:
 | `review-animations` | `emilkowalski/skills` | Motion code review against Emil's craft bar (approved allowlist). |
 | `break-ui` | `emilkowalski/skills` | Worst-case data / layout stress testing of UI (approved allowlist). |
 
-### 5.1 Strict scope for `emilkowalski/skills`
+### 5.1 Strict Scope for `emilkowalski/skills`
 
 Approved **native-applicable craft skills only** (exhaustive allowlist):
+`emil-design-eng` · `apple-design` · `animate` · `choreograph` · `gestures` · `interrupt-ui` · `review-animations` · `break-ui`
 
-`emil-design-eng` (design-engineering) · `apple-design` · `animate` · `choreograph` · `gestures` · `interrupt-ui` · `review-animations` · `break-ui`
+**Explicitly excluded — web-only, never invoke:** `ask-sonner`, `animate-expo`, `animation-performance`, `animation-vocabulary`, `ask-emil`, `find-animation-opportunities`, `fix-layout-shift`, `improve-animations`, `learn-taste`, `mobile-native`, `pick-ui-library`, `prototype`, `remove-animations`, `ui-research`, `write-swift`.
 
-**Explicitly excluded — web-only, never invoke for this repo:** `ask-sonner` (React toast library), `animate-expo` (React Native / Expo), `animation-performance` (web frame budget), `animation-vocabulary` (web glossary), `ask-emil` (router over web skills), `find-animation-opportunities` (web codebase audit), `fix-layout-shift` (web CLS), `improve-animations` (web audit), `learn-taste` (web DESIGN.md rules), `mobile-native` (CSS/meta-tag fixes for web apps on phones), `pick-ui-library` (frontend libraries), `prototype` (HTML variant picker), `remove-animations` (web motion audit), `ui-research` (web products/components). Everything outside the allowlist — including `write-swift` — is out of scope for this project.
+### 5.2 Mandatory UI Review Gate (Any Change to `Sources/UI/` or View Code)
 
-### 5.2 Mandatory UI review gate (Stages 2 and 7, plus any change to `Sources/UI/` or view code)
+A UI slice **cannot pass** until all four reviews report **zero P0 / P1 findings**:
 
-A UI stage **cannot pass** until all four reviews have run on the changed views and report **zero P0 / P1 findings**:
-
-1. **`swiftui-pro`** — modern SwiftUI, `@Observable`, zero deprecated APIs, VoiceOver labels, Dynamic Type, Reduce Motion, no GCD.
-2. **`apple-design-hig`** — HIG audit: contrast ≥ 4.5:1, targets ≥ 44 × 44 pt, safe areas, Liquid Glass / `.ultraThinMaterial` fallback, thumb-zone reach.
-3. **`review-animations`** — motion craft review (durations, easing, interruptibility, reduced motion).
-4. **`break-ui`** — worst-case data stress (long lens names, huge numerals, missing telemetry, zero items, Dynamic Type accessibility sizes).
-
-Record the gate result (pass/fail + findings) in the stage notes and `ROADMAP.md`.
+1. **`swiftui-pro`** — modern SwiftUI, `@Observable`, zero deprecated APIs, VoiceOver, Dynamic Type, Reduce Motion.
+2. **`apple-design-hig`** — contrast ≥ 4.5:1, targets ≥ 44 × 44 pt, safe areas (ONLY background fills may use `.ignoresSafeArea()`), Liquid Glass / fallback, thumb reach.
+3. **`review-animations`** — durations, easing, interruptibility, reduced motion.
+4. **`break-ui`** — long names, large numerals, missing telemetry, empty states, Dynamic Type accessibility sizes, Portrait + Landscape rotation.
 
 ---
 
-## 6. Design system quick reference (`PLAN.md` §7)
+## 6. Design System Quick Reference (`PLAN.md` §7)
 
-- Matte Obsidian `#09090B` canvas · Optical White `#F5F5F7` typography · Tungsten Amber `#F5A623` active manual overrides and status accents.
+- Matte Obsidian `#09090B` canvas · Optical White `#F5F5F7` typography · Tungsten Amber `#F5A623` active manual overrides & accents · Crimson Cinema Shutter `#EF3329`.
 - SF Mono `.monospacedDigit()` for every live optical / exposure numeral.
-- iOS 26 Liquid Glass is opt-in via `@available(iOS 26, *)`; iOS 18 always gets `.ultraThinMaterial` dark-vibrancy fallbacks.
-- One-handed bottom thumb deck: top HUD read-only · center edge-to-edge preview · bottom `LensBarrelDial` → `ParameterControlStrip` → `ShutterActionBar`.
+- Bordered optical viewfinder frame in Portrait cleanly separated from top/bottom instrument decks; safe-area-respecting Portrait and Landscape HUDs (zero Dynamic Island collisions).
+- iOS 26 Liquid Glass is guarded via `#if compiler(>=6.2)` + `@available(iOS 26, *)`; iOS 18 uses `.ultraThinMaterial` dark-vibrancy fallbacks.
 
 ---
 
-## 7. Windows verification commands
+## 7. Windows Verification Commands (PowerShell 5.1)
 
-Run from the repository root (`cineglass-ios/`):
+Run from the repository root (`D:\codex 2\FILMAC\cineglass-ios`):
 
 ```powershell
-# 1. Parse-check declarative project, workflow, Info.plist, and every Contents.json (no Xcode needed)
+# 1. Declarative project, workflow, Info.plist, and asset JSON check
 python -c "import yaml, plistlib, json, pathlib; list(yaml.safe_load_all(pathlib.Path('project.yml').read_text(encoding='utf-8'))); list(yaml.safe_load_all(pathlib.Path('.github/workflows/build-unsigned-ipa.yml').read_text(encoding='utf-8'))); plistlib.loads(pathlib.Path('App/Info.plist').read_bytes()); [json.loads(p.read_text(encoding='utf-8')) for p in pathlib.Path('App/Assets.xcassets').rglob('Contents.json')]; print('OK')"
 
-# 2. Python golden-reference suite (Stage 3+)
+# 2. Swift syntax check across all Swift files
+Get-ChildItem -Recurse -Include *.swift App, Sources, Tests | ForEach-Object { swiftc -parse $_.FullName; if ($LASTEXITCODE -ne 0) { throw $_.FullName } }
+
+# 3. Python golden-reference suite (32/32 untouched)
 python -m pytest Tests/PythonReference -q
 
-# 3. Cloud macOS CI: status, watch, logs, artifact download
-gh run list --workflow build-unsigned-ipa.yml --limit 5
-gh run watch <run-id>
-gh run view <run-id> --log-failed
-gh run download <run-id> -n CineGlass-unsigned-ipa -D build/ipa
-
-# 4. Stage close-out
-git add -A
-git commit -m "stage N: <summary>"
-git tag stage-N-<name>
-git push origin main --tags
+# 4. Cloud macOS CI: resolve latest run ID (never use <run-id> placeholders), watch, download IPA
+$runId = gh run list --workflow build-unsigned-ipa.yml --branch main --limit 1 --json databaseId --jq '.[0].databaseId'
+gh run watch $runId --exit-status
+gh run view $runId --log-failed
+gh run download $runId -n CineGlass-unsigned-ipa -D build/ipa
 ```
 
-Sideload on Windows: `gh run download <run-id> -n CineGlass-unsigned-ipa` → drag `CineGlass-unsigned.ipa` into **Sideloadly** (or SideStore / AltServer) → sign with free Apple ID → trust the developer certificate in iOS Settings.
+Sideload on Windows: drag `CineGlass-unsigned.ipa` into **Sideloadly** (or SideStore / AltServer) → sign with Apple ID → verify on physical iPhone 17 Pro Max.
 
 ---
 
-## 8. Definition of Done for every stage
+## 8. Definition of Done for Every Slice
 
-- [ ] Scope matches the current stage row in `PLAN.md` §10 — nothing from later stages.
-- [ ] `project.yml` / `Info.plist` / `Contents.json` parse cleanly via the Windows Python check.
-- [ ] Swift 6 strict concurrency builds with zero warnings; zero deprecated APIs.
-- [ ] Stage-specific tests pass on the `macos-15` iOS Simulator (CI green).
-- [ ] UI review gate passed for any UI change (Stages 2 & 7 mandatory).
-- [ ] `ROADMAP.md` checkboxes updated, stage committed, tagged, and pushed.
+- [ ] Scope matches the active single-concern slice (≤ 800 net LOC / ≤ 10 code files unless explicitly approved).
+- [ ] `project.yml`, `Info.plist`, `Contents.json`, `swiftc -parse`, and `pytest Tests/PythonReference -q` (32/32) pass locally.
+- [ ] Read-only `verifier` subagent returns `PASS`.
+- [ ] `macos-15` CI builds with **0 Swift warnings and 0 Metal warnings** and all Simulator tests pass.
+- [ ] UI review gate passed for any `Sources/UI/` change.
+- [ ] `REPO_MAP.md` and `ROADMAP.md` updated (`🟡 CI Green — Awaiting Device Check` until physical iPhone test passes; `🟢 Complete` + git tag **only after** physical iPhone verification).
+
+---
+
+## 9. Anti-Slop & Controlled-Velocity Discipline
+
+These rules exist to prevent compounding errors, local over-engineering, and low-recall duplication in a large Swift + Metal codebase.
+
+### 9.1 Small, Single-Concern Slices Only (Hard Blast-Radius Cap)
+- **One concern per run:** Never combine unrelated subsystems (e.g., camera startup + ray-tracing + UI redesign) in one pass. If a prompt bundles more than one major subsystem, STOP and ask the user to split it, or execute only the explicitly designated slice.
+- **Diff budget:** Target **≤ 800 net new lines** and **≤ 10 modified/created Swift/Metal files** per slice (excluding pure data JSONs like film stocks or lens prescriptions). If a slice is trending past 1,500 lines, stop and propose a split before writing more code.
+- **No speculative features:** Build ONLY what the active slice specifies. Do not add extra settings, helper protocols, factories, or "future-proofing" abstractions not requested.
+
+### 9.2 Combat Low Recall — Read the Map & Reuse Before Creating
+- **Read `REPO_MAP.md` first** at the start of every session before searching or creating any file.
+- **Modify in place, never fork pipelines:** Before creating a new type or file, explicitly grep `Sources/` for existing owners (`CameraActor`, `CapturePipeline`, `RawDemosaic`, `FilmPipeline`, `OpticalPipeline`, `DarkroomSessionStore`, `PhotoKitSaver`). Extend or refactor the existing owner — NEVER create parallel managers.
+- **Update `REPO_MAP.md`** whenever files are added, renamed, or deleted so the next session starts with 100% recall.
+
+### 9.3 Boy Scout Deletion & Complexity Budget
+- **Delete dead code immediately:** Whenever a new path replaces an old one, delete the obsolete file, dead methods, and unused uniforms in the same commit.
+- **Zero abstractions for one caller:** Do not introduce a new `Protocol`, `Coordinator`, or wrapper `struct` unless there are at least 2 concrete implementations or a required test seam.
+- **Audit for duplication before finishing:** Check `git diff --stat` and verify no math, color conversion, or clamping helper was copy-pasted across files.
+
+### 9.4 Honest Verification (Tests Are Not Ground Truth)
+- **Never write tautological tests:** A test that only checks a mock returns what the mock was given proves nothing. Every bug fix must include a test that fails on the broken behavior using real inputs (real pixel readbacks, real Metal dispatches, real layout rects).
+- **Physical device is the final gate:** Mark a stage/slice `🟢 Complete` in `ROADMAP.md` ONLY after the user confirms manual verification on their physical iPhone. Green Simulator CI alone is `🟡 CI Green — Awaiting Device Check`.
+- **Report every risk and shortcut:** In the exit report, explicitly list (a) net lines added/deleted, (b) files created vs deleted, (c) any code path that could NOT be verified on Windows/Simulator, and (d) the exact 3–5 manual checks to run on the physical iPhone.
+
+---
+
+## 10. Multi-Agent Orchestration (`.opencode/agents/`)
+
+- Primary workflow definitions live in `.opencode/agents/`: `orchestrator`, `engine-worker`, `ui-worker`, and `verifier`.
+- Run `orchestrator` for slice execution; dispatch `engine-worker` and `ui-worker` in parallel **only** when a slice splits cleanly across disjoint folders (`Sources/Camera|Depth|FilmEngine|OpticalEngine|Pipeline|Storage` vs. `Sources/UI`).
+- Always run the read-only `verifier` subagent before committing or pushing to `main`, and fix every `BLOCKED` defect first.

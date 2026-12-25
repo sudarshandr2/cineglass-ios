@@ -345,16 +345,6 @@ private final class OpticalBufferCache {
         return buffer
     }
 
-    func uint32Buffer(_ values: [UInt32]) throws -> MTLBuffer {
-        let buffer = try make(length: values.count * MemoryLayout<UInt32>.stride)
-        values.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                buffer.contents().copyMemory(from: base, byteCount: values.count * MemoryLayout<UInt32>.stride)
-            }
-        }
-        return buffer
-    }
-
     func clear() {
         buffers.removeAll()
     }
@@ -1524,24 +1514,10 @@ actor OpticalPipeline {
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
-    private func readFloat2(_ buffer: MTLBuffer) -> (Float, Float) {
-        let pointer = buffer.contents().assumingMemoryBound(to: Float.self)
-        return (pointer[0], pointer[1])
-    }
-
     private func readPointRecords(_ buffer: MTLBuffer, count: Int) -> [SpecularPointRecord] {
         guard count > 0 else { return [] }
         let pointer = buffer.contents().assumingMemoryBound(to: SpecularPointRecord.self)
         return Array(UnsafeBufferPointer(start: pointer, count: count))
-    }
-
-    private func writePointRecords(_ records: [SpecularPointRecord], to buffer: MTLBuffer) {
-        guard !records.isEmpty else { return }
-        records.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                buffer.contents().copyMemory(from: base, byteCount: raw.count)
-            }
-        }
     }
 }
 
@@ -3485,20 +3461,6 @@ extension OpticalPipeline {
         return nil
     }
 
-    nonisolated static func readSharedR32(_ texture: MTLTexture) -> [Float]? {
-        guard texture.pixelFormat == .r32Float else { return nil }
-        let w = texture.width
-        let h = texture.height
-        var values = [Float](repeating: 0, count: w * h)
-        let region = MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0), size: MTLSize(width: w, height: h, depth: 1))
-        let ok: Bool = values.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            texture.getBytes(base, bytesPerRow: w * MemoryLayout<Float>.stride, from: region, mipmapLevel: 0)
-            return true
-        }
-        return ok ? values : nil
-    }
-
     nonisolated static func readSharedUInt32(_ texture: MTLTexture) -> [UInt32]? {
         guard texture.pixelFormat == .r32Uint else { return nil }
         let w = texture.width
@@ -3595,44 +3557,6 @@ extension OpticalPipeline {
                     output[target + 2] = pointer[source + 2]
                     output[target + 3] = pointer[source + 3]
                 }
-            }
-        }
-        return output
-    }
-
-    /// Reads a private or shared `r32Float` texture.
-    func readTextureR32Float(_ texture: MTLTexture) async throws -> [Float] {
-        guard texture.pixelFormat == .r32Float else {
-            throw OpticalPipelineError.invalidInput("Expected r32Float texture for readback.")
-        }
-        let w = texture.width
-        let h = texture.height
-        let copied = try await copyTextureToBuffer(texture, bytesPerPixel: 4)
-        let rowStride = copied.alignedRowBytes / MemoryLayout<Float>.stride
-        let raw = copied.buffer.contents().assumingMemoryBound(to: Float.self)
-        var output = [Float](repeating: 0, count: w * h)
-        for y in 0..<h {
-            for x in 0..<w {
-                output[y * w + x] = raw[y * rowStride + x]
-            }
-        }
-        return output
-    }
-
-    /// Reads a private or shared `r32Uint` texture.
-    func readTextureUInt32(_ texture: MTLTexture) async throws -> [UInt32] {
-        guard texture.pixelFormat == .r32Uint else {
-            throw OpticalPipelineError.invalidInput("Expected r32Uint texture for readback.")
-        }
-        let w = texture.width
-        let h = texture.height
-        let copied = try await copyTextureToBuffer(texture, bytesPerPixel: 4)
-        let rowStride = copied.alignedRowBytes / MemoryLayout<UInt32>.stride
-        let raw = copied.buffer.contents().assumingMemoryBound(to: UInt32.self)
-        var output = [UInt32](repeating: 0, count: w * h)
-        for y in 0..<h {
-            for x in 0..<w {
-                output[y * w + x] = raw[y * rowStride + x]
             }
         }
         return output

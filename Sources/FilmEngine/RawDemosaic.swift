@@ -104,18 +104,6 @@ enum RawDemosaic {
         throw RawDemosaicError.noImageData
     }
 
-    /// Strictly neutral `CIRAWFilter` demosaic rendered into linear sRGB light (`rgba16Float`).
-    static func demosaicRAW(
-        data: Data,
-        pixelWidth: Int,
-        pixelHeight: Int,
-        device: MTLDevice
-    ) throws -> MTLTexture {
-        _ = pixelWidth
-        _ = pixelHeight
-        return try demosaicRAWWithHealth(data: data, device: device).texture
-    }
-
     /// Strictly neutral `CIRAWFilter` demosaic plus a pixel-exposure health report.
     static func demosaicRAWWithHealth(
         data: Data,

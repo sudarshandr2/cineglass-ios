@@ -70,7 +70,6 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let topPortraitSpacing: CGFloat = 6
     static let topLandscapeSpacing: CGFloat = 8
     static let railMaxSpacing: CGFloat = 8
-    static let minimumTouchTarget: CGFloat = 44
     static let minimumFilmStockWidth: CGFloat = 88
     static let compactHistogramWidth: CGFloat = 34
     static let mediumHistogramWidth: CGFloat = 46
@@ -542,11 +541,6 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             width: min(availableWidth, Self.maximumLandscapePanelWidth),
             height: max(bottom - top, 0)
         )
-    }
-
-    /// Vertical anchor for the auto-zoom / status toast stack, just below the top deck.
-    var toastTopY: CGFloat {
-        topBarRect.maxY + Self.panelGap
     }
 
     /// Screen-space origin + width of the transient status-toast stack. Portrait floats it

@@ -56,30 +56,6 @@ enum ScannerProfile: String, CaseIterable, Codable, Sendable, Hashable, Identifi
         }
     }
 
-    /// Shadow lift added after the scanner matrix (mirrors the shader table).
-    var shadowLift: SIMD3<Float> {
-        switch self {
-        case .stockDefault: SIMD3(0.0, 0.0, 0.0)
-        case .frontierSP3000: SIMD3(0.004, 0.006, 0.010)
-        case .noritsuHS1800: SIMD3(0.020, 0.017, 0.014)
-        case .opticalRA4: SIMD3(0.012, 0.010, 0.006)
-        case .kodak2383: SIMD3(0.016, 0.013, 0.008)
-        case .fuji3513: SIMD3(0.008, 0.016, 0.012)
-        }
-    }
-
-    /// Print gamma applied to scanned density (mirrors the shader table).
-    var printGamma: Float {
-        switch self {
-        case .stockDefault: 2.20
-        case .frontierSP3000: 2.24
-        case .noritsuHS1800: 2.14
-        case .opticalRA4: 2.42
-        case .kodak2383: 2.36
-        case .fuji3513: 2.28
-        }
-    }
-
     /// Resolves the Stage 2 film stock's embedded print-stock family into a scanner profile.
     /// `2383` -> `.kodak2383`, `3513` -> `.fuji3513`, anything else stays `.stockDefault`.
     static func matching(printFamily: String) -> ScannerProfile {

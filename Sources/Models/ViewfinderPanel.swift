@@ -42,11 +42,4 @@ enum ViewfinderPanel: Equatable, Identifiable, Sendable, Hashable {
         }
     }
 
-    /// `true` for precision ruler panels (handled by `ManualScrubberPopover`).
-    var isScrubber: Bool {
-        switch self {
-        case .scrubber, .exposureBias, .manualFocus: true
-        case .filmStockPicker, .lensAperture, .optics, .filmLab: false
-        }
-    }
 }

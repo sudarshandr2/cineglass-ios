@@ -103,12 +103,6 @@ enum LiveHistogramMath {
         return bins
     }
 
-    /// Largest bin value (`0...1`) for accessibility announcements.
-    static func peakFraction(_ bins: [Float]) -> Double {
-        guard let peak = bins.max(), peak.isFinite else { return 0 }
-        return Double(min(max(peak, 0), 1))
-    }
-
     /// Index of the tallest bin (`0...63`), or `0` for an empty histogram.
     static func peakBinIndex(_ bins: [Float]) -> Int {
         guard !bins.isEmpty else { return 0 }

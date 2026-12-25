@@ -84,7 +84,6 @@ final class ModelInstallerModel {
 
     var isReady: Bool { assetState.isReady }
     var isBusy: Bool { assetState.isBusy }
-    var showsFallbackNotice: Bool { !assetState.isReady }
 
     /// `Depth Pro 2 B Ready`, `Downloading 42%`, `Verifying SHA-256`, `Compiling CoreML`, …
     var statusTitle: String {
@@ -302,13 +301,6 @@ final class ModelInstallerModel {
                 assetState = .failed(message)
             }
         }
-    }
-
-    /// Persists the edited URL / SHA-256 fields without installing.
-    func saveFields() async {
-        let settings = ModelInstallerSettings(downloadURLString: downloadURLString, sha256Hex: sha256Hex)
-        await downloader.saveInstallerSettings(settings)
-        hasUnsavedFieldEdits = false
     }
 
     /// Validates the edited fields, saves them, and runs the URL download → optional SHA-256

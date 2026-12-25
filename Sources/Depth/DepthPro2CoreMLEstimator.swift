@@ -132,21 +132,6 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         self.loadedLoadMs = nil
     }
 
-    /// Expected compiled model location for the active / recommended Depth Pro 2 tier in
-    /// `Application Support/Models/DepthPro2/`.
-    nonisolated static func defaultCompiledModelURL() -> URL {
-        if let resolved = resolveModelSelection() {
-            return resolved.compiledURL
-        }
-        let recommended = DepthPro2TierPolicy.recommendedTier(
-            forPhysicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
-        )
-        return ModelDownloader.compiledModelURL(
-            in: ModelDownloader.defaultModelsRootDirectory(),
-            manifest: .depthPro2(for: recommended)
-        )
-    }
-
     /// Resolves which compiled package tier to load: an explicit URL, the persisted installer
     /// selection if installed, otherwise the RAM-recommended tier or any installed package.
     nonisolated static func resolveModelSelection(

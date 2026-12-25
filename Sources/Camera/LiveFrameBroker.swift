@@ -39,8 +39,7 @@ final class LiveFrameBroker: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     let output = AVCaptureVideoDataOutput()
 
     /// Serial callback queue required by `AVCaptureVideoDataOutput.setSampleBufferDelegate`.
-    /// Documented GCD exception alongside `CameraSessionQueue`, `DepthPro2WorkerQueue` and the
-    /// legacy `LiveHistogramTap`.
+    /// Documented GCD exception alongside `CameraSessionQueue` and `DepthPro2WorkerQueue`.
     private let sampleQueue = DispatchQueue(label: "com.cineglass.live-frame-broker", qos: .userInitiated)
     private let stateLock = NSLock()
     private var frameContinuation: AsyncStream<LiveFrameTextures>.Continuation?

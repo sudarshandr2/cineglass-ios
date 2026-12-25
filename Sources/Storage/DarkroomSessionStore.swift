@@ -201,7 +201,7 @@ actor DarkroomSessionStore {
             // Stage 9B: an external DNG (Photos / Files import) lands in the exact same untouched
             // master-negative path (`raw.dng`) that in-app Bayer RAW captures use.
             if format == .dng {
-                _ = try RAWCaptureManager.importExternalDNG(imageData, into: directory)
+                _ = try importExternalDNG(imageData, into: directory)
             } else {
                 try write(imageData, to: directory.appendingPathComponent(format.sourceFileName))
             }
@@ -256,7 +256,7 @@ actor DarkroomSessionStore {
         let directory = directory(for: id)
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            let url = try RAWCaptureManager.importExternalDNG(dngData, into: directory)
+            let url = try importExternalDNG(dngData, into: directory)
             let record = DarkroomSessionRecord(
                 id: id,
                 createdAt: createdAt,
@@ -283,6 +283,16 @@ actor DarkroomSessionStore {
         } catch {
             throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
         }
+    }
+
+    /// Writes an external DNG (Photos / Files import) into the session directory as the untouched
+    /// master negative `raw.dng`.
+    private func importExternalDNG(_ data: Data, into directory: URL) throws -> URL {
+        guard !data.isEmpty else { throw DarkroomSessionStoreError.missingSourceImage }
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("raw.dng")
+        try data.write(to: url, options: .atomic)
+        return url
     }
 
     // MARK: - Query / load
@@ -438,17 +448,6 @@ actor DarkroomSessionStore {
             try fileManager.removeItem(at: directory)
         } catch {
             throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
-        }
-    }
-
-    /// Removes every stored session.
-    func deleteAllSessions() throws {
-        for directory in sessionDirectories() {
-            do {
-                try fileManager.removeItem(at: directory)
-            } catch {
-                throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
-            }
         }
     }
 

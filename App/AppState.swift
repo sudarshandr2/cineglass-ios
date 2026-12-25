@@ -725,11 +725,6 @@ final class AppState {
             || abs(controlState.exposureBiasEV) > 1e-6
     }
 
-    /// `true` when the RAW badge should glow amber (RAW preference on and hardware RAW available).
-    var isRAWActive: Bool {
-        isRAWEnabled && telemetry.rawAvailable
-    }
-
     /// Shutter shown in the HUD: manual value when locked, otherwise live hardware AE.
     var displayedShutterSeconds: Double {
         let seconds = controlState.isExposureManual ? controlState.shutterSeconds : telemetry.shutterSeconds
@@ -1030,14 +1025,6 @@ final class AppState {
 
     // MARK: - Floating glass panels & precision rulers
 
-    /// Legacy scrubber accessor (Stage 2 tests / callers): the open `ActiveParameterPopover`, if any.
-    var activePopover: ActiveParameterPopover? {
-        if case .scrubber(let parameter) = activePanel { return parameter }
-        return nil
-    }
-
-    var isAnyPanelPresented: Bool { activePanel != nil }
-
     func togglePanel(_ panel: ViewfinderPanel) {
         if activePanel == panel {
             activePanel = nil
@@ -1047,20 +1034,7 @@ final class AppState {
         }
     }
 
-    func openPanel(_ panel: ViewfinderPanel) {
-        activePanel = panel
-        haptics.play(.manualTick)
-    }
-
     func dismissPanel() {
-        activePanel = nil
-    }
-
-    func togglePopover(_ parameter: ActiveParameterPopover) {
-        togglePanel(.scrubber(parameter))
-    }
-
-    func dismissPopover() {
         activePanel = nil
     }
 
@@ -1358,11 +1332,6 @@ final class AppState {
         }
     }
 
-    func cycleFilmStock() {
-        selectedFilmStock = selectedFilmStock.next
-        haptics.play(.manualTick)
-    }
-
     /// Quick Film Lab look helpers (bound by `FilmLabPopover`).
     var printerLightsAreManual: Bool {
         get { filmLab.printerLights != nil }
@@ -1435,28 +1404,9 @@ final class AppState {
         haptics.play(.manualTick)
     }
 
-    /// Cycles the aspect frame guide `Native → 4:3 → 3:2 → 1.85:1 → 2.39:1 → Native`.
-    func cycleFrameGuide() {
-        let modes = FrameGuideMode.allCases
-        guard let index = modes.firstIndex(of: selectedFrameGuide) else {
-            selectFrameGuide(.lensNative)
-            return
-        }
-        selectFrameGuide(modes[(index + 1) % modes.count])
-    }
-
     func toggleRuleOfThirds() {
         showsRuleOfThirds.toggle()
         haptics.play(.manualTick)
-    }
-
-    /// Compact aspect caption (resolved lens-native ratio or explicit guide).
-    var resolvedFrameGuideCaption: String {
-        if selectedFrameGuide.aspectRatio != nil {
-            return selectedFrameGuide.shortLabel
-        }
-        let guide = selectedLens?.aspectRatioGuide ?? "3:2"
-        return guide.replacingOccurrences(of: ":1", with: "")
     }
 
     // MARK: - Focus & capture
@@ -1642,7 +1592,7 @@ final class AppState {
     }
 
     /// Saves encoded render bytes (and optional untouched RAW DNG) through PhotoKit and maps
-    /// `PhotoKitSaveError` onto the published notice + `photoSaveStatus`.
+    /// `PhotoKitSaveError` onto the published notice.
     private func saveCaptureToPhotos(
         encodedData: Data?,
         rawDNGData: Data?,
@@ -1652,7 +1602,6 @@ final class AppState {
         let hasEncoded = encodedData?.isEmpty == false
         let hasRaw = rawDNGData?.isEmpty == false
         guard hasEncoded || hasRaw else {
-            lastCapture?.photoSaveStatus = .failed
             showPhotoSaveNotice(missingDataNotice)
             return
         }
@@ -1662,18 +1611,14 @@ final class AppState {
                 rawDNGData: hasRaw ? rawDNGData : nil,
                 rawIsPrimary: rawIsPrimary && hasRaw
             )
-            lastCapture?.photoSaveStatus = .saved
         } catch let error as PhotoKitSaveError {
             switch error {
             case .permissionDenied:
-                lastCapture?.photoSaveStatus = .permissionDenied
                 showPhotoSaveNotice("Photos access denied · render kept in CineGlass.")
             case .encodingFailed, .saveFailed:
-                lastCapture?.photoSaveStatus = .failed
                 showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
             }
         } catch {
-            lastCapture?.photoSaveStatus = .failed
             showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
         }
     }

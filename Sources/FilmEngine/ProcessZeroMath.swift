@@ -47,8 +47,6 @@ enum ProcessZeroMath {
     static let shoulderCeiling: Float = 1.0
     /// Honest organic grain amplitude in display-encoded sRGB (~3 / 255 at midtones).
     static let defaultGrainAmplitude: Float = 0.012
-    /// Physical exposure-normalization bounds (±2 EV around mid-gray).
-    static let maximumExposureGainEV: Float = 2.0
     static let minimumExposureGain: Float = 0.25
     static let maximumExposureGain: Float = 4.0
     /// Fraction of the gray-world white-balance correction applied (pure linear, no tint look).
@@ -177,12 +175,6 @@ enum ProcessZeroMath {
         exposureGain(logAverageKey: stats.logAverageKey)
     }
 
-    /// Exposure gain expressed in stops for telemetry.
-    static func exposureGainEV(_ gain: Float) -> Float {
-        guard gain.isFinite, gain > 0 else { return 0 }
-        return log2(gain)
-    }
-
     // MARK: - Pure CPU mirror of the develop / export kernels
 
     /// CPU mirror of `processZeroDevelopKernel`.
@@ -237,22 +229,6 @@ enum ProcessZeroMath {
             return 12.92 * x
         }
         return 1.055 * Float(pow(Double(x), 1.0 / 2.4)) - 0.055
-    }
-
-    /// Full CPU mirror of develop + OETF (without grain) for unit tests and parity checks.
-    static func developDisplay(
-        _ rgb: SIMD3<Float>,
-        whiteBalanceGains: SIMD3<Float>,
-        exposureGain: Float,
-        curve: SIMD4<Float> = defaultCurve
-    ) -> SIMD3<Float> {
-        let linear = develop(
-            rgb,
-            whiteBalanceGains: whiteBalanceGains,
-            exposureGain: exposureGain,
-            curve: curve
-        )
-        return SIMD3<Float>(srgbOETF(linear.x), srgbOETF(linear.y), srgbOETF(linear.z))
     }
 
     /// Builds the 64-byte Metal uniform block for one render from scene statistics.

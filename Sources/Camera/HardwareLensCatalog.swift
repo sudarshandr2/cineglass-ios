@@ -197,8 +197,6 @@ struct PhysicalLensMatch: Sendable, Equatable {
 /// photo resolutions (12 / 24 / 48MP) instead of locking to a virtual multi-camera device.
 enum HardwareLensCatalog {
     /// Standard 35mm-equivalent focal stops per physical camera kind.
-    static let ultraWideStandardStops: [Double] = [13]
-    static let wideStandardStops: [Double] = [24, 26, 28]
     static let telephotoStandardStops: [Double] = [52, 77, 100, 120]
 
     /// 48MP Main sensor optical crop stops for a 24mm-class lens (`24 / 28 / 35 / 48mm`).

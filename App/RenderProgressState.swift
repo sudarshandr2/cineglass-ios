@@ -39,13 +39,6 @@ struct RenderProgressState: Sendable, Equatable {
         label: "Film V2 · Halation → Negative → Print → Export"
     )
 
-    static let encodingPhase = RenderProgressState(
-        phase: .encoding,
-        stage: 23,
-        total: 23,
-        label: "Encoding 10-bit HEIF + CineGlass EXIF"
-    )
-
     static let savingPhase = RenderProgressState(
         phase: .saving,
         stage: 23,

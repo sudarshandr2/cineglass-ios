@@ -235,11 +235,6 @@ actor CameraActor {
         frameBroker.histogramStream()
     }
 
-    /// Stream of zero-copy Metal texture frames for the 60 fps live viewfinder.
-    nonisolated func liveFrameStream() -> AsyncStream<LiveFrameTextures> {
-        frameBroker.frames()
-    }
-
     /// Every discovered physical rear lens with its crops, resolutions, and capabilities.
     func physicalLensCatalog() -> [PhysicalLensDescriptor] {
         catalog
@@ -419,12 +414,6 @@ actor CameraActor {
         }
         effectiveFocalLength35mm = match.effectiveFocalLength35mm
         return makeTelemetry()
-    }
-
-    /// Effective 35mm-equivalent focal length currently achieved by the hardware match, used as
-    /// Depth Pro 2 capture metadata (`exifFocalLength35mm`).
-    func depthFocalLength35mm() -> Double? {
-        effectiveFocalLength35mm
     }
 
     /// Manual focal override (`13...120mm`): routes to the best physical lens for the target and
@@ -648,17 +637,8 @@ actor CameraActor {
         geometry
     }
 
-    func currentControlState() -> CameraControlState {
-        controlState
-    }
-
     func currentMapping() -> FocalMappingResult? {
         lastMapping
-    }
-
-    /// `true` when the active session is configured and running.
-    func isSessionRunning() -> Bool {
-        isRunning
     }
 
     // MARK: - Authorization

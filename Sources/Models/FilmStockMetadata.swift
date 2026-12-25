@@ -53,11 +53,4 @@ struct OrangeMask: Codable, Sendable, Equatable, Hashable {
     static let c41Kodak = OrangeMask(dMask0RGB: [0.20, 0.46, 0.78], kappa: 0.55, dBaseRGB: [0.05, 0.08, 0.14])
     /// Slightly warmer / thinner Fujifilm C-41 mask.
     static let c41Fuji = OrangeMask(dMask0RGB: [0.17, 0.42, 0.72], kappa: 0.48, dBaseRGB: [0.04, 0.07, 0.12])
-    /// CineStill remjet-removed stock keeps its orange mask but carries less base density.
-    static let c41CineStill = OrangeMask(dMask0RGB: [0.18, 0.43, 0.74], kappa: 0.52, dBaseRGB: [0.035, 0.06, 0.11])
-
-    func resolvedDMaxRGB(_ fallback: [Double]) -> [Double] {
-        let values = fallback.count == 3 ? fallback : [2.5, 2.5, 2.5]
-        return values.map { $0 > 0.05 && $0.isFinite ? $0 : 2.5 }
-    }
 }

@@ -57,7 +57,6 @@ enum PSFAtlasLayout {
     static let cellSize = 49
     static let width = cols * cellSize
     static let height = rows * cellSize
-    static let fieldHeights: [Double] = [0.0, 0.30, 0.50, 0.70, 0.85, 0.97]
 }
 
 /// Kernel function names in `PSFBaker.metal`.
@@ -457,20 +456,6 @@ actor PSFBaker {
             output[index] = Float(Float16(bitPattern: halfBits[index]))
         }
         return output
-    }
-
-    /// Reads an `rgba16Float` atlas texture into row-major RGB floats (`width*height*3`).
-    nonisolated static func readAtlasRGB(from texture: MTLTexture) -> [Float]? {
-        guard let rgba = readAtlasRGBA(from: texture) else { return nil }
-        let pixelCount = texture.width * texture.height
-        var rgb = [Float]()
-        rgb.reserveCapacity(pixelCount * 3)
-        for index in 0..<pixelCount {
-            rgb.append(rgba[index * 4])
-            rgb.append(rgba[index * 4 + 1])
-            rgb.append(rgba[index * 4 + 2])
-        }
-        return rgb
     }
 }
 

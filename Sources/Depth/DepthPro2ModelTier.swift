@@ -24,15 +24,6 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Approximate total bytes used for progress fallback before the tree total is known.
-    var approximateByteSize: Int64 {
-        switch self {
-        case .s: 52_953_390 // exact S package size verified against the Hugging Face tree
-        case .b: 188_000_000
-        case .l: 891_000_000
-        }
-    }
-
     var packageSizeLabel: String { "\(packageSizeMB) MB" }
 
     var shortName: String {
@@ -70,15 +61,6 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Minimum physical RAM Apple recommends for this package at safe resolution.
-    var minimumRecommendedRAMGB: Double {
-        switch self {
-        case .s: 6
-        case .b: 8
-        case .l: 12
-        }
-    }
-
     /// High-RAM warning label for the experimental L package (`nil` for S / B).
     var highRAMWarning: String? {
         switch self {
@@ -86,9 +68,6 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         case .l: "High RAM (~4 GB+) — experimental. Capped to 640×360 single-pass on iOS."
         }
     }
-
-    /// Name used by the tree-listing URL and the `.mlmodelc` destination (`<modelID>.mlmodelc`).
-    var huggingFaceDirectoryName: String { packageDirectoryName }
 
     /// Recursive Hugging Face tree API URL for this package (public, unauthenticated JSON).
     var huggingFaceTreeURLString: String {
@@ -154,17 +133,6 @@ enum DepthPro2ResolutionFunction: String, CaseIterable, Codable, Sendable, Ident
     static let orderedHighToLow: [DepthPro2ResolutionFunction] = [
         .res1280x720, .res1138x640, .res896x512, .res854x480, .res640x360
     ]
-
-    /// Next lower resolution function (for memory step-down).
-    var steppedDown: DepthPro2ResolutionFunction {
-        switch self {
-        case .res1280x720: .res1138x640
-        case .res1138x640: .res896x512
-        case .res896x512: .res854x480
-        case .res854x480: .res640x360
-        case .res640x360: .res640x360
-        }
-    }
 }
 
 /// Depth estimation effort: Interactive Preview (`standard`, 15 s watchdog) vs. Full Export
@@ -267,12 +235,6 @@ enum DepthPro2ComputeBackend: String, Sendable, Equatable {
 ///   `896×512`; `res_1280x720` / `res_1138x640` are never auto-selected.
 enum DepthPro2TierPolicy {
     static let bytesPerGigabyte: Double = 1_000_000_000.0
-    /// 10 GB physical RAM threshold (decimal GB; the 11.4 GB iPhone 17 Pro Max passes).
-    static let highRAMThresholdBytes: UInt64 = 10_000_000_000
-    /// 8 GB physical RAM threshold.
-    static let midRAMThresholdBytes: UInt64 = 8_000_000_000
-    /// L-model safe cap threshold.
-    static let largeModelCapBytes: UInt64 = 16_000_000_000
 
     /// Largest function the iOS picker / auto policy may ever select.
     static let maximumIOSFunction: DepthPro2ResolutionFunction = .res896x512

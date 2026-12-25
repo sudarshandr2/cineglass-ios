@@ -38,19 +38,9 @@ struct HardwareCameraGeometry: Sendable, Equatable {
         self.maxZoomFactor = safeMaxZoom
     }
 
-    /// 35mm-equivalent focal length at `minZoomFactor`.
-    var minHardwareFocalLength35mm: Double {
-        wideFocalLength35mm * minZoomFactor / wideSwitchOverZoomFactor
-    }
-
     /// 35mm-equivalent focal length at `maxOpticalZoomFactor` (e.g. 120 mm on a 5× tele Pro).
     var maxOpticalFocalLength35mm: Double {
         wideFocalLength35mm * maxOpticalZoomFactor / wideSwitchOverZoomFactor
-    }
-
-    /// 35mm-equivalent focal length at `maxZoomFactor`.
-    var maxHardwareFocalLength35mm: Double {
-        wideFocalLength35mm * maxZoomFactor / wideSwitchOverZoomFactor
     }
 }
 

@@ -261,13 +261,6 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
         }
     }
 
-    /// Spoken format name for VoiceOver.
-    var formatDisplayName: String {
-        switch format {
-        case .mediumFormat: "Medium Format"
-        case .fullFrame: "Full Frame"
-        }
-    }
 }
 
 /// Loads the bundled calibrated lens profiles from `Bundle.main`.

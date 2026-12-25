@@ -260,13 +260,6 @@ actor FilmPipelineEngine {
         return texture
     }
 
-    /// Parses `.cube` text and uploads it as a `.type3D` `rgba16Float` LUT texture.
-    func makeLUTTexture(cubeText: String) throws -> (texture: MTLTexture, dimension: Int) {
-        let parsed = try CubeLUTParser.parse(cubeText)
-        let texture = try CubeLUTParser.makeTexture3D(from: parsed, device: device)
-        return (texture, parsed.dimension)
-    }
-
     // MARK: - Encoding helpers
 
     private func encode(
