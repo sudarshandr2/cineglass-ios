@@ -34,6 +34,12 @@ enum CoCAndTileError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Sendable envelope for the two texture inputs of Stage 6–9 processing.
+struct CoCTextureInputs: @unchecked Sendable {
+    let rgbLinearTexture: MTLTexture
+    let fusedDepthMetersTexture: MTLTexture
+}
+
 /// Request parameters for Stages 6, 8 & 9.
 struct CoCRequest: Sendable, Equatable {
     let lens: LensProfile
@@ -181,6 +187,18 @@ actor CoCAndTileEngine {
         return try await process(
             rgbLinearTexture: rgbTexture,
             fusedDepthMetersTexture: depthTexture,
+            request: request
+        )
+    }
+
+    /// Sendable-envelope overload used across actor boundaries.
+    func process(
+        inputs: CoCTextureInputs,
+        request: CoCRequest
+    ) async throws -> CoCRenderResult {
+        try await process(
+            rgbLinearTexture: inputs.rgbLinearTexture,
+            fusedDepthMetersTexture: inputs.fusedDepthMetersTexture,
             request: request
         )
     }

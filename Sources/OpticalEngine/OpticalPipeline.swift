@@ -529,10 +529,13 @@ actor OpticalPipeline {
             maxCoCPx: request.maxCoCPx,
             tileSize: 16
         )
+        let cocInputs = CoCTextureInputs(
+            rgbLinearTexture: workingTexture,
+            fusedDepthMetersTexture: depthTexture
+        )
         async let atlasTask = psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
         async let cocTask = cocEngine.process(
-            rgbLinearTexture: workingTexture,
-            fusedDepthMetersTexture: depthTexture,
+            inputs: cocInputs,
             request: cocRequest
         )
         let atlasPair: PSFAtlasPair
@@ -2852,7 +2855,7 @@ private extension OpticalPipeline {
             return canvas
         }
         // CPU-side read of the sparse shared point buffer sizes the tile lists exactly.
-        let records = autoreleasepool { readPointRecords(points, count: count) }
+        let records = readPointRecords(points, count: count)
         var tileSize = 64
         var capacity = estimateSplatEntries(records: records, width: width, height: height, maxRadius: maxRadius, tileSize: tileSize)
         let capLimit = 12_000_000
