@@ -583,3 +583,15 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [x] Local Windows validation: `swiftc -parse` clean on 213 Swift files; `project.yml` / workflow / `Info.plist` / asset JSON parse OK; Python golden reference **32/32 passed** untouched.
 - [x] Read-only `verifier` PASS (0 P0/P1; 3 cosmetic P2 notes); commit `fa65db4` pushed to `main`; **`macos-15` CI run `51848670302` green** (159 tests passed, 0 Swift / 0 Metal warnings, `CineGlass-unsigned.ipa` 1,983,217 bytes, SHA-256 `DA38EB1D7AE28C7738A51B4501D6295BD2E63FFAEC838EC5538DD3DD01B1AA63`, downloaded to `build/ipa-cleanup1/`).
 - [ ] Physical iPhone 17 Pro Max there-and-back capture / Darkroom / live-viewfinder smoke check (zero behavior change expected).
+
+---
+
+## CI Signing Pass — Optional Ad Hoc Signed IPA Artifact
+
+**Status:** 🟡 CI Green — Awaiting Device Check. **Fence:** CI-only; zero Swift / Metal / `project.yml` changes.
+
+- [x] `.gitignore`: `*.p12` and `*.mobileprovision` ignored (`build/` retained).
+- [x] `.github/workflows/build-unsigned-ipa.yml`: signing secrets surfaced via job-level `env:` (GitHub forbids `secrets.*` directly in `if:`); after `Upload CineGlass-unsigned.ipa`, conditional step `Sign Ad Hoc IPA (when signing secrets are configured)` decodes `P12_BASE64` / `MOBILEPROVISION_BASE64` (stripping CR/LF) into `$RUNNER_TEMP/codesign`, creates temp `signing.keychain-db` with `EXIT` cleanup trap + user search-list registration, imports the p12 (with OpenSSL 3 → legacy 3DES/SHA-1 PKCS#12 fallback), extracts the signing identity, writes entitlements (`application-identifier`, team id, `get-task-allow=false`, keychain group, kernel memory/VA entitlements), embeds the profile, aligns `CFBundleIdentifier`, signs with `codesign --force --keychain ... --timestamp=none`, verifies with `codesign --verify --deep --strict`, repackages `build/CineGlass-signed.ipa`, and conditionally uploads artifact `CineGlass-signed-ipa`.
+- [x] Read-only `verifier` PASS (0 P0/P1). CI run `51855091924` surfaced `SecKeychainItemImport: Unable to decode the provided data.` (modern OpenSSL 3 PKCS#12 container); fixed with the legacy-format re-export fallback in `f4a110f` and re-verified PASS.
+- [x] **`macos-15` CI run `51856077817` green** (159 tests passed, 0 Swift / 0 Metal warnings): `Sign Ad Hoc IPA` + `Upload CineGlass-signed.ipa` success; artifacts `CineGlass-unsigned-ipa` (1,983,217 bytes) and `CineGlass-signed-ipa` (2,031,357 bytes, SHA-256 `CA4115C6B076F6BBF96A50FF9FDE9C7C072441E287FB11BCC1BBB4789DED083B`) uploaded unexpired and downloaded to `build/signed-ipa/`; unpacked app has `embedded.mobileprovision` (19,701 bytes), `_CodeSignature/CodeResources`, `CFBundleIdentifier` `app.rambutan135.crystal4365` (profile-derived).
+- [ ] Physical iPhone 17 Pro Max: sideload `build/signed-ipa/CineGlass-signed.ipa`, confirm install + launch and entitlement/profile acceptance (restricted kernel memory/VA entitlements are not cross-checked by `codesign --verify`; only a device install proves them).
