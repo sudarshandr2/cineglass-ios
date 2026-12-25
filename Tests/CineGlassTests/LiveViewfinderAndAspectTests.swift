@@ -140,7 +140,7 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: tgHeight, depth: 1)
         )
         encoder.endEncoding()
-        await commitAndWait(commandBuffer)
+        await Self.commitAndWait(commandBuffer)
         return try #require(FilmPipelineEngine.readRGBAHalfFloat(from: output))
     }
 
@@ -614,7 +614,7 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
         )
         encoder.endEncoding()
-        await commitAndWait(commandBuffer)
+        await Self.commitAndWait(commandBuffer)
         let glow = try #require(FilmPipelineEngine.readRGBAHalfFloat(from: glowOutput))
         // Highlight center (source 32,24 -> glow 8,6) emits warm-red glow; dark corner stays ~0.
         let bright = Self.pixel(glow, x: 8, y: 6, width: glowWidth)
@@ -649,7 +649,7 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
         )
         enc2.endEncoding()
-        await commitAndWait(cb2)
+        await Self.commitAndWait(cb2)
         let dimGlow = try #require(FilmPipelineEngine.readRGBAHalfFloat(from: dimOutput))
         #expect(dimGlow.allSatisfy { $0 < 1e-4 }, "glow suppressed above highlight threshold")
     }
