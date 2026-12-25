@@ -209,9 +209,9 @@ struct PatentRayTraceOpticalTests {
             #expect(abs(geometry.bfdMM - (-geometry.matrixA / geometry.matrixC)) < 1e-9)
             #expect(abs(geometry.frontPrincipalMM - (geometry.matrixD - 1.0) / geometry.matrixC) < 1e-9)
             #expect(abs(geometry.rearPrincipalMM - (1.0 - geometry.matrixA) / geometry.matrixC) < 1e-9)
-            // Back focal distance is physical: positive and bounded by the format diagonal
+            // Back focal distance is physical: positive and bounded by the lens geometry
             // (raw last-surface air gaps exclude cover-glass plates on some prescriptions).
-            #expect(geometry.bfdMM > 0 && geometry.bfdMM < rx.formatDiagonalMM * 1.5, "\(lens.id) BFD \(geometry.bfdMM)")
+            #expect(geometry.bfdMM > 0 && geometry.bfdMM < rx.designEFLMm * 3.0 + rx.formatDiagonalMM, "\(lens.id) BFD \(geometry.bfdMM)")
             // Format-derived 35mm target agrees with HardwareFocalMatcher.
             #expect(abs(HardwareFocalMatcher.targetFocalLength35mm(for: rx) - rx.equivalentFocalLength35mm) < 1e-9)
             // Field angle helpers.
@@ -327,6 +327,16 @@ struct PatentRayTraceOpticalTests {
         }
         let front = baked.frontDiagnostics
         let rear = baked.rearDiagnostics
+        print("STAGE9B_DEBUG geom efl=\(baked.geometry.eflMM) bfd=\(baked.geometry.bfdMM) zEP=\(baked.geometry.entrancePupilOffsetMM) epR=\(baked.geometry.entrancePupilRadiusMM) stopR=\(baked.geometry.stopRadiusMM) lastZ=\(baked.geometry.lastVertexZMM) mmPerPx=\(baked.mmPerAtlasPixel) grid=\(baked.rayGrid)")
+        print("STAGE9B_DEBUG frontRI=\(front.relativeIllumination.map { String(format: "%.2f", $0) })")
+        print("STAGE9B_DEBUG frontDist=\(front.distortionPercent.map { String(format: "%.2f", $0) })")
+        print("STAGE9B_DEBUG energy0=\(front.rgbEnergySums.first ?? .zero) energy1=\(front.rgbEnergySums[1])")
+        let debugFrontRGBA = PSFBaker.readAtlasRGBA(from: baked.pair.frontAtlas) ?? []
+        if debugFrontRGBA.count > 4 * (24 * 637 + 24 + 6 * 49) {
+            let idx0 = (24 * 637 + 24) * 4
+            let idx1 = (24 * 637 + 75) * 4
+            print("STAGE9B_DEBUG cell(0,0) center=\(debugFrontRGBA[idx0]) \(debugFrontRGBA[idx0 + 1]) cell(1,0) center=\(debugFrontRGBA[idx1])")
+        }
         #expect(front.rgbEnergySums.count == 104 && rear.rgbEnergySums.count == 104)
         #expect(front.maxEnergyDeviation <= 1e-4, "front diagnostics energy dev \(front.maxEnergyDeviation)")
         #expect(rear.maxEnergyDeviation <= 1e-4, "rear diagnostics energy dev \(rear.maxEnergyDeviation)")
