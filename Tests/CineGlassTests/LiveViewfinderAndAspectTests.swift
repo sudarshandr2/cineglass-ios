@@ -123,7 +123,9 @@ struct LiveViewfinderAndAspectTests {
         outputHeight: Int,
         configuration: LivePreviewConfiguration
     ) async throws -> [Float] {
+        print("LIVE_DEBUG runComposite start")
         let pso = try makeComputePSO(library, device: device, "liveViewfinderTestKernel")
+        print("LIVE_DEBUG pso ok")
         let output = try makeOutputTexture(device: device, width: outputWidth, height: outputHeight)
         var uniforms = LivePreviewUniforms.make(
             configuration: configuration,
@@ -148,7 +150,9 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: tgHeight, depth: 1)
         )
         encoder.endEncoding()
+        print("LIVE_DEBUG committing")
         await Self.commitAndWait(commandBuffer)
+        print("LIVE_DEBUG committed status=\(commandBuffer.status.rawValue)")
         return try #require(FilmPipelineEngine.readRGBAHalfFloat(from: output))
     }
 
@@ -312,13 +316,17 @@ struct LiveViewfinderAndAspectTests {
 
     @MainActor
     private static func probe_realMetalLiveCompositeModes() async throws {
+        print("LIVE_DEBUG start assets")
         let (device, queue, library) = try Self.makeDeviceAssets()
+        print("LIVE_DEBUG assets ok")
         // Building the real renderer proves all compute + fragment entry points compile.
         let renderer = try LivePreviewRenderer(device: device, commandQueue: queue, library: library)
+        print("LIVE_DEBUG renderer ok")
         #expect(LivePreviewRenderer.functionNames.count == 5)
         renderer.update(configuration: Self.cleanConfig())
         #expect(renderer.renderedFrameCount == 0)
         #expect(LiveMetalViewfinderView.isSupported == (MTLCreateSystemDefaultDevice() != nil))
+        print("LIVE_DEBUG pre-textures")
 
         // Warm slightly-tinted YCbCr frame (Y = 0.45, Cb = 0.52, Cr = 0.55).
         let width = 64
