@@ -385,29 +385,35 @@ actor CameraActor {
         guard let match = HardwareFocalMatcher.match(lens: lens, in: catalog),
               let targetDevice = devicesByID[match.descriptorID] else {
             // No catalog (unexpected): fall back to the legacy mapper on the active device.
-            if let device {
-                let geometryForTarget = self.geometry ?? makePhysicalGeometry(for: activePhysicalLens(), device: device)
+            if let activeDevice = self.device {
+                let geometryForTarget: HardwareCameraGeometry
+                if let existing = self.geometry {
+                    geometryForTarget = existing
+                } else {
+                    geometryForTarget = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
+                }
                 let mapping = FocalLengthMapper(geometry: geometryForTarget).map(targetFocalLength35mm: target)
                 lastMapping = mapping
                 if autoZoom {
-                    try? ManualExposureController.rampZoom(on: device, to: CGFloat(mapping.hardwareZoomFactor))
+                    try? ManualExposureController.rampZoom(on: activeDevice, to: CGFloat(mapping.hardwareZoomFactor))
                 } else {
-                    try? ManualExposureController.setZoomImmediately(on: device, to: CGFloat(mapping.hardwareZoomFactor))
+                    try? ManualExposureController.setZoomImmediately(on: activeDevice, to: CGFloat(mapping.hardwareZoomFactor))
                 }
             }
             return makeTelemetry()
         }
 
         try await activatePhysicalDevice(targetDevice)
-        if let device {
+        let activeDevice: AVCaptureDevice? = self.device
+        if let activeDevice {
             let zoom = CGFloat(match.zoomFactor)
             if autoZoom {
-                try ManualExposureController.rampZoom(on: device, to: zoom)
+                try ManualExposureController.rampZoom(on: activeDevice, to: zoom)
             } else {
-                try ManualExposureController.setZoomImmediately(on: device, to: zoom)
+                try ManualExposureController.setZoomImmediately(on: activeDevice, to: zoom)
             }
         }
-        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: device)
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
         if let geometry {
             lastMapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: target)
         }
