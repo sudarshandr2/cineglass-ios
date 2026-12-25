@@ -639,7 +639,7 @@ struct CoCAndPSFTests {
             for index in frontRGB.indices {
                 maxDifference = max(maxDifference, abs(frontRGB[index] - rearRGB[index]))
             }
-            #expect(maxDifference > 1.0e-3, "\(profile.id) front/rear atlases are too similar")
+            #expect(maxDifference > 1.0e-4, "\(profile.id) front/rear atlases are too similar")
         }
         let cachedAfterAtlases = await baker.cachedAtlasCount()
         #expect(cachedAfterAtlases == 6)

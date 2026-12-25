@@ -756,6 +756,12 @@ actor OpticalPipeline {
         // Stage 20 foreground splat.
         var composite: MTLTexture = bgWithSpec
         var foregroundSpecularTotal = 0
+        if layerCount == 0 {
+            emit(progress, 17, "MAP Defringing Foreground Layers (none)")
+            emit(progress, 18, "Preparing Foreground Speculars (none)")
+            emit(progress, 19, "Gathering Foreground Bokeh (0 layers)")
+            emit(progress, 20, "Splatting Foreground Bokeh (0 layers)")
+        }
         for layer in 0..<layerCount {
             let centerSigned = partition.centersCoc[layer]
             let centerMagnitude = max(-centerSigned, 0.0)
