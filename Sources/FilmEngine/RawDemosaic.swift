@@ -183,7 +183,6 @@ enum RawDemosaic {
         _ filter: CIRAWFilter,
         neutralChromaticity: CGPoint? = nil
     ) {
-        filter.isEnabled = true
         filter.isDraftModeEnabled = false
         // Exposure & tone controls: all neutral ⇒ linear scene response (mid-gray ≈ 0.18).
         filter.baselineExposure = 0
@@ -200,12 +199,10 @@ enum RawDemosaic {
         filter.colorNoiseReductionAmount = 0
         filter.extendedDynamicRangeAmount = 0
         filter.isGamutMappingEnabled = false
-        // Highlight recovery reconstructs over-exposed channels from neighboring data and avoids
-        // magenta sensor-clip artifacts, so it stays on when the current RAW supports it.
-        // The explicit property is iOS 26+; earlier systems keep their default (enabled).
-        if #available(iOS 26.0, *) {
-            filter.isHighlightRecoveryEnabled = true
-        }
+        // Highlight recovery (enabled by default in CIRAWFilter) reconstructs over-exposed
+        // channels from neighboring data and avoids magenta sensor-clip artifacts, so it is left
+        // at its default: the explicit `isHighlightRecoveryEnabled` toggle only exists in newer
+        // SDKs and is intentionally not referenced here so the iOS 18 SDK builds cleanly.
         // White balance: keep the camera's as-shot neutral unless a valid override is supplied.
         if let neutralChromaticity,
            neutralChromaticity.x.isFinite, neutralChromaticity.y.isFinite,
