@@ -11,6 +11,7 @@ import Testing
 struct LiveViewfinderAndAspectTests {
     // MARK: - Helpers
 
+    @MainActor
     private static func makeDeviceAssets() throws -> (device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary) {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let queue = try #require(device.makeCommandQueue())
@@ -23,6 +24,7 @@ struct LiveViewfinderAndAspectTests {
         return (device, queue, library)
     }
 
+    @MainActor
     private static func makeYTexture(device: MTLDevice, width: Int, height: Int, y: [UInt8]) throws -> MTLTexture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
         descriptor.usage = [.shaderRead]
@@ -37,6 +39,7 @@ struct LiveViewfinderAndAspectTests {
         return texture
     }
 
+    @MainActor
     private static func makeCbCrTexture(
         device: MTLDevice,
         lumaWidth: Int,
@@ -64,6 +67,7 @@ struct LiveViewfinderAndAspectTests {
         return texture
     }
 
+    @MainActor
     private static func makeGlowTexture(device: MTLDevice, width: Int = 4, height: Int = 4, red: Float = 0) throws -> MTLTexture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         descriptor.usage = [.shaderRead, .shaderWrite]
@@ -84,6 +88,7 @@ struct LiveViewfinderAndAspectTests {
         return texture
     }
 
+    @MainActor
     private static func makeOutputTexture(device: MTLDevice, width: Int, height: Int) throws -> MTLTexture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         descriptor.usage = [.shaderRead, .shaderWrite]
@@ -91,11 +96,13 @@ struct LiveViewfinderAndAspectTests {
         return try #require(device.makeTexture(descriptor: descriptor))
     }
 
+    @MainActor
     private static func makeComputePSO(_ library: MTLLibrary, device: MTLDevice, _ name: String) throws -> MTLComputePipelineState {
         let function = try #require(library.makeFunction(name: name), "missing Metal function \(name)")
         return try device.makeComputePipelineState(function: function)
     }
 
+    @MainActor
     private static func commitAndWait(_ commandBuffer: MTLCommandBuffer) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             commandBuffer.addCompletedHandler { _ in continuation.resume() }
@@ -104,6 +111,7 @@ struct LiveViewfinderAndAspectTests {
     }
 
     /// Runs the real-Metal `liveViewfinderTestKernel` (same inline math as the fragment shader).
+    @MainActor
     private static func runComposite(
         device: MTLDevice,
         queue: MTLCommandQueue,
@@ -359,6 +367,7 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder applies lens vignette, glass tint and glare/halation")
+    @MainActor
     func realMetalVignetteTintGlare() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let width = 64
@@ -422,6 +431,7 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder draws Tungsten Amber focus peaking only at MF edges")
+    @MainActor
     func realMetalFocusPeaking() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let width = 64
@@ -491,6 +501,7 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder rotates portrait frames and respects the working aspect crop")
+    @MainActor
     func realMetalRotationAndCrop() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
 
@@ -573,6 +584,7 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal highlight extract kernel seeds live halation only from bright highlights")
+    @MainActor
     func realMetalHighlightExtract() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let sourceWidth = 64
