@@ -213,18 +213,22 @@ kernel void patentRayTraceKernel(
     float fringing = max(u.character.x, 0.05f);
     float fieldFraction = fieldCount > 1u ? float(fieldIndex) / float(fieldCount - 1u) : 0.0f;
     float theta = atan2(fieldFraction * u.field.x, max(u.camera.x, 1e-4f));
+    float tanTheta = tan(theta);
     float3 dirField = float3(sin(theta), 0.0f, cos(theta));
-    float3 epCenter = float3(0.0f, 0.0f, u.camera.z);
+    // Entrance pupil plane (z = z_EP, virtual image of the iris): parallel object-space rays
+    // are launched at the first-surface plane z = 0 shifted so they pass through their pupil
+    // coordinate at z_EP: x(z=0) = x_pupil - tan(theta) * z_EP.
+    float zEP = u.camera.z;
     float stopRadius = max(u.field.y, 1e-5f);
     uint surfaceCount = u.counts.x;
 
     // Green chief ray -> splat center reference (traced by every bundle, no inter-thread race).
-    float3 chiefP = epCenter;
+    float3 chiefP = float3(-tanTheta * zEP, 0.0f, 0.0f);
     float3 chiefD = dirField;
     float chiefN = 1.0f;
     bool chiefOk = patentTraceRay(chiefP, chiefD, surfaces, surfaceCount, u.wavelengths.y, fringing, stopRadius, chiefN);
     if (!chiefOk) {
-        chiefP = epCenter + dirField * u.character.w;
+        chiefP = float3(-tanTheta * zEP, 0.0f, 0.0f) + dirField * u.character.w;
         chiefD = dirField;
     }
     float sensorZ = u.character.w + u.camera.y
@@ -253,7 +257,9 @@ kernel void patentRayTraceKernel(
             float sx = ((float(i) + 0.5f) * invGrid) * 2.0f - 1.0f;
             float sy = ((float(j) + 0.5f) * invGrid) * 2.0f - 1.0f;
             // Anamorphic oval: horizontal pupil squeeze -> vertical bokeh ellipse.
-            float3 start = float3(epCenter.x + sx * radius / oval, epCenter.y + sy * radius, epCenter.z);
+            float pupilX = sx * radius / oval;
+            float pupilY = sy * radius;
+            float3 start = float3(pupilX - tanTheta * zEP, pupilY, 0.0f);
             float3 o = start;
             float3 dRay = dirField;
             float nOut = 1.0f;

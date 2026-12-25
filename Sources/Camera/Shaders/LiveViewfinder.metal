@@ -13,7 +13,7 @@ using namespace metal;
 //         active CaptureProcessingMode look, Tungsten Amber focus peaking
 //         when MF is active, sRGB display encoding.
 //
-// Mirrors LivePreviewUniforms (128 bytes) in LivePreviewRenderer.swift.
+// Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4) in LivePreviewRenderer.swift.
 // ===========================================================================
 
 struct LivePreviewUniforms {

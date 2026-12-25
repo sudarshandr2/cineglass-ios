@@ -333,7 +333,11 @@ enum FilmStockSearchEngine {
             let isoPart = "ISO \(Int(iso.rounded())) for EV \(Int(context.ev100.rounded())) \(lightWord)"
             let kelvinPart: String
             if kelvinMismatch <= 0.12 {
-                kelvinPart = "\(Int(stockKelvin.rounded()))K balanced for \(Int(sceneKelvin.rounded()))K scene"
+                if stockKelvin <= 3800 {
+                    kelvinPart = "tungsten \(Int(stockKelvin.rounded()))K balanced for \(Int(sceneKelvin.rounded()))K scene"
+                } else {
+                    kelvinPart = "\(Int(stockKelvin.rounded()))K balanced for \(Int(sceneKelvin.rounded()))K scene"
+                }
             } else if stockKelvin <= 3800 {
                 kelvinPart = "tungsten \(Int(stockKelvin.rounded()))K stock for warm \(Int(sceneKelvin.rounded()))K light"
             } else {

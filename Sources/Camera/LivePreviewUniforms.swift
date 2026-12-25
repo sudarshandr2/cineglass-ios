@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-/// 16-byte-aligned live viewfinder uniform block (128 bytes) mirrored field-for-field in
+/// 16-byte-aligned live viewfinder uniform block (112 bytes) mirrored field-for-field in
 /// `Shaders/LiveViewfinder.metal` (`struct LivePreviewUniforms`).
 struct LivePreviewUniforms: Sendable, Equatable {
     var viewport: SIMD4<Float>   // x=drawableWidth, y=drawableHeight, z=rotationSteps, w=focusPeaking

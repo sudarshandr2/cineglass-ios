@@ -61,6 +61,41 @@ struct FilmEditSidecar: Sendable, Codable, Equatable, Hashable {
 
     init() {}
 
+    private enum CodingKeys: String, CodingKey {
+        case exposureEV, temperatureShift, tintShift, logContrast, contrastPivot
+        case shadowTintRGB, highlightTintRGB, subtractiveDensity, saturation
+        case lutID, lutIntensity, filmToeLift, highlightRolloff
+        case halationThreshold, halationStrength, halationRadius, halationTintRGB
+        case grainAmplitude, grainSizePx, grainChromaMix
+    }
+
+    /// Tolerant decoder: every field is optional on disk and falls back to its default, so older
+    /// or partial `session.json` sidecars keep loading as the schema grows.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        exposureEV = try container.decodeIfPresent(Float.self, forKey: .exposureEV) ?? exposureEV
+        temperatureShift = try container.decodeIfPresent(Float.self, forKey: .temperatureShift) ?? temperatureShift
+        tintShift = try container.decodeIfPresent(Float.self, forKey: .tintShift) ?? tintShift
+        logContrast = try container.decodeIfPresent(Float.self, forKey: .logContrast) ?? logContrast
+        contrastPivot = try container.decodeIfPresent(Float.self, forKey: .contrastPivot) ?? contrastPivot
+        shadowTintRGB = try container.decodeIfPresent(SIMD3<Float>.self, forKey: .shadowTintRGB) ?? shadowTintRGB
+        highlightTintRGB = try container.decodeIfPresent(SIMD3<Float>.self, forKey: .highlightTintRGB) ?? highlightTintRGB
+        subtractiveDensity = try container.decodeIfPresent(Float.self, forKey: .subtractiveDensity) ?? subtractiveDensity
+        saturation = try container.decodeIfPresent(Float.self, forKey: .saturation) ?? saturation
+        lutID = try container.decodeIfPresent(String.self, forKey: .lutID)
+        lutIntensity = try container.decodeIfPresent(Float.self, forKey: .lutIntensity) ?? lutIntensity
+        filmToeLift = try container.decodeIfPresent(Float.self, forKey: .filmToeLift) ?? filmToeLift
+        highlightRolloff = try container.decodeIfPresent(Float.self, forKey: .highlightRolloff) ?? highlightRolloff
+        halationThreshold = try container.decodeIfPresent(Float.self, forKey: .halationThreshold) ?? halationThreshold
+        halationStrength = try container.decodeIfPresent(Float.self, forKey: .halationStrength) ?? halationStrength
+        halationRadius = try container.decodeIfPresent(Float.self, forKey: .halationRadius) ?? halationRadius
+        halationTintRGB = try container.decodeIfPresent(SIMD3<Float>.self, forKey: .halationTintRGB) ?? halationTintRGB
+        grainAmplitude = try container.decodeIfPresent(Float.self, forKey: .grainAmplitude) ?? grainAmplitude
+        grainSizePx = try container.decodeIfPresent(Float.self, forKey: .grainSizePx) ?? grainSizePx
+        grainChromaMix = try container.decodeIfPresent(Float.self, forKey: .grainChromaMix) ?? grainChromaMix
+    }
+
     /// Clamped copy with finite values (guards against NaN/Inf from persisted JSON).
     func sanitized() -> FilmEditSidecar {
         func finite(_ value: Float, _ fallback: Float, _ range: ClosedRange<Float>) -> Float {

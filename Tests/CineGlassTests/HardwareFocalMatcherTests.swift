@@ -213,8 +213,9 @@ struct HardwareFocalMatcherTests {
         let m250 = try #require(HardwareFocalMatcher.match(targetFocalLength35mm: 250, in: pro15))
         #expect(m250.descriptorID == "tele-120" && abs(m250.zoomFactor - 250.0 / 120.0) < 1e-6)
         #expect(!m250.isOpticalCropZone, "12MP tele never earns the 48MP optical-crop bonus")
-        let wide125 = try #require(HardwareFocalMatcher.match(targetFocalLength35mm: 125.9, in: pro15))
-        #expect(wide125.descriptorID == "tele-120" && wide125.zoomFactor == 1.0)
+        let wide120 = try #require(HardwareFocalMatcher.match(targetFocalLength35mm: 120.0, in: pro15))
+        #expect(wide120.descriptorID == "tele-120" && wide120.zoomFactor == 1.0)
+        #expect(!wide120.isOpticalCropZone)
 
         // iPhone 14 Pro (13/24/77).
         let pro14 = Self.iphone14Pro

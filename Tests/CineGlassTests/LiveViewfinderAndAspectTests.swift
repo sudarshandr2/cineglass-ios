@@ -185,9 +185,9 @@ struct LiveViewfinderAndAspectTests {
 
     // MARK: - 1. Uniform ABI & configuration
 
-    @Test("LivePreviewUniforms is a 128-byte aligned ABI and derives rotation/crop from config")
+    @Test("LivePreviewUniforms is a 112-byte aligned ABI and derives rotation/crop from config")
     func livePreviewUniformABI() {
-        #expect(MemoryLayout<LivePreviewUniforms>.stride == 128)
+        #expect(MemoryLayout<LivePreviewUniforms>.stride == 112)
         #expect(MemoryLayout<LivePreviewUniforms>.alignment == 16)
         #expect(MemoryLayout<LivePreviewUniforms>.offset(of: \.viewport) == 0)
         #expect(MemoryLayout<LivePreviewUniforms>.offset(of: \.look) == 16)
@@ -269,7 +269,9 @@ struct LiveViewfinderAndAspectTests {
             #expect(made.tintStrength >= 0 && made.tintStrength <= 1)
             #expect(made.glareStrength >= 0 && made.glareStrength <= 0.8)
             #expect(made.halationStrength > 0)
-            #expect(made.tintRGB == SIMD3<Float>(0.99, 1.0, 1.02))
+            let tintValues = hc80.finishing.glassTintRGB
+            #expect(tintValues.count == 3)
+            #expect(made.tintRGB == SIMD3<Float>(Float(tintValues[0]), Float(tintValues[1]), Float(tintValues[2])))
             #expect(abs(made.distortionK1 - Float(hc80.finishing.distortionK1)) < 1e-6)
             #expect(abs(made.workingAspectRatio - 16.0 / 9.0) < 1e-9)
             #expect(abs(made.halationRadius - 2.0 - 1.5 * Float(hc80.characterOverrides?.resolvedCharacter ?? 55) / 100) < 1e-6)

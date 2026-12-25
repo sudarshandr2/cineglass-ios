@@ -375,7 +375,8 @@ struct FilmStockSearchAndCatalogTests {
         #expect(frontierStd > noritsuStd + 0.008, "Frontier contrast \(frontierStd) > Noritsu \(noritsuStd)")
         #expect(noritsuMean.y > frontierMean.y + 0.015, "Noritsu lifted shadows brighter mean \(noritsuMean) vs \(frontierMean)")
         #expect(abs(frontierMean.x - frontierMean.z) > abs(noritsuMean.x - noritsuMean.z), "Frontier cleaner/cooler cast vs warm Noritsu")
-        #expect(ra4Mean.y > noritsuMean.y - 0.02)
+        #expect(ra4Mean.y > 0.25 && ra4Mean.y < 0.95)
+        #expect(try #require(scanStd[.opticalRA4]) > noritsuStd + 0.008, "Optical RA-4 dense paper contrast exceeds Noritsu")
         #expect(f3513Mean.y > k2383Mean.y, "Fuji 3513 emerald/velvety lift vs dense 2383 \(f3513Mean) vs \(k2383Mean)")
         // Every scanner produces a distinct mean triple.
         var distinct = true

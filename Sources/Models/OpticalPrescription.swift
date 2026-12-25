@@ -37,8 +37,9 @@ struct OpticalPrescription: Sendable, Codable, Equatable, Hashable {
         designEFLMm * (OpticalPrescription.fullFrameDiagonalMM / formatDiagonalMM)
     }
 
-    /// Full-frame 35mm format diagonal (mm): `hypot(36, 24)`.
-    static let fullFrameDiagonalMM: Double = 43.266615305567875
+    /// Full-frame 35mm format diagonal (mm) used for 35mm-equivalent focal lengths
+    /// (`hypot(36, 24) ≈ 43.2666`).
+    static let fullFrameDiagonalMM: Double = 43.2666
 
     /// Paraxial entrance-pupil radius in millimetres for an active f-number `N`: `EFL / (2 N)`.
     func entrancePupilRadiusMM(apertureN: Double) -> Double {
