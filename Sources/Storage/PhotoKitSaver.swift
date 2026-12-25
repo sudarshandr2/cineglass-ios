@@ -210,10 +210,10 @@ actor PhotoKitSaver {
     /// Converts display-encoded sRGB floats into a 16-bit-per-component sRGB `CGImage` used for
     /// the 10-bit HEIC encode attempt.
     ///
-    /// Primary layout: IEEE-754 half-float RGBA (`floatComponents | byteOrder16Little | noneSkipLast`,
-    /// 64 bits per pixel, `bytesPerRow = width × 8`), which preserves the full display-encoded
-    /// `[0, 1]` range without 8-bit quantization. If CoreGraphics rejects the float image on the
-    /// current OS, falls back to a 16-bit unsigned integer RGBA image with the same stride.
+    /// Primary layout: IEEE-754 half-float RGBA (`premultipliedLast | floatComponents | byteOrder16Little`,
+    /// 64 bits per pixel, `bytesPerRow = width × 8`, opaque alpha 1.0), which preserves the full
+    /// display-encoded `[0, 1]` range without 8-bit quantization. If CoreGraphics rejects the float
+    /// image, falls back to a 16-bit unsigned integer RGBA image with the same stride.
     static func makeDeepSRGBImage(fromRGB rgb: [Float], width: Int, height: Int) -> CGImage? {
         guard width > 0, height > 0, rgb.count == width * height * 3,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
@@ -250,8 +250,10 @@ actor PhotoKitSaver {
         guard let provider = CGDataProvider(data: data as CFData) else {
             return nil
         }
+        // RGBA16Float with an opaque alpha (premultiplied == straight for alpha 1.0). The alpha-skip
+        // RGBX64 layout is avoided because ImageIO's HEIC encoder misreads skip-alpha 16-bit data.
         let bitmapInfo = CGBitmapInfo(
-            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
                 | CGBitmapInfo.floatComponents.rawValue
                 | CGBitmapInfo.byteOrder16Little.rawValue
         )
@@ -294,8 +296,9 @@ actor PhotoKitSaver {
         guard let provider = CGDataProvider(data: data as CFData) else {
             return nil
         }
+        // RGBA64 (alpha included, opaque) — the common 16-bit layout ImageIO encodes correctly.
         let bitmapInfo = CGBitmapInfo(
-            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
         )
         return CGImage(
             width: width,

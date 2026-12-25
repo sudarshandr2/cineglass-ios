@@ -371,31 +371,11 @@ enum RawDemosaic {
             size: MTLSize(width: width, height: height, depth: 1)
         )
 
-        // Preferred path: 32-bit float RGBA sRGB context with a 64-byte aligned row stride.
-        // CGContext stores display-encoded (non-linear) sRGB floats; the exact inverse sRGB EOTF
-        // below turns them into linear light in [0, 1] (extended highlights keep the shoulder
-        // inversion). Each row is read back with the *actual* aligned bytesPerRow.
-        if let floatPixels = drawSRGBFloatPixels(image: image, width: width, height: height, colorSpace: sRGB) {
-            var linear = [Float](repeating: 0, count: width * height * 4)
-            for index in 0..<(width * height) {
-                let offset = index * 4
-                linear[offset] = inverseDisplayTransfer(floatPixels[offset])
-                linear[offset + 1] = inverseDisplayTransfer(floatPixels[offset + 1])
-                linear[offset + 2] = inverseDisplayTransfer(floatPixels[offset + 2])
-                linear[offset + 3] = 1.0
-            }
-            let copied = writeFloatTexture(
-                texture,
-                pixels: linear,
-                region: region,
-                bytesPerRow: width * 4 * MemoryLayout<Float>.stride
-            )
-            guard copied else { throw RawDemosaicError.textureCreationFailed }
-            return texture
-        }
-
-        // Fallback: 8-bit sRGB RGBA context (byteOrder32Big + premultipliedLast = RGBA in memory),
-        // again with an explicitly aligned bytesPerRow and row-by-row readback.
+        // Canonical 8-bit sRGB RGBA context: `byteOrder32Big | premultipliedLast` (R, G, B, A in
+        // memory) with a 64-byte aligned `bytesPerRow`. Each row is read back using that exact
+        // stride, then the pixel is converted with the exact inverse sRGB EOTF into linear light
+        // in [0, 1]. The 8-bit path is used unconditionally because it is bit-exact across
+        // Simulator and device; float-component sRGB bitmaps are avoided for portability.
         guard let encoded = drawSRGB8BitPixels(image: image, width: width, height: height, colorSpace: sRGB) else {
             throw RawDemosaicError.imageDecodeFailed
         }
@@ -424,51 +404,6 @@ enum RawDemosaic {
         let raw = max(width, 1) * max(bytesPerPixel, 1)
         let align = max(alignment, 1)
         return ((raw + align - 1) / align) * align
-    }
-
-    /// Draws `image` into an sRGB 32-bit float RGBA context with a 64-byte aligned stride and
-    /// returns tightly packed RGBA display-encoded floats (length `width * height * 4`).
-    static func drawSRGBFloatPixels(
-        image: CGImage,
-        width: Int,
-        height: Int,
-        colorSpace: CGColorSpace
-    ) -> [Float]? {
-        let rowBytes = alignedRowBytes(width: width, bytesPerPixel: 4 * MemoryLayout<Float>.stride)
-        var canvas = [UInt8](repeating: 0, count: rowBytes * height)
-        let floatBitmapInfo = CGBitmapInfo(
-            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue
-        )
-        let drew: Bool = canvas.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress,
-                  let context = CGContext(
-                      data: base,
-                      width: width,
-                      height: height,
-                      bitsPerComponent: 32,
-                      bytesPerRow: rowBytes,
-                      space: colorSpace,
-                      bitmapInfo: floatBitmapInfo.rawValue
-                  ) else {
-                return false
-            }
-            context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drew else { return nil }
-        var pixels = [Float](repeating: 0, count: width * height * 4)
-        canvas.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for y in 0..<height {
-                let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float.self)
-                let outRow = y * width * 4
-                for x in 0..<(width * 4) {
-                    pixels[outRow + x] = row[x]
-                }
-            }
-        }
-        return pixels
     }
 
     /// Draws `image` into an sRGB 8-bit RGBA context (`byteOrder32Big | premultipliedLast`) with

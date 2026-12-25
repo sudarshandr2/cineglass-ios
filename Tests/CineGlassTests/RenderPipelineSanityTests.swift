@@ -237,6 +237,7 @@ struct RenderPipelineSanityTests {
         // Background pixel (top-left) was sRGB 0.45 → exact inverse EOTF ≈ 0.170 linear (near 0.18).
         let backgroundLinear = linearRGB[0]
         #expect(abs(Double(backgroundLinear) - Double(RawDemosaic.srgbEOTF(0.45))) < 2e-3, "background linear \(backgroundLinear)")
+        print("DIAG backgroundLinear=\(backgroundLinear) srgbEOTF=\(RawDemosaic.srgbEOTF(0.45)) linearRGB[0..<6]=\(Array(linearRGB.prefix(6)))")
         #expect(backgroundLinear > 0.12 && backgroundLinear < 0.25, "mid-gray must land near 0.18 linear, got \(backgroundLinear)")
 
         // Optical Only (flat 4 m depth in focus at 4 m, HC 80 at f/16, no glare / distortion).
@@ -501,13 +502,13 @@ struct RenderPipelineSanityTests {
         #expect(RawDemosaic.LinearExposureHealth(pixelCount: 100, meanLuma: 0.18, clippedFraction: 0.0, nonFiniteCount: 0).isPathological == false)
 
         // Exact inverse sRGB EOTF (mirrors ref_film_v2.srgb_eotf).
-        #expect(abs(RawDemosaic.srgbEOTF(0.45) - 0.170244) < 1e-4)
+        #expect(abs(RawDemosaic.srgbEOTF(0.45) - 0.170645) < 1e-4)
         #expect(RawDemosaic.srgbEOTF(0.0) == 0.0)
         #expect(abs(RawDemosaic.srgbEOTF(1.0) - 1.0) < 1e-6)
         #expect(RawDemosaic.srgbEOTF(Float.nan).isFinite)
     }
 
-    @Test("Display encoding clamps finite [0, 1]: NaN → 0, +Inf → 1, negatives → 0, and byteOrder32Big RGBA round-trips")
+    @Test("Display encoding clamps finite [0, 1]: NaN to 0, +Inf to 1, negatives to 0, and byteOrder32Big RGBA round-trips")
     func displaySanitizerAndEightBitBitmapLayout() throws {
         #expect(PhotoKitSaver.sanitizedDisplayValue(Float.nan) == 0)
         #expect(PhotoKitSaver.sanitizedDisplayValue(Float.infinity) == 1)
@@ -523,19 +524,22 @@ struct RenderPipelineSanityTests {
         #expect(FilmPipeline.sanitizedDisplayValue(Float.nan) == 0)
         #expect(FilmPipeline.sanitizedDisplayValue(2.0) == 1.0)
 
-        // 2×1 image: pure red and pure blue pixels — a wrong byte order swaps R and B.
+        // 3×2 image: pure red, pure blue, gray, yellow, magenta and cyan pixels — a wrong byte
+        // order swaps R and B, and wrong stride / format corrupts rows.
         let rgb: [Float] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0]
         let width = 3
         let height = 2
         let image = try PhotoKitSaver.makeSRGBImage(fromRGB: rgb, width: width, height: height)
+        #expect(image.bitmapInfo.contains(.byteOrder32Big))
+        #expect(image.alphaInfo == .noneSkipLast)
         let decoded = try Self.decodeSRGBRGB(image: image)
         #expect(decoded.rgb.count == rgb.count)
         for index in rgb.indices {
             #expect(abs(decoded.rgb[index] - rgb[index]) <= 1.0 / 255.0 + 1e-5, "pixel sample \(index)")
         }
 
-        // Deep 16-bit image (float16 RGBA, byteOrder16Little) must encode to HEIC/JPEG and decode
-        // back to the same display values (never blown-out / glitched).
+        // Deep 16-bit RGBA image (IEEE half float, byteOrder16Little, opaque alpha) must decode
+        // back to the same display values when drawn directly.
         let sRGBSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
         let deep = try #require(PhotoKitSaver.makeHalfFloatSRGBImage(
             fromRGB: rgb,
@@ -543,11 +547,19 @@ struct RenderPipelineSanityTests {
             height: height,
             colorSpace: sRGBSpace
         ))
+        #expect(deep.bitsPerComponent == 16 && deep.bitsPerPixel == 64 && deep.bytesPerRow == width * 8)
         let deepDecoded = try Self.decodeSRGBRGB(image: deep)
         for index in rgb.indices {
             #expect(abs(deepDecoded.rgb[index] - rgb[index]) <= 1.0 / 255.0 + 1e-5, "deep pixel \(index)")
         }
         #expect(PhotoKitSaver.makeDeepSRGBImage(fromRGB: rgb, width: width, height: height) != nil)
+
+        // Realistic 64×48 sRGB chart → HEIC/JPEG encode with custom EXIF → decode. The decoded
+        // pixels must match the input chart (a mis-encoded deep bitmap or byte-order mismatch
+        // would show up as large color errors / blown-out patches).
+        let chartW = 64
+        let chartH = 48
+        let chart = Self.makeChartRGB(width: chartW, height: chartH)
         let metadata = Self.chartMetadata()
         let tag = FilmExifTag(
             lensId: metadata.lensID,
@@ -557,17 +569,26 @@ struct RenderPipelineSanityTests {
             pipeline: "FilmV2"
         )
         let encoded = try PhotoKitSaver.encodeImageWithMetadata(
-            displayRGB: rgb,
-            width: width,
-            height: height,
+            displayRGB: chart,
+            width: chartW,
+            height: chartH,
             metadata: metadata,
             filmTag: tag
         )
+        #expect(!encoded.isEmpty)
         let roundTrip = try Self.decodeSRGBRGB(data: encoded)
-        #expect(roundTrip.width == width && roundTrip.height == height)
-        for index in rgb.indices {
-            #expect(abs(roundTrip.rgb[index] - rgb[index]) < 0.08, "encoded pixel \(index): \(roundTrip.rgb[index]) vs \(rgb[index])")
-        }
+        #expect(roundTrip.width == chartW && roundTrip.height == chartH)
+        let meanError = Self.meanAbsoluteDifference(roundTrip.rgb, chart)
+        #expect(meanError < 0.04, "encoded mean |Δ| \(meanError)")
+        // Background (top-left) and the red patch center must keep their colors.
+        #expect(abs(roundTrip.rgb[0] - 0.45) < 0.06, "background round-trip \(roundTrip.rgb[0])")
+        let redOffset = ((8 + 4) * chartW + (8 + 4)) * 3
+        #expect(abs(roundTrip.rgb[redOffset] - 0.80) < 0.09, "red R \(roundTrip.rgb[redOffset])")
+        #expect(abs(roundTrip.rgb[redOffset + 1] - 0.30) < 0.09, "red G \(roundTrip.rgb[redOffset + 1])")
+        #expect(abs(roundTrip.rgb[redOffset + 2] - 0.25) < 0.09, "red B \(roundTrip.rgb[redOffset + 2])")
+        let blueOffset = ((8 + 4) * chartW + (72 + 4)) * 3
+        #expect(roundTrip.rgb[blueOffset + 2] > roundTrip.rgb[blueOffset], "blue patch B must dominate R")
+        #expect(Self.allFinite(roundTrip.rgb))
     }
 
     @Test("LabTiming auto and manual negative exposure are clamped to physical ±2.5 EV")
