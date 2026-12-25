@@ -264,7 +264,7 @@ final class MasterRenderCoordinator: Sendable {
         }
         let displayRGBA: [Float]
         do {
-            displayRGBA = try await opticalPipeline.readTextureRGBA(displayTexture)
+            displayRGBA = try await opticalPipeline.readResultTextureRGBA(optical, display: true)
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }

@@ -153,7 +153,7 @@ actor FilmPipeline {
     /// is non-nil the display result is also encoded as 10-bit HEIF (JPEG fallback) with
     /// custom EXIF.
     func render(
-        linearTexture: MTLTexture,
+        linearTexture: sending MTLTexture,
         stock: FilmStockProfile,
         metadata: CaptureMetadata? = nil,
         overrides: LabTimingOverrides = LabTimingOverrides(),
@@ -229,7 +229,7 @@ actor FilmPipeline {
     /// Steps 2–5 on an already demosaiced linear texture (used by the synthetic
     /// linear path of `MasterRenderCoordinator` and unit tests).
     func prepareLinearExposure(
-        linearTexture: MTLTexture,
+        linearTexture: sending MTLTexture,
         stock: FilmStockProfile,
         metadata: CaptureMetadata? = nil,
         overrides: LabTimingOverrides = LabTimingOverrides(),

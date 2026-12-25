@@ -259,14 +259,14 @@ private final class OpticalTextureArena {
         descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
         let sizeAlign = device.heapTextureSizeAndAlign(descriptor: descriptor)
-        for heap in heaps where heap.maxAvailableSize >= sizeAlign.size {
+        for heap in heaps where heap.maxAvailableSize(alignment: sizeAlign.align) >= sizeAlign.size {
             if let texture = heap.makeTexture(descriptor: descriptor) {
                 heapTextureIDs.insert(ObjectIdentifier(texture as AnyObject))
                 return texture
             }
         }
         let heapSize = max(preferredHeapSize, Int(sizeAlign.size) + (16 << 20))
-        if let heap = makeHeap(size: heapSize), heap.maxAvailableSize >= sizeAlign.size,
+        if let heap = makeHeap(size: heapSize), heap.maxAvailableSize(alignment: sizeAlign.align) >= sizeAlign.size,
            let texture = heap.makeTexture(descriptor: descriptor) {
             heapTextureIDs.insert(ObjectIdentifier(texture as AnyObject))
             return texture
@@ -3384,6 +3384,21 @@ extension OpticalPipeline {
         blit.endEncoding()
         try await commitAndWait(commandBuffer)
         return (buffer, aligned)
+    }
+
+    /// Reads the display or linear texture from an `OpticalRenderResult` without
+    /// crossing isolation with a bare `MTLTexture`.
+    func readResultTextureRGBA(_ result: OpticalRenderResult, display: Bool) async throws -> [Float] {
+        let texture: MTLTexture?
+        if display {
+            texture = result.displayTexture
+        } else {
+            texture = result.linearTexture
+        }
+        guard let texture else {
+            throw OpticalPipelineError.invalidInput("Optical render result has no display texture.")
+        }
+        return try await readTextureRGBA(texture)
     }
 
     /// Reads a private or shared `rgba16Float` / `rgba32Float` texture into RGBA floats.
