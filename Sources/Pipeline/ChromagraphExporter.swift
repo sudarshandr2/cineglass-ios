@@ -95,7 +95,7 @@ actor ChromagraphExporter {
                 orientation: crop.orientation
             )
             let rect = AspectCropper.centeredCropRect(width: width, height: height, aspectWidthOverHeight: aspect)
-            let isFullFrame = rect.width >= width && rect.height >= height
+            let isFullFrame = rect.width >= CGFloat(width) && rect.height >= CGFloat(height)
             if !isFullFrame,
                let cropped = AspectCropper.cropRGB(rgb, width: width, height: height, to: rect) {
                 rgb = cropped.rgb

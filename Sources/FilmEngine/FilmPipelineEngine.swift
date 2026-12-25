@@ -6,6 +6,19 @@ import Metal
 import simd
 import UniformTypeIdentifiers
 
+/// Sendable readback result of `FilmPipelineEngine.renderForReadback`: interleaved RGBA floats
+/// (display-encoded Display P3) for a `width × height` frame.
+struct ChromagraphReadback: Sendable, Equatable {
+    let rgba: [Float]
+    let width: Int
+    let height: Int
+
+    /// Row-major RGB floats (`width * height * 3`).
+    var rgb: [Float] {
+        FilmPipelineEngine.rgb(fromRGBA: rgba)
+    }
+}
+
 /// Errors thrown by the Stage 9B Chromagraph non-destructive GPU film engine.
 enum FilmPipelineEngineError: Error, LocalizedError, Sendable, Equatable {
     case metalUnavailable
@@ -193,11 +206,12 @@ actor FilmPipelineEngine {
     }
 
     /// Convenience: renders into a fresh shared-storage texture and returns readback RGBA floats.
+    /// The texture stays actor-local; only the Sendable pixel readback crosses the actor boundary.
     func renderForReadback(
         source: DecodedLinearNegative,
         sidecar: FilmEditSidecar,
         lutCubeText: String? = nil
-    ) async throws -> (texture: MTLTexture, rgba: [Float], width: Int, height: Int) {
+    ) async throws -> ChromagraphReadback {
         let width = source.texture.width
         let height = source.texture.height
         let output = try makeReadbackTexture(width: width, height: height)
@@ -210,7 +224,7 @@ actor FilmPipelineEngine {
         guard let rgba = Self.readRGBAHalfFloat(from: output) else {
             throw FilmPipelineEngineError.renderingFailed
         }
-        return (output, rgba, width, height)
+        return ChromagraphReadback(rgba: rgba, width: width, height: height)
     }
 
     // MARK: - Texture helpers

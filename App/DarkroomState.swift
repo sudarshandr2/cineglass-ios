@@ -877,7 +877,7 @@ final class DarkroomState {
                 refreshFocusDistanceFromDepth()
                 try? await sessionStore.storeDepthMap(id: sessionId, depthMap: map)
             }
-            guard let encoded = result.encodedData else {
+            guard result.encodedData != nil else {
                 throw MasterRenderError.encodingFailed
             }
             // Stage 9B working aspect crop: reframes the exported HEIF/JPEG while the full
