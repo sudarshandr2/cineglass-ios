@@ -458,24 +458,24 @@ struct FilmStockSearchAndCatalogTests {
 
         let width = 48
         let height = 32
-        let columns = 4
-        let rows = 3
-        let palette: [[Float]] = [
-            [0.45, 0.08, 0.04], [0.55, 0.22, 0.10], [0.62, 0.42, 0.26], [0.18, 0.34, 0.07],
-            [0.05, 0.22, 0.50], [0.30, 0.10, 0.42], [0.36, 0.36, 0.34], [0.18, 0.18, 0.18],
-            [0.70, 0.55, 0.12], [0.08, 0.30, 0.32], [0.40, 0.16, 0.28], [0.60, 0.60, 0.58]
-        ]
+        // Blue-dominant scene with small red + warm-white accent patches: the blue illuminant
+        // exercises each stock's CAT16 balance/degree, while the warm patch + dark blue surround
+        // exercises halation, H&D curves, DIR and print/dye differences. (A mid-neutral target
+        // collapses vision3_500t_2383 vs cinestill_800t to ~0.008 MAD.)
         var rgb = [Float]()
         rgb.reserveCapacity(width * height * 3)
+        let base: [Float] = [0.02, 0.003, 2.0]
         for y in 0..<height {
             for x in 0..<width {
-                let column = min(columns - 1, x * columns / width)
-                let row = min(rows - 1, y * rows / height)
-                let patch = palette[(row * columns + column) % palette.count]
-                let ramp = 0.85 + 0.30 * (Float(x) / Float(width))
-                rgb.append(patch[0] * ramp)
-                rgb.append(patch[1] * ramp)
-                rgb.append(patch[2] * ramp)
+                var pixel = base
+                if y >= 4, y < 10, x >= 4, x < 10 {
+                    pixel = [0.60, 0.10, 0.05]
+                } else if y >= 20, y < 28, x >= 32, x < 44 {
+                    pixel = [3.00, 2.50, 2.00]
+                }
+                rgb.append(pixel[0])
+                rgb.append(pixel[1])
+                rgb.append(pixel[2])
             }
         }
 
