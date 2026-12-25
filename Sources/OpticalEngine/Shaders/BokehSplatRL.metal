@@ -356,9 +356,10 @@ kernel void bokehSplatNormKernel(
     device const SpecularPointRecord* points [[buffer(0)]],
     device float4* normOut [[buffer(1)]],
     constant RLDeconvUniforms& u [[buffer(2)]],
-    uint pointIndex [[threadgroup_position_in_grid]],
+    uint2 pointGroup [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]])
 {
+    uint pointIndex = pointGroup.x;
     if (pointIndex >= u.info.x) {
         return;
     }

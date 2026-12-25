@@ -60,10 +60,10 @@ inline float psfAtlasFieldForCell(uint row, uint col, uint rows, uint cols) {
     float frows = float(max(rows, 1u));
     float dx = (float(col) + 0.5f - fcols * 0.5f) / (fcols * 0.5f);
     float dy = (float(row) + 0.5f - frows * 0.5f) / (frows * 0.5f);
-    float raw = hypot(dx, dy) / PSF_SQRT2;
+    float raw = sqrt(dx * dx + dy * dy) / PSF_SQRT2;
     float dxc = (fcols - 0.5f - fcols * 0.5f) / (fcols * 0.5f);
     float dyc = (frows - 0.5f - frows * 0.5f) / (frows * 0.5f);
-    float corner = hypot(dxc, dyc) / PSF_SQRT2;
+    float corner = sqrt(dxc * dxc + dyc * dyc) / PSF_SQRT2;
     if (corner <= 1e-9f) {
         return 0.0f;
     }
@@ -248,7 +248,9 @@ inline PSFSampleResult psfEvaluateSample(
 
     // Optional concave crescent carve from the +u (outward/top) side.
     if (ctx.carve > 0.0f && ctx.carveGate > 1e-4f) {
-        float dCarve = hypot(v - ctx.crescentOffsetV, uCoord - ctx.crescentOffsetU);
+        float carveV = v - ctx.crescentOffsetV;
+        float carveU = uCoord - ctx.crescentOffsetU;
+        float dCarve = sqrt(carveV * carveV + carveU * carveU);
         float inside = psfSoftIndicator(ctx.crescentRadius - dCarve, ctx.softness);
         wBaffle *= 1.0f - ctx.carve * ctx.carveGate * inside;
     }

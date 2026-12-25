@@ -282,9 +282,10 @@ kernel void specularMaskStampKernel(
     constant SpecularExtractUniforms& u [[buffer(0)]],
     device const SpecularPointRecord* points [[buffer(1)]],
     texture2d<float, access::write> maskTexture [[texture(2)]],
-    uint pointIndex [[threadgroup_position_in_grid]],
+    uint2 pointGroup [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]])
 {
+    uint pointIndex = pointGroup.x;
     int radius = max(int(u.kernelParams.z), 1);
     uint span = uint(2 * radius + 1);
     if (pointIndex >= u.image.z || tid.x >= span || tid.y >= span) {
