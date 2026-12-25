@@ -450,7 +450,7 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 ### 6. Close-out
 
-- [ ] Commit, push, watch `macos-15` CI green, download `build/ipa-stage9a1/CineGlass-unsigned.ipa` — done (commit `64f0b2e`, CI run `51793243119`, IPA downloaded); ROADMAP evidence commit pending push
+- [x] Commit, push, watch `macos-15` CI green, download `build/ipa-stage9a1/CineGlass-unsigned.ipa` — done (commit `64f0b2e`, CI run `51793243119` green: 118 tests, 0 Swift / 0 Metal warnings, IPA 1,734,426 bytes downloaded to `build/ipa-stage9a1/CineGlass-unsigned.ipa`; ROADMAP evidence commit `583df9a`, CI run `51793738712` green)
 - [ ] Tag `stage-9a1-stability-framed-ui` after on-device verification
 
 ---
