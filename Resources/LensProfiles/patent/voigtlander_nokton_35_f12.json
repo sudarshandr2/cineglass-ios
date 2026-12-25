@@ -1,0 +1,200 @@
+{
+  "id": "voigtlander_nokton_35_f12",
+  "displayName": "VOIGTLÄNDER NOKTON 35mm f/1.2 Aspherical",
+  "engravingLabel": "VOIGTLÄNDER NOKTON 35mm f/1.2 Asp…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 35.0,
+  "physicalMinAperture": 1.2,
+  "equivalentFocalLength35mm": 35.81,
+  "equivalentMinAperture": 1.2,
+  "maxAperture": 22.0,
+  "defaultAperture": 1.2,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.198,
+    "lateralCACornerPx": 4.18,
+    "frontBaffleClip": 0.624,
+    "rearBaffleClip": 0.53,
+    "sphericalAberration": 0.399,
+    "comaStrength": 0.204,
+    "astigmatismRatio": 1.185
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.604,
+    "mechanicalVignetteK1": 0.318,
+    "mechanicalVignetteK2": 0.216,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.191,
+    "veilingGlareStreak": 0.045,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 84,
+    "anamorphicOval": 1.0,
+    "fringing": 48,
+    "vignette": 68,
+    "flare": 58
+  },
+  "prescription": {
+    "patentId": "JP 2004-101880 A Example 2",
+    "provenance": "VOIGTLÄNDER NOKTON 35mm f/1.2 Aspherical - JP 2004-101880 A Example 2; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/voigtlander/VoigtlanderNokton35mmf12.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 35.808,
+    "designFNumber": 1.24,
+    "stopSurfaceIndex": 8,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 200.0,
+        "thicknessMM": 1.6,
+        "semiDiameterMM": 23.0,
+        "nd": 1.48749,
+        "vd": 70.4
+      },
+      {
+        "label": "2",
+        "radiusMM": 41.361,
+        "thicknessMM": 9.55,
+        "semiDiameterMM": 18.0
+      },
+      {
+        "label": "3",
+        "radiusMM": -29.539,
+        "thicknessMM": 1.5,
+        "semiDiameterMM": 16.0,
+        "nd": 1.56732,
+        "vd": 42.8
+      },
+      {
+        "label": "4",
+        "radiusMM": 233.985,
+        "thicknessMM": 6.67,
+        "semiDiameterMM": 19.5,
+        "nd": 1.8042,
+        "vd": 46.5
+      },
+      {
+        "label": "5",
+        "radiusMM": -41.35,
+        "thicknessMM": 0.15,
+        "semiDiameterMM": 19.5
+      },
+      {
+        "label": "6",
+        "radiusMM": 28.934,
+        "thicknessMM": 13.1,
+        "semiDiameterMM": 20.0,
+        "nd": 1.8042,
+        "vd": 46.5
+      },
+      {
+        "label": "7",
+        "radiusMM": -47.262,
+        "thicknessMM": 2.8,
+        "semiDiameterMM": 20.0,
+        "nd": 1.64769,
+        "vd": 33.8
+      },
+      {
+        "label": "8",
+        "radiusMM": 40.326,
+        "thicknessMM": 4.04,
+        "semiDiameterMM": 15.0
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 3.51,
+        "semiDiameterMM": 14.4387,
+        "isStop": true
+      },
+      {
+        "label": "10A",
+        "radiusMM": -200.0,
+        "thicknessMM": 1.7,
+        "semiDiameterMM": 13.0,
+        "nd": 1.8061,
+        "vd": 40.7,
+        "conicK": 0.0,
+        "a4": -3.46513e-05,
+        "a6": -5.82425e-08,
+        "a8": -3.01558e-11,
+        "a10": 7.98551e-14
+      },
+      {
+        "label": "11",
+        "radiusMM": -254.022,
+        "thicknessMM": 2.86,
+        "semiDiameterMM": 12.9
+      },
+      {
+        "label": "12",
+        "radiusMM": -30.236,
+        "thicknessMM": 1.4,
+        "semiDiameterMM": 13.5,
+        "nd": 1.80518,
+        "vd": 25.5
+      },
+      {
+        "label": "13",
+        "radiusMM": 46.963,
+        "thicknessMM": 8.51,
+        "semiDiameterMM": 15.8,
+        "nd": 1.8042,
+        "vd": 46.5
+      },
+      {
+        "label": "14",
+        "radiusMM": -27.172,
+        "thicknessMM": 0.15,
+        "semiDiameterMM": 15.8
+      },
+      {
+        "label": "15A",
+        "radiusMM": 81.004,
+        "thicknessMM": 6.41,
+        "semiDiameterMM": 15.0,
+        "nd": 1.8061,
+        "vd": 40.7,
+        "conicK": 0.0,
+        "a4": 3.63823e-06,
+        "a6": -2.57284e-08,
+        "a8": 2.13341e-10,
+        "a10": -5.87072e-13
+      },
+      {
+        "label": "16A",
+        "radiusMM": -31.428,
+        "thicknessMM": 0.2,
+        "semiDiameterMM": 15.5,
+        "conicK": 0.0,
+        "a4": 1.17867e-05,
+        "a6": -3.91138e-08,
+        "a8": 2.32768e-10,
+        "a10": -5.55678e-13
+      },
+      {
+        "label": "17",
+        "radiusMM": -75.075,
+        "thicknessMM": 1.5,
+        "semiDiameterMM": 15.5,
+        "nd": 1.54814,
+        "vd": 45.8
+      },
+      {
+        "label": "18",
+        "radiusMM": 30.0,
+        "thicknessMM": 23.51,
+        "semiDiameterMM": 15.5
+      }
+    ]
+  }
+}

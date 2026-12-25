@@ -1,0 +1,119 @@
+{
+  "id": "fujinon_85_f4_sf",
+  "displayName": "FUJIFILM EBC FUJINON 85mm f/4 SOFT-FOCUS (Prototype Design)",
+  "engravingLabel": "FUJIFILM EBC FUJINON 85mm f/4 SOF…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 85.0,
+  "physicalMinAperture": 4.0,
+  "equivalentFocalLength35mm": 89.81,
+  "equivalentMinAperture": 4.0,
+  "maxAperture": 22.0,
+  "defaultAperture": 4.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.314,
+    "lateralCACornerPx": 2.57,
+    "frontBaffleClip": 0.558,
+    "rearBaffleClip": 0.469,
+    "sphericalAberration": 0.338,
+    "comaStrength": 0.18,
+    "astigmatismRatio": 1.15
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.538,
+    "mechanicalVignetteK1": 0.247,
+    "mechanicalVignetteK2": 0.172,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.212,
+    "veilingGlareStreak": 0.05,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 68,
+    "anamorphicOval": 1.0,
+    "fringing": 40,
+    "vignette": 46,
+    "flare": 66
+  },
+  "prescription": {
+    "patentId": "JP S55-560 A Example 1",
+    "provenance": "FUJIFILM EBC FUJINON 85mm f/4 SOFT-FOCUS (Prototype Design) - JP S55-560 A Example 1; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/fujifilm/FujifilmFujinon85mmf40SFEBC.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 89.8142,
+    "designFNumber": 2.8,
+    "stopSurfaceIndex": 6,
+    "focusMode": "infinityOnly",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 44.210964319151145,
+        "thicknessMM": 6.545,
+        "semiDiameterMM": 24.0,
+        "nd": 1.60311,
+        "vd": 60.7
+      },
+      {
+        "label": "2",
+        "radiusMM": 131.55858226280762,
+        "thicknessMM": 4.42,
+        "semiDiameterMM": 24.0
+      },
+      {
+        "label": "3",
+        "radiusMM": 68.38844637541234,
+        "thicknessMM": 8.5,
+        "semiDiameterMM": 21.0,
+        "nd": 1.60311,
+        "vd": 60.7
+      },
+      {
+        "label": "4",
+        "radiusMM": 90.37745879851143,
+        "thicknessMM": 3.825,
+        "semiDiameterMM": 21.0
+      },
+      {
+        "label": "5",
+        "radiusMM": 485.9919954259577,
+        "thicknessMM": 25.5,
+        "semiDiameterMM": 17.0,
+        "nd": 1.76182,
+        "vd": 26.5
+      },
+      {
+        "label": "6",
+        "radiusMM": 49.85629655698281,
+        "thicknessMM": 2.4389475,
+        "semiDiameterMM": 17.0
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 7.9395525,
+        "semiDiameterMM": 16.0382,
+        "isStop": true
+      },
+      {
+        "label": "7",
+        "radiusMM": -855.1307847082494,
+        "thicknessMM": 6.8,
+        "semiDiameterMM": 20.0,
+        "nd": 1.60311,
+        "vd": 60.7
+      },
+      {
+        "label": "8",
+        "radiusMM": -42.88597376387487,
+        "thicknessMM": 46.401311100778706,
+        "semiDiameterMM": 20.0
+      }
+    ]
+  }
+}

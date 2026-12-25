@@ -1,0 +1,240 @@
+{
+  "id": "leica_summilux_28_f17_patent",
+  "displayName": "LEICA SUMMILUX 28mm f/1.7 ASPH. (Leica Q, Q2, Q3)",
+  "engravingLabel": "LEICA SUMMILUX 28mm f/1.7 ASPH. (…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 28.0,
+  "physicalMinAperture": 1.7,
+  "equivalentFocalLength35mm": 27.08,
+  "equivalentMinAperture": 1.7,
+  "maxAperture": 16.0,
+  "defaultAperture": 1.7,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.152,
+    "lateralCACornerPx": 2.83,
+    "frontBaffleClip": 0.594,
+    "rearBaffleClip": 0.502,
+    "sphericalAberration": 0.376,
+    "comaStrength": 0.15,
+    "astigmatismRatio": 1.172
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.574,
+    "mechanicalVignetteK1": 0.286,
+    "mechanicalVignetteK2": 0.196,
+    "glassTintRGB": [
+      0.992,
+      1.0,
+      1.012
+    ],
+    "veilingGlareStrength": 0.149,
+    "veilingGlareStreak": 0.035,
+    "distortionK1": -0.012,
+    "distortionK2": 0.004
+  },
+  "characterOverrides": {
+    "character": 78,
+    "anamorphicOval": 1.0,
+    "fringing": 30,
+    "vignette": 58,
+    "flare": 42
+  },
+  "prescription": {
+    "patentId": "US 2016/0266350 A1 Example 1",
+    "provenance": "LEICA SUMMILUX 28mm f/1.7 ASPH. (Leica Q, Q2, Q3) - US 2016/0266350 A1 Example 1; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/leica/Leica28mmf17.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 27.08,
+    "designFNumber": 1.76,
+    "stopSurfaceIndex": 10,
+    "focusMode": "floating",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": -111.983,
+        "thicknessMM": 1.4,
+        "semiDiameterMM": 19.0,
+        "nd": 1.56732,
+        "vd": 42.8
+      },
+      {
+        "label": "2",
+        "radiusMM": 20.9441,
+        "thicknessMM": 3.1601,
+        "semiDiameterMM": 15.1
+      },
+      {
+        "label": "3",
+        "radiusMM": 33.3039,
+        "thicknessMM": 6.1681,
+        "semiDiameterMM": 15.5,
+        "nd": 1.881,
+        "vd": 40.1
+      },
+      {
+        "label": "4",
+        "radiusMM": -131.595,
+        "thicknessMM": 1.6754,
+        "semiDiameterMM": 14.5
+      },
+      {
+        "label": "5",
+        "radiusMM": -47.8716,
+        "thicknessMM": 1.0,
+        "semiDiameterMM": 14.5,
+        "nd": 1.60342,
+        "vd": 38.0
+      },
+      {
+        "label": "6",
+        "radiusMM": 47.8716,
+        "thicknessMM": 1.3489,
+        "semiDiameterMM": 14.0
+      },
+      {
+        "label": "7",
+        "radiusMM": 23.7727,
+        "thicknessMM": 4.6431,
+        "semiDiameterMM": 12.0,
+        "nd": 1.59282,
+        "vd": 68.6
+      },
+      {
+        "label": "8",
+        "radiusMM": -76.9617,
+        "thicknessMM": 1.0,
+        "semiDiameterMM": 11.5
+      },
+      {
+        "label": "9",
+        "radiusMM": 62.5536,
+        "thicknessMM": 1.8121,
+        "semiDiameterMM": 10.5,
+        "nd": 1.91082,
+        "vd": 35.2
+      },
+      {
+        "label": "10",
+        "radiusMM": 428.7396,
+        "thicknessMM": 2.0,
+        "semiDiameterMM": 10.0
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 6.3788,
+        "semiDiameterMM": 7.6932,
+        "isStop": true
+      },
+      {
+        "label": "12A",
+        "radiusMM": -305.338,
+        "thicknessMM": 2.3735,
+        "semiDiameterMM": 8.5,
+        "nd": 1.87722,
+        "vd": 37.0,
+        "conicK": 0.0,
+        "a4": -2.2402e-05,
+        "a6": -1.9303e-07,
+        "a8": 1.9069e-09,
+        "a10": 3.45582e-11,
+        "a12": -1.62696e-12,
+        "a14": 1.42308e-14
+      },
+      {
+        "label": "13",
+        "radiusMM": -20.3412,
+        "thicknessMM": 0.7,
+        "semiDiameterMM": 9.0,
+        "nd": 1.76182,
+        "vd": 26.6
+      },
+      {
+        "label": "14",
+        "radiusMM": -274.05,
+        "thicknessMM": 3.0255,
+        "semiDiameterMM": 9.2
+      },
+      {
+        "label": "15",
+        "radiusMM": -22.7936,
+        "thicknessMM": 0.9,
+        "semiDiameterMM": 10.0,
+        "nd": 1.74077,
+        "vd": 27.8
+      },
+      {
+        "label": "16",
+        "radiusMM": 55.5503,
+        "thicknessMM": 5.0027,
+        "semiDiameterMM": 10.5,
+        "nd": 1.881,
+        "vd": 40.1
+      },
+      {
+        "label": "17",
+        "radiusMM": -29.5541,
+        "thicknessMM": 4.3357,
+        "semiDiameterMM": 12.0
+      },
+      {
+        "label": "18A",
+        "radiusMM": -1000.0,
+        "thicknessMM": 5.69,
+        "semiDiameterMM": 14.7,
+        "nd": 1.77271,
+        "vd": 49.7,
+        "conicK": 0.0,
+        "a4": -2.9558e-05,
+        "a6": 1.54985e-07,
+        "a8": -1.28788e-09,
+        "a10": 5.79353e-12,
+        "a12": -7.18388e-15,
+        "a14": 0.0
+      },
+      {
+        "label": "19A",
+        "radiusMM": -25.6511,
+        "thicknessMM": 5.6658,
+        "semiDiameterMM": 14.9,
+        "conicK": 0.0,
+        "a4": -7.63516e-06,
+        "a6": 1.21226e-07,
+        "a8": -8.41754e-10,
+        "a10": 3.04999e-12,
+        "a12": -1.88131e-15,
+        "a14": 0.0
+      },
+      {
+        "label": "20A",
+        "radiusMM": -17.7688,
+        "thicknessMM": 2.0,
+        "semiDiameterMM": 15.5,
+        "nd": 1.6825,
+        "vd": 33.0,
+        "conicK": -1.07027,
+        "a4": 6.72124e-05,
+        "a6": -7.99132e-07,
+        "a8": 4.89936e-09,
+        "a10": -1.35501e-11,
+        "a12": 1.21204e-14,
+        "a14": 0.0
+      },
+      {
+        "label": "21A",
+        "radiusMM": -286.769,
+        "thicknessMM": 2.3,
+        "semiDiameterMM": 18.4,
+        "conicK": 0.0,
+        "a4": 5.71492e-05,
+        "a6": -7.71272e-07,
+        "a8": 3.68213e-09,
+        "a10": -8.24551e-12,
+        "a12": 6.72998e-15,
+        "a14": 0.0
+      }
+    ]
+  }
+}

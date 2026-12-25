@@ -105,7 +105,8 @@ actor DarkroomSessionStore {
         focusDistanceMeters: Double? = nil,
         filmStockId: String,
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
-        pipelineMode: PipelineMode = .cinemaFull
+        pipelineMode: PipelineMode = .cinemaFull,
+        filmEditSidecar: FilmEditSidecar? = nil
     ) throws -> DarkroomSessionRecord {
         let rawData = payload.rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
         let companionData = payload.heifData.flatMap { $0.isEmpty ? nil : $0 }
@@ -159,7 +160,8 @@ actor DarkroomSessionStore {
                 companionFormat: companionFormat,
                 pixelWidth: payload.pixelWidth,
                 pixelHeight: payload.pixelHeight,
-                depthSource: depthMap?.source
+                depthSource: depthMap?.source,
+                filmEditSidecar: filmEditSidecar
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -186,7 +188,8 @@ actor DarkroomSessionStore {
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
         pipelineMode: PipelineMode = .cinemaFull,
         pixelWidth: Int,
-        pixelHeight: Int
+        pixelHeight: Int,
+        filmEditSidecar: FilmEditSidecar? = nil
     ) throws -> DarkroomSessionRecord {
         guard !imageData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -195,7 +198,13 @@ actor DarkroomSessionStore {
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             let format = Self.detectFormat(imageData)
-            try write(imageData, to: directory.appendingPathComponent(format.sourceFileName))
+            // Stage 9B: an external DNG (Photos / Files import) lands in the exact same untouched
+            // master-negative path (`raw.dng`) that in-app Bayer RAW captures use.
+            if format == .dng {
+                _ = try RAWCaptureManager.importExternalDNG(imageData, into: directory)
+            } else {
+                try write(imageData, to: directory.appendingPathComponent(format.sourceFileName))
+            }
             let record = DarkroomSessionRecord(
                 id: id,
                 createdAt: createdAt,
@@ -211,11 +220,64 @@ actor DarkroomSessionStore {
                 companionFormat: nil,
                 pixelWidth: max(pixelWidth, 0),
                 pixelHeight: max(pixelHeight, 0),
-                depthSource: nil
+                depthSource: nil,
+                filmEditSidecar: filmEditSidecar
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
             return record
+        } catch let error as DarkroomSessionStoreError {
+            throw error
+        } catch {
+            throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
+        }
+    }
+
+    /// Stage 9B: imports an external `.dng` file into a fresh non-destructive Darkroom session,
+    /// writing the untouched master negative to `raw.dng` inside the session directory.
+    @discardableResult
+    func importExternalDNG(
+        id: UUID = UUID(),
+        createdAt: Date = Date(),
+        dngData: Data,
+        metadata: CaptureMetadata,
+        lensId: String,
+        aperture: Double,
+        filmStockId: String,
+        labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
+        pipelineMode: PipelineMode = .cinemaFull,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        filmEditSidecar: FilmEditSidecar? = nil
+    ) throws -> (record: DarkroomSessionRecord, negativeURL: URL) {
+        guard !dngData.isEmpty else {
+            throw DarkroomSessionStoreError.missingSourceImage
+        }
+        let directory = directory(for: id)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = try RAWCaptureManager.importExternalDNG(dngData, into: directory)
+            let record = DarkroomSessionRecord(
+                id: id,
+                createdAt: createdAt,
+                lensId: lensId,
+                aperture: aperture,
+                focusPoint: nil,
+                focusDistanceMeters: metadata.focusDistanceMeters,
+                filmStockId: filmStockId,
+                labTimingOverrides: labTimingOverrides,
+                pipelineMode: pipelineMode,
+                captureMetadata: metadata,
+                sourceFormat: .dng,
+                companionFormat: nil,
+                pixelWidth: max(pixelWidth, 0),
+                pixelHeight: max(pixelHeight, 0),
+                depthSource: nil,
+                filmEditSidecar: filmEditSidecar
+            )
+            try writeRecord(record, in: directory)
+            try enforceStorageLimits(protecting: [id])
+            return (record, url)
         } catch let error as DarkroomSessionStoreError {
             throw error
         } catch {
@@ -298,7 +360,8 @@ actor DarkroomSessionStore {
         filmStockId: String,
         labTimingOverrides: LabTimingOverrides,
         pipelineMode: PipelineMode,
-        previewJPEGData: Data? = nil
+        previewJPEGData: Data? = nil,
+        filmEditSidecar: FilmEditSidecar? = nil
     ) throws -> DarkroomSessionRecord {
         let directory = directory(for: id)
         var record = try loadRecordOrThrow(id: id, in: directory)
@@ -310,12 +373,33 @@ actor DarkroomSessionStore {
         record.filmStockId = filmStockId
         record.labTimingOverrides = labTimingOverrides
         record.pipelineMode = pipelineMode
+        if let filmEditSidecar {
+            record.filmEditSidecar = filmEditSidecar
+        }
         record.updatedAt = now
         record.lastAccessedAt = now
         do {
             if let previewJPEGData, !previewJPEGData.isEmpty {
                 try write(previewJPEGData, to: directory.appendingPathComponent(Self.previewFileName))
             }
+            try writeRecord(record, in: directory)
+            try enforceStorageLimits(protecting: [id])
+            return record
+        } catch let error as DarkroomSessionStoreError {
+            throw error
+        } catch {
+            throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
+        }
+    }
+
+    /// Persists (or replaces) the non-destructive `FilmEditSidecar` for a session.
+    @discardableResult
+    func storeFilmEditSidecar(id: UUID, sidecar: FilmEditSidecar?) throws -> DarkroomSessionRecord {
+        let directory = directory(for: id)
+        var record = try loadRecordOrThrow(id: id, in: directory)
+        record.filmEditSidecar = sidecar
+        record.updatedAt = Date()
+        do {
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
             return record

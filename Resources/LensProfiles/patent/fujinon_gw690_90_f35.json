@@ -1,0 +1,133 @@
+{
+  "id": "fujinon_gw690_90_f35",
+  "displayName": "FUJIFILM EBC FUJINON 90mm f/3.5 (Fujica GW690 Professional)",
+  "engravingLabel": "FUJIFILM EBC FUJINON 90mm f/3.5 (…",
+  "format": "mediumFormat",
+  "physicalFocalLengthMM": 90.0,
+  "physicalMinAperture": 3.5,
+  "equivalentFocalLength35mm": 38.57,
+  "equivalentMinAperture": 3.5,
+  "maxAperture": 32.0,
+  "defaultAperture": 3.5,
+  "aspectRatioGuide": "4:3",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.278,
+    "lateralCACornerPx": 2.05,
+    "frontBaffleClip": 0.534,
+    "rearBaffleClip": 0.446,
+    "sphericalAberration": 0.262,
+    "comaStrength": 0.114,
+    "astigmatismRatio": 1.106
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.514,
+    "mechanicalVignetteK1": 0.222,
+    "mechanicalVignetteK2": 0.156,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.113,
+    "veilingGlareStreak": 0.027,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 48,
+    "anamorphicOval": 1.0,
+    "fringing": 18,
+    "vignette": 38,
+    "flare": 28
+  },
+  "prescription": {
+    "patentId": "JP S54-104335 A Embodiment 3",
+    "provenance": "FUJIFILM EBC FUJINON 90mm f/3.5 (Fujica GW690 Professional) - JP S54-104335 A Embodiment 3; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/fujifilm/FujifilmFujinon90mmf35GW690.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 84.0,
+    "formatHeightMM": 56.0,
+    "designEFLMm": 89.99,
+    "designFNumber": 3.5,
+    "stopSurfaceIndex": 6,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 36.41674877,
+        "thicknessMM": 5.43546798,
+        "semiDiameterMM": 21.6,
+        "nd": 1.734,
+        "vd": 51.3
+      },
+      {
+        "label": "2",
+        "radiusMM": 65.67783251,
+        "thicknessMM": 0.19507389,
+        "semiDiameterMM": 21.6
+      },
+      {
+        "label": "3",
+        "radiusMM": 30.64433498,
+        "thicknessMM": 8.15763547,
+        "semiDiameterMM": 19.0,
+        "nd": 1.744,
+        "vd": 44.9
+      },
+      {
+        "label": "4",
+        "radiusMM": 52.12906404,
+        "thicknessMM": 1.72019704,
+        "semiDiameterMM": 19.0
+      },
+      {
+        "label": "5",
+        "radiusMM": 41.92315271,
+        "thicknessMM": 1.808867,
+        "semiDiameterMM": 17.3,
+        "nd": 1.7847,
+        "vd": 25.7
+      },
+      {
+        "label": "6",
+        "radiusMM": 18.7270936,
+        "thicknessMM": 10.85541872,
+        "semiDiameterMM": 11.0
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 7.54359606,
+        "semiDiameterMM": 12.8557,
+        "isStop": true
+      },
+      {
+        "label": "7",
+        "radiusMM": -15.6591133,
+        "thicknessMM": 3.63546798,
+        "semiDiameterMM": 9.6,
+        "nd": 1.6727,
+        "vd": 32.2
+      },
+      {
+        "label": "8",
+        "radiusMM": -21.55566502,
+        "thicknessMM": 0.19507389,
+        "semiDiameterMM": 14.0
+      },
+      {
+        "label": "9",
+        "radiusMM": -117.29261084,
+        "thicknessMM": 6.93399015,
+        "semiDiameterMM": 16.5,
+        "nd": 1.5891,
+        "vd": 61.2
+      },
+      {
+        "label": "10",
+        "radiusMM": -26.80492611,
+        "thicknessMM": 60.659,
+        "semiDiameterMM": 16.5
+      }
+    ]
+  }
+}

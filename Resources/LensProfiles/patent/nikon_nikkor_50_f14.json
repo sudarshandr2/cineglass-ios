@@ -1,0 +1,149 @@
+{
+  "id": "nikon_nikkor_50_f14",
+  "displayName": "NIKON NIKKOR-S AUTO 50mm f/1.4",
+  "engravingLabel": "NIKON NIKKOR-S AUTO 50mm f/1.4",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 50.0,
+  "physicalMinAperture": 1.4,
+  "equivalentFocalLength35mm": 49.99,
+  "equivalentMinAperture": 1.4,
+  "maxAperture": 22.0,
+  "defaultAperture": 1.4,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.132,
+    "lateralCACornerPx": 3.87,
+    "frontBaffleClip": 0.588,
+    "rearBaffleClip": 0.497,
+    "sphericalAberration": 0.354,
+    "comaStrength": 0.192,
+    "astigmatismRatio": 1.158
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.568,
+    "mechanicalVignetteK1": 0.279,
+    "mechanicalVignetteK2": 0.192,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.165,
+    "veilingGlareStreak": 0.039,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 72,
+    "anamorphicOval": 1.0,
+    "fringing": 44,
+    "vignette": 56,
+    "flare": 48
+  },
+  "prescription": {
+    "patentId": "US 3,560,079 Example 1",
+    "provenance": "NIKON NIKKOR-S AUTO 50mm f/1.4 - US 3,560,079 Example 1; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/nikon/NikonNikkorSAuto50mmf14.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 49.99,
+    "designFNumber": 1.4,
+    "stopSurfaceIndex": 5,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 38.2662,
+        "thicknessMM": 6.2986,
+        "semiDiameterMM": 23.0,
+        "nd": 1.66446,
+        "vd": 35.9
+      },
+      {
+        "label": "2",
+        "radiusMM": 125.2362,
+        "thicknessMM": 0.095,
+        "semiDiameterMM": 23.0
+      },
+      {
+        "label": "3",
+        "radiusMM": 28.6734,
+        "thicknessMM": 8.4281,
+        "semiDiameterMM": 19.5,
+        "nd": 1.6935,
+        "vd": 53.4
+      },
+      {
+        "label": "4",
+        "radiusMM": 620.0624,
+        "thicknessMM": 1.6446,
+        "semiDiameterMM": 16.5,
+        "nd": 1.64831,
+        "vd": 33.8
+      },
+      {
+        "label": "5",
+        "radiusMM": 16.1963,
+        "thicknessMM": 8.1381,
+        "semiDiameterMM": 16.5
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 8.1381,
+        "semiDiameterMM": 17.8536,
+        "isStop": true
+      },
+      {
+        "label": "6",
+        "radiusMM": -14.4567,
+        "thicknessMM": 2.0345,
+        "semiDiameterMM": 12.5,
+        "nd": 1.69895,
+        "vd": 30.1
+      },
+      {
+        "label": "7",
+        "radiusMM": -193.7554,
+        "thicknessMM": 8.2331,
+        "semiDiameterMM": 16.5,
+        "nd": 1.713,
+        "vd": 53.9
+      },
+      {
+        "label": "8",
+        "radiusMM": -22.6698,
+        "thicknessMM": 0.195,
+        "semiDiameterMM": 16.5
+      },
+      {
+        "label": "9",
+        "radiusMM": -116.2533,
+        "thicknessMM": 4.164,
+        "semiDiameterMM": 17.2,
+        "nd": 1.6779,
+        "vd": 55.5
+      },
+      {
+        "label": "10",
+        "radiusMM": -31.7777,
+        "thicknessMM": 0.095,
+        "semiDiameterMM": 17.2
+      },
+      {
+        "label": "11",
+        "radiusMM": 77.5022,
+        "thicknessMM": 3.0993,
+        "semiDiameterMM": 19.0,
+        "nd": 1.713,
+        "vd": 53.9
+      },
+      {
+        "label": "12",
+        "radiusMM": -843.6759,
+        "thicknessMM": 37.4886,
+        "semiDiameterMM": 19.0
+      }
+    ]
+  }
+}

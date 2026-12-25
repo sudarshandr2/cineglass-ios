@@ -1,0 +1,212 @@
+{
+  "id": "nikon_w_nikkor_35_f18",
+  "displayName": "NIKON AF-S NIKKOR 35mm f/1.8 G ED",
+  "engravingLabel": "NIKON AF-S NIKKOR 35mm f/1.8 G ED",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 35.0,
+  "physicalMinAperture": 1.8,
+  "equivalentFocalLength35mm": 34.5,
+  "equivalentMinAperture": 1.8,
+  "maxAperture": 16.0,
+  "defaultAperture": 1.8,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 7,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.16,
+    "lateralCACornerPx": 2.36,
+    "frontBaffleClip": 0.582,
+    "rearBaffleClip": 0.491,
+    "sphericalAberration": 0.308,
+    "comaStrength": 0.174,
+    "astigmatismRatio": 1.132
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.562,
+    "mechanicalVignetteK1": 0.273,
+    "mechanicalVignetteK2": 0.188,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.134,
+    "veilingGlareStreak": 0.032,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 60,
+    "anamorphicOval": 1.0,
+    "fringing": 38,
+    "vignette": 54,
+    "flare": 36
+  },
+  "prescription": {
+    "patentId": "JP 2015-118186 A Numerical Example 1",
+    "provenance": "NIKON AF-S NIKKOR 35mm f/1.8 G ED - JP 2015-118186 A Numerical Example 1; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/nikon/NikonAFSNikkor35mmf18GED.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 34.5,
+    "designFNumber": 1.86,
+    "stopSurfaceIndex": 12,
+    "focusMode": "floating",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 226.5998,
+        "thicknessMM": 1.9,
+        "semiDiameterMM": 22.5,
+        "nd": 1.58913,
+        "vd": 61.22
+      },
+      {
+        "label": "2",
+        "radiusMM": 26.3342,
+        "thicknessMM": 13.931,
+        "semiDiameterMM": 22.5
+      },
+      {
+        "label": "3",
+        "radiusMM": -8835.5536,
+        "thicknessMM": 2.725,
+        "semiDiameterMM": 18.25,
+        "nd": 1.78472,
+        "vd": 25.64
+      },
+      {
+        "label": "4",
+        "radiusMM": -139.1833,
+        "thicknessMM": 1.5,
+        "semiDiameterMM": 18.25,
+        "nd": 1.58913,
+        "vd": 61.22
+      },
+      {
+        "label": "5",
+        "radiusMM": 50.3375,
+        "thicknessMM": 2.0,
+        "semiDiameterMM": 18.25
+      },
+      {
+        "label": "6",
+        "radiusMM": 37.406,
+        "thicknessMM": 10.33,
+        "semiDiameterMM": 17.75,
+        "nd": 1.62299,
+        "vd": 58.12
+      },
+      {
+        "label": "7",
+        "radiusMM": -74.8089,
+        "thicknessMM": 9.215,
+        "semiDiameterMM": 17.75
+      },
+      {
+        "label": "8",
+        "radiusMM": 32.1428,
+        "thicknessMM": 4.462,
+        "semiDiameterMM": 14.25,
+        "nd": 1.804,
+        "vd": 46.6
+      },
+      {
+        "label": "9",
+        "radiusMM": -571.0364,
+        "thicknessMM": 0.434,
+        "semiDiameterMM": 14.25
+      },
+      {
+        "label": "10",
+        "radiusMM": 391.7521,
+        "thicknessMM": 3.425,
+        "semiDiameterMM": 13.5,
+        "nd": 1.59319,
+        "vd": 67.9
+      },
+      {
+        "label": "11",
+        "radiusMM": -41.6538,
+        "thicknessMM": 2.322,
+        "semiDiameterMM": 13.2,
+        "nd": 1.6727,
+        "vd": 32.18
+      },
+      {
+        "label": "12",
+        "radiusMM": 30.4662,
+        "thicknessMM": 3.636,
+        "semiDiameterMM": 13.2
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 8.575,
+        "semiDiameterMM": 9.2742,
+        "isStop": true
+      },
+      {
+        "label": "14",
+        "radiusMM": -16.5791,
+        "thicknessMM": 1.1,
+        "semiDiameterMM": 12.25,
+        "nd": 1.64769,
+        "vd": 33.72
+      },
+      {
+        "label": "15",
+        "radiusMM": 143.1682,
+        "thicknessMM": 2.537,
+        "semiDiameterMM": 12.25,
+        "nd": 1.6968,
+        "vd": 55.52
+      },
+      {
+        "label": "16",
+        "radiusMM": -101.1506,
+        "thicknessMM": 0.18,
+        "semiDiameterMM": 12.25
+      },
+      {
+        "label": "17",
+        "radiusMM": 255.4058,
+        "thicknessMM": 5.844,
+        "semiDiameterMM": 13.25,
+        "nd": 1.7725,
+        "vd": 49.62
+      },
+      {
+        "label": "18",
+        "radiusMM": -25.5855,
+        "thicknessMM": 0.18,
+        "semiDiameterMM": 13.25
+      },
+      {
+        "label": "19A",
+        "radiusMM": -124.4651,
+        "thicknessMM": 0.15,
+        "semiDiameterMM": 14.0,
+        "nd": 1.5361,
+        "vd": 41.21,
+        "conicK": 0.0,
+        "a4": -1.39304e-05,
+        "a6": -6.37142e-09,
+        "a8": -3.21874e-11,
+        "a10": 0.0
+      },
+      {
+        "label": "20",
+        "radiusMM": -80.1581,
+        "thicknessMM": 2.534,
+        "semiDiameterMM": 14.5,
+        "nd": 1.713,
+        "vd": 53.96
+      },
+      {
+        "label": "21",
+        "radiusMM": -44.4932,
+        "thicknessMM": 38.42,
+        "semiDiameterMM": 14.5
+      }
+    ]
+  }
+}

@@ -16,6 +16,8 @@ final class AppState {
     let lenses: [LensProfile]
     /// Four real Stage 3 Film V2 profiles (`Resources/FilmStocks/*.json`) in deterministic roster order.
     let filmStocks: [FilmStockProfile]
+    /// Stage 9B complete 23-stock calibrated catalog (4 legacy + 19 new) for discovery & selection.
+    let filmCatalog: [FilmStockProfile]
     let camera: CameraActor
     let haptics: HapticsEngine
     let photoSaver: PhotoKitSaver
@@ -52,6 +54,10 @@ final class AppState {
     /// Floating `HC 80 · 51mm AUTO` pill; token-based so rapid lens switches stay cancellation-safe.
     var autoZoomToast: AutoZoomToast?
     var selectedFilmStock: FilmStockOption = .default
+    /// Stage 9B: full 23-stock catalog selection (overrides the legacy 4-stock enum when set).
+    var selectedFilmStockID: String?
+    /// Stage 9B: working aspect-ratio crop for the live viewfinder + export (`native` = uncropped).
+    var selectedAspectRatio: AspectRatioOption = .native
     /// 64 normalized luminance bins (placeholder mountain curve on Simulator / before first frame).
     var liveHistogramBins: [Float] = LiveHistogramMath.placeholderBins()
     /// `AVCaptureConnection.videoRotationAngle` shared by the preview layer and photo output.
@@ -134,6 +140,7 @@ final class AppState {
         self.sessionStore = sessionStore
         self.lenses = loadedLenses
         self.filmStocks = loadedFilmStocks
+        self.filmCatalog = FilmStockLoader.loadCatalog(from: bundle)
         self.selectedLens = initialLens
         self.controlState = initialControlState
         self.geometry = initialGeometry
@@ -379,9 +386,58 @@ final class AppState {
 
     /// Active viewfinder aspect ratio (landscape `width:height`) for the framed optical window.
     var resolvedViewfinderAspectRatio: Double {
-        FrameGuideGeometry.resolvedAspectRatio(
-            for: selectedFrameGuide,
+        AspectCropper.resolvedLandscapeAspectRatio(
+            option: selectedAspectRatio,
             lensNativeGuide: selectedLens?.aspectRatioGuide ?? "3:2"
+        )
+    }
+
+    /// Cycles the working aspect-ratio crop `native → 4:3 → 3:2 → 16:9 → 1.85:1 → 2.39:1 → 1:1`.
+    func cycleAspectRatio() {
+        selectedAspectRatio = selectedAspectRatio.next
+        selectedFrameGuide = selectedAspectRatio.guideModeForOverlay
+        haptics.play(.manualTick)
+    }
+
+    /// Selects a specific working aspect ratio.
+    func setAspectRatio(_ option: AspectRatioOption) {
+        guard selectedAspectRatio != option else { return }
+        selectedAspectRatio = option
+        selectedFrameGuide = option.guideModeForOverlay
+        haptics.play(.manualTick)
+    }
+
+    /// Current live Metal viewfinder configuration (active mode, lens, MF peaking, aspect crop).
+    var livePreviewConfiguration: LivePreviewConfiguration {
+        LivePreviewConfiguration.make(
+            processingMode: captureMode,
+            rotationSteps: AspectCropper.rotationSteps(forVideoRotationAngle: videoRotationAngle),
+            focusPeaking: controlState.focusMode == .manual,
+            lens: selectedLens,
+            aspectOption: selectedAspectRatio,
+            orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation
+        )
+    }
+
+    /// Clockwise rotation steps for the live frame tap-to-focus mapping.
+    var livePreviewRotationSteps: Int {
+        AspectCropper.rotationSteps(forVideoRotationAngle: videoRotationAngle)
+    }
+
+    /// Searches the 23-stock catalog with the Stage 9B weighted engine + facet filter.
+    func searchFilmStocks(query: String, facet: FilmStockFacet = .all) -> [FilmStockSearchHit] {
+        FilmStockSearchEngine.search(query, in: filmCatalog, facet: facet)
+    }
+
+    /// Light-aware recommendations for the live `(EV100, Kelvin)` scene.
+    var recommendedFilmStocks: [FilmStockRecommendation] {
+        let kelvin = controlState.whiteBalanceMode == .manual
+            ? controlState.whiteBalanceKelvin
+            : (controlState.whiteBalanceKelvin > 0 ? controlState.whiteBalanceKelvin : 5500)
+        return FilmStockSearchEngine.recommend(
+            for: FilmStockSceneContext(ev100: telemetry.ev100, kelvin: kelvin),
+            in: filmCatalog,
+            limit: 3
         )
     }
 
@@ -696,7 +752,13 @@ final class AppState {
 
     /// Active Film V2 profile bound 1:1 to the Stage 2 `FilmStockOption` roster identifier.
     var selectedFilmStockProfile: FilmStockProfile? {
-        FilmStockLoader.profile(for: selectedFilmStock, in: filmStocks) ?? filmStocks.first
+        if let selectedFilmStockID,
+           let match = filmCatalog.first(where: { $0.id == selectedFilmStockID }) {
+            return match
+        }
+        return FilmStockLoader.profile(for: selectedFilmStock, in: filmStocks)
+            ?? filmCatalog.first(where: { $0.id == selectedFilmStock.rawValue })
+            ?? filmStocks.first
     }
 
     /// Lenses ordered by ascending 35mm-equivalent focal length (28, 31, 43, 51, 85, 93).
@@ -742,7 +804,12 @@ final class AppState {
         }
         Task {
             do {
-                let result = try await camera.selectLens(lens, autoZoom: true)
+                let result: CameraTelemetry
+                if lens.prescription != nil {
+                    result = try await camera.selectCinemaLens(lens, autoZoom: true)
+                } else {
+                    result = try await camera.selectLens(lens, autoZoom: true)
+                }
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = result
                 cameraError = nil
@@ -809,7 +876,12 @@ final class AppState {
         }
         Task {
             do {
-                let result = try await camera.selectLens(lens, autoZoom: true)
+                let result: CameraTelemetry
+                if lens.prescription != nil {
+                    result = try await camera.selectCinemaLens(lens, autoZoom: true)
+                } else {
+                    result = try await camera.selectLens(lens, autoZoom: true)
+                }
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = result
                 cameraError = nil
@@ -1259,8 +1331,25 @@ final class AppState {
     // MARK: - Film stock, film lab, frame guides & grid
 
     func selectFilmStock(_ option: FilmStockOption) {
-        let didChange = selectedFilmStock != option
+        let didChange = selectedFilmStock != option || selectedFilmStockID != option.rawValue
         selectedFilmStock = option
+        selectedFilmStockID = option.rawValue
+        if activePanel == .filmStockPicker {
+            activePanel = nil
+        }
+        if didChange {
+            haptics.play(.manualTick)
+        }
+    }
+
+    /// Selects any of the 23 calibrated film stocks by catalog identifier.
+    func selectFilmStock(id: String) {
+        guard let profile = filmCatalog.first(where: { $0.id == id }) else { return }
+        let didChange = selectedFilmStockProfile?.id != profile.id
+        selectedFilmStockID = profile.id
+        if let option = profile.option {
+            selectedFilmStock = option
+        }
         if activePanel == .filmStockPicker {
             activePanel = nil
         }
@@ -1650,6 +1739,30 @@ final class AppState {
         )
     }
 
+    /// Builds the non-destructive Chromagraph sidecar persisted with every capture
+    /// (`session.json -> filmEditSidecar`): Film Lab EV / contrast / halation / grain plus the
+    /// locked manual white-balance shift relative to 5500K.
+    private func makeFilmEditSidecar() -> FilmEditSidecar {
+        let exposure = Float(filmLab.negativeExposureEV ?? 0.0)
+        let temperature: Float = controlState.whiteBalanceMode == .manual
+            ? Float(min(max((controlState.whiteBalanceKelvin - 5500.0) / 3000.0, -1.0), 1.0))
+            : 0.0
+        let tint: Float = controlState.whiteBalanceMode == .manual
+            ? Float(min(max(controlState.whiteBalanceTint / 150.0, -1.0), 1.0))
+            : 0.0
+        let contrast = Float(filmLab.printContrast ?? 1.0)
+        let halation = Float(min(max(0.35 * filmLab.halationScale, 0.0), 1.5))
+        let grain = filmLab.grainEnabled ? Float(min(max(0.035 * filmLab.grainScale, 0.0), 0.2)) : 0.0
+        return FilmEditSidecar.from(
+            exposureEV: exposure,
+            temperatureShift: temperature,
+            tintShift: tint,
+            logContrast: contrast,
+            halationStrength: halation,
+            grainAmplitude: grain
+        )
+    }
+
     /// Persists the capture into the non-destructive Darkroom session store (RAW DNG / companion
     /// HEIF, cached `MetricDepthMap`, rendered preview, and active lens / film parameters) so the
     /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` and the Darkroom library
@@ -1673,7 +1786,8 @@ final class AppState {
                 focusDistanceMeters: focusMeters,
                 filmStockId: stockID,
                 labTimingOverrides: overrides,
-                pipelineMode: pipelineMode
+                pipelineMode: pipelineMode,
+                filmEditSidecar: makeFilmEditSidecar()
             )
             lastCaptureSessionId = record.id
         } catch {
@@ -1688,7 +1802,8 @@ final class AppState {
                     focusDistanceMeters: focusMeters,
                     filmStockId: stockID,
                     labTimingOverrides: overrides,
-                    pipelineMode: pipelineMode
+                    pipelineMode: pipelineMode,
+                    filmEditSidecar: makeFilmEditSidecar()
                 )
                 lastCaptureSessionId = record.id
             } catch {

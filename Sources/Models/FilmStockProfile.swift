@@ -147,6 +147,119 @@ struct FilmStockProfile: Sendable, Codable, Identifiable, Hashable {
     let export: Export
     let timing: Timing
 
+    // MARK: Stage 9B optional discovery / photochemical metadata
+    //
+    // Every new property is optional and defaults to `nil`, so the four original Stage 3 JSONs
+    // decode and re-encode byte-for-byte unchanged (zero backwards-compatibility risk).
+
+    /// Compact stock code (`"500T"`, `"Portra 400"`, `"Velvia 50"`, …) used by the smart search engine.
+    var shortCode: String? = nil
+    /// Manufacturer / brand (`"Kodak"`, `"Fujifilm"`, `"CineStill"`, `"Ilford"`).
+    var brand: String? = nil
+    /// Photochemical process (`colorNegative` / `e6Slide` / `blackAndWhite`). Absent on the 4
+    /// legacy stocks, which resolve to `.colorNegative`.
+    var processType: FilmProcessType? = nil
+    /// Discovery category (cinema / negative / slide / B&W / archival).
+    var category: FilmStockCategory? = nil
+    /// Nominal ISO speed rating.
+    var isoRating: Double? = nil
+    /// Colour balance illuminant in Kelvin (3200 tungsten / 5500 daylight / 3400 CineStill).
+    var colorBalanceKelvin: Double? = nil
+    /// Short editorial tagline shown in search results.
+    var tagline: String? = nil
+    /// Semantic tags consumed by smart search (`"tungsten"`, `"portrait"`, `"halation"`, …).
+    var tags: [String]? = nil
+    /// Canister / UI accent palette as hex strings (`[body, label, accent]`).
+    var canisterPalette: [String]? = nil
+    /// C-41 integral orange coupler mask (`nil` on E-6 / B&W stocks -> zero mask).
+    var orangeMask: OrangeMask? = nil
+    /// `true` for silver gelatin B&W stocks (monochrome response, paper tone).
+    var monochrome: Bool? = nil
+    /// Exposure-formed structural MTF grain sigma (pre-grain optical diffusion, scaled by ISO).
+    var structuralMTFSigma: Double? = nil
+
+    // MARK: Resolved Stage 9B metadata
+
+    /// Resolved process family (legacy stocks default to colour negative).
+    var resolvedProcessType: FilmProcessType {
+        if let processType { return processType }
+        if monochrome == true { return .blackAndWhite }
+        return .colorNegative
+    }
+
+    /// Resolved manufacturer.
+    var resolvedBrand: String {
+        if let brand, !brand.isEmpty { return brand }
+        let name = displayName.lowercased()
+        let identifier = id.lowercased()
+        if name.contains("kodak") || name.contains("vision3") || identifier.contains("archival") { return "Kodak" }
+        if name.contains("fuji") { return "Fujifilm" }
+        if name.contains("cinestill") { return "CineStill" }
+        if name.contains("ilford") { return "Ilford" }
+        return "CineGlass"
+    }
+
+    /// Resolved catalog category.
+    var resolvedCategory: FilmStockCategory {
+        if let category { return category }
+        switch resolvedProcessType {
+        case .e6Slide: return .slide
+        case .blackAndWhite: return .blackAndWhite
+        case .colorNegative:
+            return negativeFade.enabled || printFade.enabled ? .archival : .cinemaNegative
+        }
+    }
+
+    /// Resolved catalog short code.
+    var resolvedShortCode: String {
+        if let shortCode, !shortCode.isEmpty { return shortCode }
+        let badge = shortBadge.trimmingCharacters(in: .whitespacesAndNewlines)
+        return badge.isEmpty ? displayName : badge
+    }
+
+    /// Resolved nominal ISO.
+    var resolvedISO: Double {
+        if let isoRating, isoRating.isFinite, isoRating > 0 { return isoRating }
+        return 100
+    }
+
+    /// Resolved colour-balance Kelvin (falls back to the V2 `balanceKelvin`).
+    var resolvedColorBalanceKelvin: Double {
+        if let colorBalanceKelvin, colorBalanceKelvin.isFinite, colorBalanceKelvin > 0 {
+            return colorBalanceKelvin
+        }
+        return balanceKelvin
+    }
+
+    /// Resolved structural MTF sigma (defaults to a fine-grain 0.6 mm-equivalent value).
+    var resolvedStructuralMTFSigma: Double {
+        if let structuralMTFSigma, structuralMTFSigma.isFinite, structuralMTFSigma >= 0 {
+            return min(structuralMTFSigma, 4.0)
+        }
+        return resolvedISO >= 800 ? 1.1 : (resolvedISO >= 400 ? 0.8 : 0.55)
+    }
+
+    /// Resolved semantic tags (derived from metadata for legacy stocks).
+    var resolvedTags: [String] {
+        if let tags, !tags.isEmpty { return tags }
+        var derived = [resolvedBrand, resolvedProcessType.displayName]
+        if resolvedCategory == .cinemaNegative { derived.append("cinema") }
+        derived.append(resolvedColorBalanceKelvin <= 3800 ? "tungsten" : "daylight")
+        return derived
+    }
+
+    /// `true` for monochrome stocks.
+    var isMonochrome: Bool {
+        monochrome == true || resolvedProcessType == .blackAndWhite
+    }
+
+    /// Physical orange mask for this stock (`nil` -> zero mask: E-6 and B&W).
+    var resolvedOrangeMask: OrangeMask? {
+        if isMonochrome || resolvedProcessType == .e6Slide { return nil }
+        if let orangeMask { return orangeMask }
+        return resolvedBrand.lowercased().contains("fuji") ? .c41Fuji : .c41Kodak
+    }
+
     /// Stable Stage 2 viewfinder identifier (`FilmStockOption.rawValue`).
     var option: FilmStockOption? {
         FilmStockOption(rawValue: id)
@@ -168,21 +281,97 @@ enum FilmStockLoader {
         "archival_faded_print"
     ]
 
-    /// Loads, decodes, and deterministically orders every bundled film stock profile.
+    /// Stage 9B: 19 additional calibrated stock JSONs (6 Kodak colour negatives, 3 cinema /
+    /// CineStill, 7 Fujifilm colour & slide, 3 black & white). Together with `profileFileNames`
+    /// they form the 23-stock catalog. `loadAll` keeps returning the original 4 for parity.
+    static let additionalProfileFileNames: [String] = [
+        "kodak_portra_160",
+        "kodak_portra_400",
+        "kodak_portra_800",
+        "kodak_gold_200",
+        "kodak_ultramax_400",
+        "kodak_ektar_100",
+        "kodak_vision3_50d_2383",
+        "cinestill_400d",
+        "cinestill_800t",
+        "fuji_classic_chrome",
+        "fuji_classic_neg",
+        "fuji_provia_100f",
+        "fuji_velvia_50",
+        "fuji_astia_soft",
+        "fuji_pro_400h",
+        "fuji_reala_ace",
+        "kodak_trix_400",
+        "fuji_acros_100",
+        "ilford_hp5_400"
+    ]
+
+    /// Complete 23-stock catalog file roster.
+    static let catalogFileNames: [String] = profileFileNames + additionalProfileFileNames
+
+    /// Loads, decodes, and deterministically orders the 4 original bundled film stock profiles.
     ///
-    /// `project.yml` copies `Resources/FilmStocks/*.json` into the app bundle root, so the
-    /// loader looks there first and falls back to a `FilmStocks/` folder reference.
+    /// `project.yml` copies `Resources/**` JSONs into the app bundle root, so the loader checks
+    /// the `FilmStocks` folder reference first and then the flat bundle root. Stage 9B additions
+    /// live under `Resources/FilmStocks/catalog/` (see `loadCatalog`).
     static func loadAll(from bundle: Bundle = .main) -> [FilmStockProfile] {
-        let decoder = JSONDecoder()
-        let profiles: [FilmStockProfile] = profileFileNames.compactMap { fileName in
-            guard let url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: "FilmStocks")
-                ?? bundle.url(forResource: fileName, withExtension: "json") else {
-                return nil
+        sorted(decodeProfiles(named: profileFileNames, subdirectories: ["FilmStocks", nil], from: bundle))
+    }
+
+    /// Loads all 23 calibrated film stocks (4 legacy + 19 Stage 9B additions).
+    static func loadCatalog(from bundle: Bundle = .main) -> [FilmStockProfile] {
+        let legacy = decodeProfiles(named: profileFileNames, subdirectories: ["FilmStocks", nil], from: bundle)
+        let additions = decodeProfiles(
+            named: additionalProfileFileNames,
+            subdirectories: ["FilmStocks/catalog", "catalog", "FilmStocks", nil],
+            from: bundle
+        )
+        return sorted(legacy + additions)
+    }
+
+    /// Loads the 19 Stage 9B additions only.
+    static func loadAdditionalProfiles(from bundle: Bundle = .main) -> [FilmStockProfile] {
+        decodeProfiles(
+            named: additionalProfileFileNames,
+            subdirectories: ["FilmStocks/catalog", "catalog", "FilmStocks", nil],
+            from: bundle
+        )
+    }
+
+    /// Resolves a bundled stock JSON URL for either the legacy roster or the 19-stock catalog.
+    static func profileURL(named fileName: String, from bundle: Bundle = .main) -> URL? {
+        let isLegacy = profileFileNames.contains(fileName)
+        let subdirectories: [String?] = isLegacy
+            ? ["FilmStocks", nil]
+            : ["FilmStocks/catalog", "catalog", "FilmStocks", nil]
+        for subdirectory in subdirectories {
+            if let url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: subdirectory) {
+                return url
             }
-            guard let data = try? Data(contentsOf: url) else { return nil }
+        }
+        return nil
+    }
+
+    private static func decodeProfiles(
+        named fileNames: [String],
+        subdirectories: [String?],
+        from bundle: Bundle
+    ) -> [FilmStockProfile] {
+        let decoder = JSONDecoder()
+        return fileNames.compactMap { fileName in
+            var url: URL?
+            for subdirectory in subdirectories {
+                url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: subdirectory)
+                if url != nil { break }
+            }
+            guard let url, let data = try? Data(contentsOf: url) else { return nil }
             return try? decoder.decode(FilmStockProfile.self, from: data)
         }
-        return sorted(profiles)
+    }
+
+    /// Finds a stock by its identifier in any roster (catalog by default).
+    static func profile(id: String, in profiles: [FilmStockProfile]) -> FilmStockProfile? {
+        profiles.first(where: { $0.id == id })
     }
 
     /// Deterministic order: `FilmStockOption` roster order first, then `id` for unknown profiles.

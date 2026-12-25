@@ -61,6 +61,9 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     var pixelHeight: Int
     /// Provenance of the cached `depth.bin` map (`nil` = depth not estimated yet).
     var depthSource: DepthSource?
+    /// Stage 9B non-destructive Chromagraph film-edit sidecar (primary grade, crossover,
+    /// halation, optional 3D LUT, grain) persisted alongside the untouched `raw.dng`.
+    var filmEditSidecar: FilmEditSidecar?
 
     init(
         id: UUID = UUID(),
@@ -79,7 +82,8 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         companionFormat: SourceFormat? = nil,
         pixelWidth: Int,
         pixelHeight: Int,
-        depthSource: DepthSource? = nil
+        depthSource: DepthSource? = nil,
+        filmEditSidecar: FilmEditSidecar? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -98,5 +102,6 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.depthSource = depthSource
+        self.filmEditSidecar = filmEditSidecar
     }
 }

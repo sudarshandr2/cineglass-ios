@@ -1,0 +1,148 @@
+{
+  "id": "schneider_supersymmar_110_f56",
+  "displayName": "SCHNEIDER-KREUZNACH SUPER-SYMMAR XL 110mm f/5.6 ASPHERIC",
+  "engravingLabel": "SCHNEIDER-KREUZNACH SUPER-SYMMAR…",
+  "format": "mediumFormat",
+  "physicalFocalLengthMM": 110.0,
+  "physicalMinAperture": 5.6,
+  "equivalentFocalLength35mm": 29.42,
+  "equivalentMinAperture": 5.6,
+  "maxAperture": 45.0,
+  "defaultAperture": 5.6,
+  "aspectRatioGuide": "4:3",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.425,
+    "lateralCACornerPx": 1.84,
+    "frontBaffleClip": 0.552,
+    "rearBaffleClip": 0.463,
+    "sphericalAberration": 0.232,
+    "comaStrength": 0.102,
+    "astigmatismRatio": 1.088
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.532,
+    "mechanicalVignetteK1": 0.241,
+    "mechanicalVignetteK2": 0.168,
+    "glassTintRGB": [
+      0.992,
+      1.0,
+      1.012
+    ],
+    "veilingGlareStrength": 0.102,
+    "veilingGlareStreak": 0.024,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 40,
+    "anamorphicOval": 1.0,
+    "fringing": 14,
+    "vignette": 44,
+    "flare": 24
+  },
+  "prescription": {
+    "patentId": "US 5,870,234 Example 2",
+    "provenance": "SCHNEIDER-KREUZNACH SUPER-SYMMAR XL 110mm f/5.6 ASPHERIC - US 5,870,234 Example 2; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/schneider-kreuznach/SchneiderSuperSymmarXL110mmf56.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 127.0,
+    "formatHeightMM": 101.6,
+    "designEFLMm": 110.6,
+    "designFNumber": 5.6,
+    "stopSurfaceIndex": 6,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 169.672,
+        "thicknessMM": 3.0,
+        "semiDiameterMM": 26.0,
+        "nd": 1.52583,
+        "vd": 51.25
+      },
+      {
+        "label": "2",
+        "radiusMM": 23.884,
+        "thicknessMM": 8.465,
+        "semiDiameterMM": 21.0
+      },
+      {
+        "label": "3",
+        "radiusMM": 27.751,
+        "thicknessMM": 12.86,
+        "semiDiameterMM": 23.0,
+        "nd": 1.75844,
+        "vd": 52.09
+      },
+      {
+        "label": "4",
+        "radiusMM": 44.624,
+        "thicknessMM": 7.19,
+        "semiDiameterMM": 17.5
+      },
+      {
+        "label": "5",
+        "radiusMM": 28.382,
+        "thicknessMM": 2.4,
+        "semiDiameterMM": 14.0,
+        "nd": 1.75844,
+        "vd": 52.09
+      },
+      {
+        "label": "6",
+        "radiusMM": 35.229,
+        "thicknessMM": 2.3,
+        "semiDiameterMM": 12.5
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 2.235,
+        "semiDiameterMM": 9.875,
+        "isStop": true
+      },
+      {
+        "label": "7",
+        "radiusMM": 73.026,
+        "thicknessMM": 10.47,
+        "semiDiameterMM": 12.5,
+        "nd": 1.59142,
+        "vd": 61.03
+      },
+      {
+        "label": "8",
+        "radiusMM": -17.622,
+        "thicknessMM": 3.5,
+        "semiDiameterMM": 14.5,
+        "nd": 1.62408,
+        "vd": 36.12
+      },
+      {
+        "label": "9A",
+        "radiusMM": -31.197,
+        "thicknessMM": 1.36,
+        "semiDiameterMM": 15.5,
+        "conicK": 0.0,
+        "a4": 0.0,
+        "a6": 0.0,
+        "a8": 0.0,
+        "a10": 0.0,
+        "a12": 0.0,
+        "a14": 0.0
+      },
+      {
+        "label": "10",
+        "radiusMM": -30.837,
+        "thicknessMM": 3.3,
+        "semiDiameterMM": 16.0,
+        "nd": 1.50349,
+        "vd": 56.13
+      },
+      {
+        "label": "11",
+        "radiusMM": 152.036,
+        "thicknessMM": 101.27,
+        "semiDiameterMM": 17.5
+      }
+    ]
+  }
+}

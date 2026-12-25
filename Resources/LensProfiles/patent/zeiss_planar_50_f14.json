@@ -1,0 +1,155 @@
+{
+  "id": "zeiss_planar_50_f14",
+  "displayName": "Carl Zeiss Oberkochen CARL ZEISS PLANAR T* 50mm f/1.4",
+  "engravingLabel": "CARL ZEISS PLANAR T* 50mm f/1.4",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 50.0,
+  "physicalMinAperture": 1.4,
+  "equivalentFocalLength35mm": 50.0,
+  "equivalentMinAperture": 1.4,
+  "maxAperture": 22.0,
+  "defaultAperture": 1.4,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.132,
+    "lateralCACornerPx": 2.62,
+    "frontBaffleClip": 0.576,
+    "rearBaffleClip": 0.486,
+    "sphericalAberration": 0.346,
+    "comaStrength": 0.15,
+    "astigmatismRatio": 1.154
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.556,
+    "mechanicalVignetteK1": 0.266,
+    "mechanicalVignetteK2": 0.184,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.144,
+    "veilingGlareStreak": 0.034,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 70,
+    "anamorphicOval": 1.0,
+    "fringing": 30,
+    "vignette": 52,
+    "flare": 40
+  },
+  "prescription": {
+    "patentId": "US 3,874,771 Example 5",
+    "provenance": "CARL ZEISS PLANAR T* 50mm f/1.4 - US 3,874,771 Example 5; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/carl-zeiss-oberkochen/CarlZeissPlanarT50mmf14.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 50.0,
+    "designFNumber": 1.4,
+    "stopSurfaceIndex": 6,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 44.452,
+        "thicknessMM": 5.091,
+        "semiDiameterMM": 19.5,
+        "nd": 1.717,
+        "vd": 47.99
+      },
+      {
+        "label": "2",
+        "radiusMM": 288.661,
+        "thicknessMM": 0.059,
+        "semiDiameterMM": 18.5
+      },
+      {
+        "label": "3",
+        "radiusMM": 21.804,
+        "thicknessMM": 4.856,
+        "semiDiameterMM": 18.5,
+        "nd": 1.78831,
+        "vd": 47.37
+      },
+      {
+        "label": "4",
+        "radiusMM": 34.062,
+        "thicknessMM": 1.589,
+        "semiDiameterMM": 16.0
+      },
+      {
+        "label": "5",
+        "radiusMM": 47.086,
+        "thicknessMM": 1.187,
+        "semiDiameterMM": 15.0,
+        "nd": 1.68893,
+        "vd": 31.17
+      },
+      {
+        "label": "6",
+        "radiusMM": 15.324,
+        "thicknessMM": 7.136,
+        "semiDiameterMM": 13.5
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 7.136,
+        "semiDiameterMM": 17.8571,
+        "isStop": true
+      },
+      {
+        "label": "7",
+        "radiusMM": -17.319,
+        "thicknessMM": 1.148,
+        "semiDiameterMM": 12.5,
+        "nd": 1.7283,
+        "vd": 28.68
+      },
+      {
+        "label": "8",
+        "radiusMM": 374.022,
+        "thicknessMM": 5.15,
+        "semiDiameterMM": 12.5,
+        "nd": 1.78831,
+        "vd": 47.37
+      },
+      {
+        "label": "9",
+        "radiusMM": -30.357,
+        "thicknessMM": 0.284,
+        "semiDiameterMM": 14.0
+      },
+      {
+        "label": "10",
+        "radiusMM": -87.426,
+        "thicknessMM": 4.385,
+        "semiDiameterMM": 14.0,
+        "nd": 1.78831,
+        "vd": 47.37
+      },
+      {
+        "label": "11",
+        "radiusMM": -28.25,
+        "thicknessMM": 0.128,
+        "semiDiameterMM": 14.0
+      },
+      {
+        "label": "12",
+        "radiusMM": 164.68,
+        "thicknessMM": 2.835,
+        "semiDiameterMM": 14.0,
+        "nd": 1.744,
+        "vd": 44.77
+      },
+      {
+        "label": "13",
+        "radiusMM": -130.808,
+        "thicknessMM": 35.497,
+        "semiDiameterMM": 13.5
+      }
+    ]
+  }
+}

@@ -1,0 +1,135 @@
+{
+  "id": "cooke_100_f15",
+  "displayName": "COOKE SPEED PANCHRO SERIES II 75mm f/2",
+  "engravingLabel": "COOKE SPEED PANCHRO SERIES II 75m…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 75.0,
+  "physicalMinAperture": 2.0,
+  "equivalentFocalLength35mm": 104.31,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 22.0,
+  "defaultAperture": 2.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.173,
+    "lateralCACornerPx": 2.41,
+    "frontBaffleClip": 0.564,
+    "rearBaffleClip": 0.474,
+    "sphericalAberration": 0.316,
+    "comaStrength": 0.15,
+    "astigmatismRatio": 1.136
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.544,
+    "mechanicalVignetteK1": 0.254,
+    "mechanicalVignetteK2": 0.176,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.139,
+    "veilingGlareStreak": 0.033,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 62,
+    "anamorphicOval": 1.0,
+    "fringing": 30,
+    "vignette": 48,
+    "flare": 38
+  },
+  "prescription": {
+    "patentId": "US 2,502,509 A Example II",
+    "provenance": "COOKE SPEED PANCHRO SERIES II 75mm f/2 - US 2,502,509 A Example II; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/cooke/CookeSpeedPanchroSeriesII75mmf2.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema. FALLBACK: No 100mm f/1.5 Cooke prescription exists in Surface & Stop; closest verified flagship Cooke prime is the Speed Panchro Series II 75mm f/2 (35mm cinema, ~104mm full-frame equivalent).",
+    "formatWidthMM": 24.89,
+    "formatHeightMM": 18.66,
+    "designEFLMm": 75.0,
+    "designFNumber": 1.86,
+    "stopSurfaceIndex": 7,
+    "focusMode": "infinityOnly",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 56.79,
+        "thicknessMM": 7.44,
+        "semiDiameterMM": 19.05,
+        "nd": 1.6909,
+        "vd": 54.9
+      },
+      {
+        "label": "2",
+        "radiusMM": 212.535,
+        "thicknessMM": 0.15,
+        "semiDiameterMM": 19.05
+      },
+      {
+        "label": "3",
+        "radiusMM": 36.2925,
+        "thicknessMM": 10.0425,
+        "semiDiameterMM": 17.5,
+        "nd": 1.6909,
+        "vd": 54.9
+      },
+      {
+        "label": "4",
+        "radiusMM": -212.535,
+        "thicknessMM": 3.72,
+        "semiDiameterMM": 17.5,
+        "nd": 1.6227,
+        "vd": 36.0
+      },
+      {
+        "label": "5",
+        "radiusMM": 56.79,
+        "thicknessMM": 2.9775,
+        "semiDiameterMM": 17.5
+      },
+      {
+        "label": "6",
+        "radiusMM": -212.535,
+        "thicknessMM": 2.9775,
+        "semiDiameterMM": 14.3,
+        "nd": 1.6535,
+        "vd": 33.5
+      },
+      {
+        "label": "7",
+        "radiusMM": 23.7825,
+        "thicknessMM": 5.279414,
+        "semiDiameterMM": 14.3
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 3.645586,
+        "semiDiameterMM": 20.1613,
+        "isStop": true
+      },
+      {
+        "label": "8",
+        "radiusMM": 68.2425,
+        "thicknessMM": 11.16,
+        "semiDiameterMM": 15.0,
+        "nd": 1.6909,
+        "vd": 54.9
+      },
+      {
+        "label": "9",
+        "radiusMM": -20.865,
+        "thicknessMM": 3.5325,
+        "semiDiameterMM": 15.0,
+        "nd": 1.589,
+        "vd": 61.4
+      },
+      {
+        "label": "10",
+        "radiusMM": -82.8675,
+        "thicknessMM": 42.716158,
+        "semiDiameterMM": 11.2
+      }
+    ]
+  }
+}

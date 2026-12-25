@@ -32,8 +32,9 @@ import Foundation
 actor CameraActor {
     /// Thread-safe box holding the actor-owned session for the preview layer.
     nonisolated let preview: PreviewSessionBox
-    /// Low-resolution ~6 fps luminance tap feeding the live histogram (attached during configuration).
-    nonisolated let histogramTap = LiveHistogramTap()
+    /// Stage 9B unified live frame broker: ONE `AVCaptureVideoDataOutput` supplying both the
+    /// 60 fps zero-copy Metal live viewfinder frames and the throttled ~6 fps luminance histogram.
+    nonisolated let frameBroker = LiveFrameBroker()
 
     private let sessionBox: QueueConfinedBox<AVCaptureSession>
     private var session: AVCaptureSession { sessionBox.value }
@@ -47,6 +48,9 @@ actor CameraActor {
     private var lastMapping: FocalMappingResult?
     private var videoRotationAngle: CGFloat = 90
     private var flashMode: CameraFlashMode = .off
+    /// Stage 9B: effective 35mm-equivalent focal length achieved by the `HardwareFocalMatcher`
+    /// (passed into Depth Pro 2 capture metadata as `exifFocalLength35mm`).
+    private(set) var effectiveFocalLength35mm: Double?
     private var isConfigured = false
     private var isRunning = false
     private var isStarting = false
@@ -124,7 +128,7 @@ actor CameraActor {
         guard isRunning, isConfigured, let activeDevice = device else { return }
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
-        let histogramTap = self.histogramTap
+        let frameBroker = self.frameBroker
         let rotation = videoRotationAngle
         let deviceBox = QueueConfinedBox(activeDevice)
 
@@ -155,8 +159,8 @@ actor CameraActor {
             }
             _ = pipeline.refreshCapabilities()
 
-            // 4. Attach the ~6 fps live histogram video-data tap when the session accepts it.
-            histogramTap.configure(with: session)
+            // 4. Attach the single unified video-data output (~6 fps histogram + 60 fps frames).
+            frameBroker.configure(with: session)
         }
 
         _ = pipeline.refreshCapabilities()
@@ -196,7 +200,7 @@ actor CameraActor {
 
     /// Stops the capture session on the camera session queue (keeps the configured session for reuse).
     func stop() async {
-        histogramTap.finishStreams()
+        frameBroker.finishStreams()
         let sessionBox = self.sessionBox
         let wasActive = isRunning || session.isRunning
         if wasActive {
@@ -225,9 +229,15 @@ actor CameraActor {
         flashMode = mode
     }
 
-    /// Stream of 64 normalized luminance bins (~6 fps max) sampled off the preview path.
+    /// Stream of 64 normalized luminance bins (~6 fps max) sampled off the preview path
+    /// (produced by the same `LiveFrameBroker` callback that feeds the 60 fps Metal frames).
     nonisolated func liveHistogramStream() -> AsyncStream<[Float]> {
-        histogramTap.makeStream()
+        frameBroker.histogramStream()
+    }
+
+    /// Stream of zero-copy Metal texture frames for the 60 fps live viewfinder.
+    nonisolated func liveFrameStream() -> AsyncStream<LiveFrameTextures> {
+        frameBroker.frames()
     }
 
     /// Every discovered physical rear lens with its crops, resolutions, and capabilities.
@@ -288,16 +298,21 @@ actor CameraActor {
     private func ensureRawPipeline(prefersProRAW: Bool) async {
         let wantsProRAW = prefersProRAW && pipeline.isAppleProRAWSupportedByOutput
         if wantsProRAW {
-            guard !pipeline.capabilities.isAppleProRAWEnabled else { return }
-            await setAppleProRAWEnabledOnSession(true)
+            if !pipeline.capabilities.isAppleProRAWEnabled {
+                await setAppleProRAWEnabledOnSession(true)
+            }
             return
         }
-        // Bayer-preferred path: if a Bayer RAW format is already offered, nothing to do.
-        if pipeline.capabilities.supportsBayerRAW { return }
-        guard pipeline.isAppleProRAWSupportedByOutput, pipeline.capabilities.isAppleProRAWEnabled else { return }
-        await setAppleProRAWEnabledOnSession(false)
-        if !pipeline.capabilities.supportsBayerRAW {
-            // This lens / format has no Bayer RAW at all: restore ProRAW so capture still gets RAW.
+        // Stage 9B Bayer-preferred path (Process Zero / 12MP Native Film): explicitly keep
+        // `isAppleProRAWEnabled == false` so AVFoundation exposes the pure 14-bit Bayer CFA
+        // formats (RGGB/BGGR) and never applies multi-frame Apple ISP fusion. Capabilities are
+        // refreshed inside `setAppleProRAWEnabledOnSession` after the configuration commits.
+        let hadProRAW = pipeline.isAppleProRAWSupportedByOutput
+        if hadProRAW, pipeline.capabilities.isAppleProRAWEnabled {
+            await setAppleProRAWEnabledOnSession(false)
+        }
+        if !pipeline.capabilities.supportsBayerRAW, hadProRAW, !pipeline.capabilities.isAppleProRAWEnabled {
+            // This lens/format exposes no Bayer RAW at all: restore ProRAW so RAW capture still works.
             await setAppleProRAWEnabledOnSession(true)
         }
     }
@@ -327,6 +342,12 @@ actor CameraActor {
     /// @ 2.125×, `Q 28` → Main 24mm @ 1.17×, `HC 150` 93mm → Main 24mm @ 3.875×).
     @discardableResult
     func selectLens(_ lens: LensProfile, autoZoom: Bool = true) async throws -> CameraTelemetry {
+        // Stage 9B: patent-prescription lenses route through the optimal physical camera + zoom
+        // selector (`HardwareFocalMatcher`) instead of the legacy focal-length mapper.
+        if lens.prescription != nil {
+            return try await selectCinemaLens(lens, autoZoom: autoZoom)
+        }
+        effectiveFocalLength35mm = lens.equivalentFocalLength35mm
         activeLens = lens
         controlState.lensID = lens.id
         controlState.aperture = lens.defaultAperture
@@ -344,6 +365,62 @@ actor CameraActor {
         return makeTelemetry()
     }
 
+    /// Stage 9B: mounts a virtual cinema lens and selects the optimal physical rear camera +
+    /// zoom factor via `HardwareFocalMatcher` (48MP-class 2× optical-crop sweet spot, clean
+    /// aperture weighting, 1.04× tele ceiling, wide-limited fallback). The chosen zoom is applied
+    /// on `CameraSessionQueue` through `ManualExposureController`, and the achieved
+    /// `effectiveFocalLength35mm` is retained for Depth Pro 2 capture metadata.
+    @discardableResult
+    func selectCinemaLens(_ lens: LensProfile, autoZoom: Bool = true) async throws -> CameraTelemetry {
+        activeLens = lens
+        controlState.lensID = lens.id
+        controlState.aperture = lens.defaultAperture
+        controlState.isApertureManual = false
+        controlState.isFocalLengthManual = false
+        let target = HardwareFocalMatcher.targetFocalLength35mm(for: lens)
+        controlState.targetFocalLength35mm = target
+        effectiveFocalLength35mm = target
+
+        guard isConfigured else { return makeTelemetry() }
+        guard let match = HardwareFocalMatcher.match(lens: lens, in: catalog),
+              let targetDevice = devicesByID[match.descriptorID] else {
+            // No catalog (unexpected): fall back to the legacy mapper on the active device.
+            if let device {
+                let geometryForTarget = self.geometry ?? makePhysicalGeometry(for: activePhysicalLens(), device: device)
+                let mapping = FocalLengthMapper(geometry: geometryForTarget).map(targetFocalLength35mm: target)
+                lastMapping = mapping
+                if autoZoom {
+                    try? ManualExposureController.rampZoom(on: device, to: CGFloat(mapping.hardwareZoomFactor))
+                } else {
+                    try? ManualExposureController.setZoomImmediately(on: device, to: CGFloat(mapping.hardwareZoomFactor))
+                }
+            }
+            return makeTelemetry()
+        }
+
+        try await activatePhysicalDevice(targetDevice)
+        if let device {
+            let zoom = CGFloat(match.zoomFactor)
+            if autoZoom {
+                try ManualExposureController.rampZoom(on: device, to: zoom)
+            } else {
+                try ManualExposureController.setZoomImmediately(on: device, to: zoom)
+            }
+        }
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: device)
+        if let geometry {
+            lastMapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: target)
+        }
+        effectiveFocalLength35mm = match.effectiveFocalLength35mm
+        return makeTelemetry()
+    }
+
+    /// Effective 35mm-equivalent focal length currently achieved by the hardware match, used as
+    /// Depth Pro 2 capture metadata (`exifFocalLength35mm`).
+    func depthFocalLength35mm() -> Double? {
+        effectiveFocalLength35mm
+    }
+
     /// Manual focal override (`13...120mm`): routes to the best physical lens for the target and
     /// applies the exact zoom instantly for zero-latency scrubbing.
     @discardableResult
@@ -351,6 +428,7 @@ actor CameraActor {
         let clamped = FocalLengthMapper.clampFocalLength35mm(focalLength35mm)
         controlState.isFocalLengthManual = true
         controlState.targetFocalLength35mm = clamped
+        effectiveFocalLength35mm = nil
         if isConfigured, device != nil {
             try await aimHardware(
                 atFocalLength35mm: clamped,
@@ -384,6 +462,7 @@ actor CameraActor {
         }
         controlState.targetFocalLength35mm = stop.focalLength35mm
         controlState.isFocalLengthManual = false
+        effectiveFocalLength35mm = nil
         if isConfigured {
             try await activatePhysicalDevice(targetDevice)
             if let device {
@@ -522,10 +601,15 @@ actor CameraActor {
         let aperture = ManualExposureController.clampedAperture(state.aperture, for: activeLens)
         let ev100 = ManualExposureController.ev100(iso: Double(iso), shutterSeconds: shutterSeconds, aperture: aperture)
 
+        // Stage 9B: Depth Pro 2 metadata uses the HardwareFocalMatcher's achieved effective focal
+        // length for patent cinema lenses; legacy profiles keep the virtual 35mm target.
+        let depthEffectiveFocal = activeLens?.prescription != nil
+            ? (effectiveFocalLength35mm ?? clampedTarget)
+            : clampedTarget
         let metadata = CaptureMetadata(
             lensID: state.lensID.isEmpty ? (activeLens?.id ?? "unknown") : state.lensID,
             lensEngraving: activeLens?.engravingLabel ?? state.lensID,
-            exifFocalLength35mm: clampedTarget,
+            exifFocalLength35mm: depthEffectiveFocal,
             hardwareZoomFactor: zoomFactor,
             aperture: aperture,
             shutterSeconds: shutterSeconds,
@@ -668,7 +752,7 @@ actor CameraActor {
         }
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
-        let histogramTap = self.histogramTap
+        let frameBroker = self.frameBroker
         let rotation = videoRotationAngle
         let fallbackBox = QueueConfinedBox(fallbackDevice)
 
@@ -693,8 +777,8 @@ actor CameraActor {
                 if session.canSetSessionPreset(.photo) {
                     session.sessionPreset = .photo
                 }
-                // Detach the aggressive video-data tap and drop every previous input.
-                histogramTap.detach(from: session)
+                // Detach the aggressive unified video-data output and drop every previous input.
+                frameBroker.detach(from: session)
                 for existing in session.inputs {
                     session.removeInput(existing)
                 }

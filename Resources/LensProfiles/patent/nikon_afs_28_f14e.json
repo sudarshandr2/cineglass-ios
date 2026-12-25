@@ -1,0 +1,183 @@
+{
+  "id": "nikon_afs_28_f14e",
+  "displayName": "NIKON NIKKOR-N AUTO 28mm f/2",
+  "engravingLabel": "NIKON NIKKOR-N AUTO 28mm f/2",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 28.0,
+  "physicalMinAperture": 2.0,
+  "equivalentFocalLength35mm": 27.8,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 22.0,
+  "defaultAperture": 2.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.173,
+    "lateralCACornerPx": 3.72,
+    "frontBaffleClip": 0.6,
+    "rearBaffleClip": 0.508,
+    "sphericalAberration": 0.331,
+    "comaStrength": 0.192,
+    "astigmatismRatio": 1.145
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.58,
+    "mechanicalVignetteK1": 0.292,
+    "mechanicalVignetteK2": 0.2,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.144,
+    "veilingGlareStreak": 0.034,
+    "distortionK1": -0.012,
+    "distortionK2": 0.004
+  },
+  "characterOverrides": {
+    "character": 66,
+    "anamorphicOval": 1.0,
+    "fringing": 44,
+    "vignette": 60,
+    "flare": 40
+  },
+  "prescription": {
+    "patentId": "US 3,736,049 Sole example",
+    "provenance": "NIKON NIKKOR-N AUTO 28mm f/2 - US 3,736,049 Sole example; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/nikon/NikonNikkorN28mmf2.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema. FALLBACK: No AF-S 28mm f/1.4E prescription exists in Surface & Stop; closest verified fast Nikon 28mm prime is the Nikkor-N 28mm f/2 (Auto).",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 27.8,
+    "designFNumber": 2.0,
+    "stopSurfaceIndex": 11,
+    "focusMode": "floating",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 63.627,
+        "thicknessMM": 3.133,
+        "semiDiameterMM": 22.0,
+        "nd": 1.62299,
+        "vd": 58.1
+      },
+      {
+        "label": "2",
+        "radiusMM": 21.343,
+        "thicknessMM": 6.364,
+        "semiDiameterMM": 16.0
+      },
+      {
+        "label": "3",
+        "radiusMM": 66.573,
+        "thicknessMM": 4.602,
+        "semiDiameterMM": 17.8,
+        "nd": 1.744,
+        "vd": 44.9
+      },
+      {
+        "label": "4",
+        "radiusMM": 1667.889,
+        "thicknessMM": 0.098,
+        "semiDiameterMM": 17.8
+      },
+      {
+        "label": "5",
+        "radiusMM": 59.711,
+        "thicknessMM": 1.958,
+        "semiDiameterMM": 15.8,
+        "nd": 1.62299,
+        "vd": 58.1
+      },
+      {
+        "label": "6",
+        "radiusMM": 17.916,
+        "thicknessMM": 10.769,
+        "semiDiameterMM": 13.5
+      },
+      {
+        "label": "7",
+        "radiusMM": 32.787,
+        "thicknessMM": 6.56,
+        "semiDiameterMM": 13.8,
+        "nd": 1.7725,
+        "vd": 49.5
+      },
+      {
+        "label": "8",
+        "radiusMM": -37.594,
+        "thicknessMM": 4.408,
+        "semiDiameterMM": 13.8,
+        "nd": 1.5168,
+        "vd": 64.2
+      },
+      {
+        "label": "9",
+        "radiusMM": 89.947,
+        "thicknessMM": 1.469,
+        "semiDiameterMM": 13.8
+      },
+      {
+        "label": "10",
+        "radiusMM": 83.217,
+        "thicknessMM": 4.895,
+        "semiDiameterMM": 12.5,
+        "nd": 1.5168,
+        "vd": 64.2
+      },
+      {
+        "label": "11",
+        "radiusMM": -29.789,
+        "thicknessMM": 0.568,
+        "semiDiameterMM": 12.5
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 5.11,
+        "semiDiameterMM": 6.95,
+        "isStop": true
+      },
+      {
+        "label": "12",
+        "radiusMM": -18.797,
+        "thicknessMM": 5.287,
+        "semiDiameterMM": 9.74,
+        "nd": 1.7847,
+        "vd": 26.1
+      },
+      {
+        "label": "13",
+        "radiusMM": 70.979,
+        "thicknessMM": 1.371,
+        "semiDiameterMM": 9.74
+      },
+      {
+        "label": "14",
+        "radiusMM": -68.531,
+        "thicknessMM": 3.329,
+        "semiDiameterMM": 9.74,
+        "nd": 1.74443,
+        "vd": 47.9
+      },
+      {
+        "label": "15",
+        "radiusMM": -21.538,
+        "thicknessMM": 0.098,
+        "semiDiameterMM": 11.5
+      },
+      {
+        "label": "16",
+        "radiusMM": 245.147,
+        "thicknessMM": 3.427,
+        "semiDiameterMM": 11.5,
+        "nd": 1.713,
+        "vd": 53.9
+      },
+      {
+        "label": "17",
+        "radiusMM": -35.643,
+        "thicknessMM": 37.361,
+        "semiDiameterMM": 11.5
+      }
+    ]
+  }
+}

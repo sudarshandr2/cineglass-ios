@@ -1,0 +1,212 @@
+{
+  "schemaVersion": "2.0",
+  "id": "fuji_acros_100",
+  "displayName": "Fuji Acros 100 II",
+  "shortBadge": "Acros 100",
+  "description": "Orthopanchromatic fine-grain B&W: silky tonality, deep blacks, smooth highlight roll-off and minimal grain.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.74,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.96,
+    "strength": 0.04,
+    "radiusFraction": 0.006,
+    "tintRGB": [
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.64,
+      0.64,
+      0.64
+    ],
+    "dMinRGB": [
+      0.1,
+      0.1,
+      0.1
+    ],
+    "dMaxRGB": [
+      2.72,
+      2.72,
+      2.72
+    ],
+    "layerSpeedLogE": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.08,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.0058,
+      0.0058,
+      0.0058
+    ],
+    "clumpSigmaPx": 0.65,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "fuji3513",
+    "name": "Fuji 3513",
+    "gammaRGB": [
+      2.28,
+      2.48,
+      2.4
+    ],
+    "dMinRGB": [
+      0.062,
+      0.048,
+      0.05
+    ],
+    "dMaxRGB": [
+      2.5,
+      2.4,
+      2.46
+    ],
+    "midDensityRGB": [
+      1.23,
+      1.168,
+      1.205
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "highlightDesatStart": 0.55,
+    "highlightDesatStrength": 0.4,
+    "saturation": 0.0
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.0,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Acros 100",
+  "brand": "Fujifilm",
+  "processType": "blackAndWhite",
+  "category": "blackAndWhite",
+  "isoRating": 100.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Silky orthopanchromatic B&W with fine grain and deep blacks.",
+  "tags": [
+    "black-and-white",
+    "bw",
+    "landscape",
+    "fine-grain",
+    "orthopanchromatic",
+    "fujifilm",
+    "negative"
+  ],
+  "canisterPalette": [
+    "#222426",
+    "#F5F5F7",
+    "#A7ABB0"
+  ],
+  "structuralMTFSigma": 0.46,
+  "monochrome": true
+}

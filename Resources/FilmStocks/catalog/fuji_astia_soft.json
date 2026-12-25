@@ -1,0 +1,213 @@
+{
+  "schemaVersion": "2.0",
+  "id": "fuji_astia_soft",
+  "displayName": "Fuji Astia 100F Soft",
+  "shortBadge": "Astia Soft",
+  "description": "Soft portrait E-6 reversal slide: gentle contrast, pastel skin tones, fine grain, zero orange mask.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.76,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.96,
+    "strength": 0.06,
+    "radiusFraction": 0.006,
+    "tintRGB": [
+      1.0,
+      0.4,
+      0.12
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.7,
+      0.7,
+      0.7
+    ],
+    "dMinRGB": [
+      0.09,
+      0.1,
+      0.11
+    ],
+    "dMaxRGB": [
+      2.78,
+      2.84,
+      2.9
+    ],
+    "layerSpeedLogE": [
+      -0.004,
+      0.0,
+      0.006
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.09,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.0042,
+      0.0043,
+      0.0047
+    ],
+    "clumpSigmaPx": 0.66,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "fuji3513",
+    "name": "Fuji 3513",
+    "gammaRGB": [
+      2.28,
+      2.48,
+      2.4
+    ],
+    "dMinRGB": [
+      0.062,
+      0.048,
+      0.05
+    ],
+    "dMaxRGB": [
+      2.5,
+      2.4,
+      2.46
+    ],
+    "midDensityRGB": [
+      1.23,
+      1.168,
+      1.205
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "highlightDesatStart": 0.56,
+    "highlightDesatStrength": 0.34,
+    "saturation": 0.94
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 0.98,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Astia Soft",
+  "brand": "Fujifilm",
+  "processType": "e6Slide",
+  "category": "slide",
+  "isoRating": 100.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Soft pastel E-6 portrait slide with gentle contrast.",
+  "tags": [
+    "slide",
+    "e6",
+    "reversal",
+    "portrait",
+    "soft",
+    "pastel",
+    "skin-tone",
+    "fujifilm",
+    "fuji"
+  ],
+  "canisterPalette": [
+    "#E8B4B8",
+    "#F5F5F7",
+    "#B8D4E8"
+  ],
+  "structuralMTFSigma": 0.42
+}

@@ -175,25 +175,45 @@ struct CameraRootView: View {
     @ViewBuilder
     private func previewSurface(size: CGSize) -> some View {
         if appState.isCameraAvailable {
-            PreviewViewRepresentable(
-                session: appState.camera.preview.session,
-                geometry: appState.geometry,
-                currentZoomFactor: appState.telemetry.zoomFactor,
-                videoRotationAngle: appState.videoRotationAngle,
-                onTapToFocus: { devicePoint in
-                    appState.focus(at: devicePoint)
-                },
-                onPinchFocalLength: { focalLength in
-                    appState.setManualFocalLength(focalLength)
-                },
-                onTapToFocusAtPoint: { devicePoint, viewPoint in
-                    appState.focus(at: devicePoint, viewPoint: viewPoint)
-                },
-                onVideoRotationAngleChanged: { angle in
-                    appState.previewResolvedRotationAngle(angle)
-                }
-            )
-            .frame(width: size.width, height: size.height)
+            // Stage 9B: 60 fps frame-driven Metal live viewfinder (single video-data output).
+            if LiveMetalViewfinderView.isSupported {
+                LiveMetalViewfinderView(
+                    broker: appState.camera.frameBroker,
+                    configuration: appState.livePreviewConfiguration,
+                    rotationSteps: appState.livePreviewRotationSteps,
+                    currentFocalLength35mm: appState.controlState.targetFocalLength35mm,
+                    onTapToFocusAtPoint: { devicePoint, viewPoint in
+                        appState.focus(at: devicePoint, viewPoint: viewPoint)
+                    },
+                    onPinchFocalLength: { focalLength in
+                        appState.setManualFocalLength(focalLength)
+                    },
+                    onRotationAngleResolved: { angle in
+                        appState.previewResolvedRotationAngle(angle)
+                    }
+                )
+                .frame(width: size.width, height: size.height)
+            } else {
+                PreviewViewRepresentable(
+                    session: appState.camera.preview.session,
+                    geometry: appState.geometry,
+                    currentZoomFactor: appState.telemetry.zoomFactor,
+                    videoRotationAngle: appState.videoRotationAngle,
+                    onTapToFocus: { devicePoint in
+                        appState.focus(at: devicePoint)
+                    },
+                    onPinchFocalLength: { focalLength in
+                        appState.setManualFocalLength(focalLength)
+                    },
+                    onTapToFocusAtPoint: { devicePoint, viewPoint in
+                        appState.focus(at: devicePoint, viewPoint: viewPoint)
+                    },
+                    onVideoRotationAngleChanged: { angle in
+                        appState.previewResolvedRotationAngle(angle)
+                    }
+                )
+                .frame(width: size.width, height: size.height)
+            }
         } else if appState.isCameraStarting {
             ViewfinderWarmupView()
                 .frame(width: size.width, height: size.height)

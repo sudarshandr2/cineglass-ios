@@ -1,0 +1,143 @@
+{
+  "id": "zeiss_biogon_35_f28",
+  "displayName": "Carl Zeiss Oberkochen CARL ZEISS BIOGON 35mm f/2.8 (post-war Contax)",
+  "engravingLabel": "CARL ZEISS BIOGON 35mm f/2.8 (pos…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 35.0,
+  "physicalMinAperture": 2.8,
+  "equivalentFocalLength35mm": 34.75,
+  "equivalentMinAperture": 2.8,
+  "maxAperture": 22.0,
+  "defaultAperture": 2.8,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 8,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.23,
+    "lateralCACornerPx": 2.26,
+    "frontBaffleClip": 0.576,
+    "rearBaffleClip": 0.486,
+    "sphericalAberration": 0.293,
+    "comaStrength": 0.138,
+    "astigmatismRatio": 1.123
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.556,
+    "mechanicalVignetteK1": 0.266,
+    "mechanicalVignetteK2": 0.184,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.118,
+    "veilingGlareStreak": 0.028,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 56,
+    "anamorphicOval": 1.0,
+    "fringing": 26,
+    "vignette": 52,
+    "flare": 30
+  },
+  "prescription": {
+    "patentId": "JP S30-4837 B Sole example",
+    "provenance": "CARL ZEISS BIOGON 35mm f/2.8 (post-war Contax) - JP S30-4837 B Sole example; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/carl-zeiss-oberkochen/ZeissBiogon35mmf28ContaxOpton.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 34.75,
+    "designFNumber": 2.8,
+    "stopSurfaceIndex": 5,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 17.353,
+        "thicknessMM": 2.646,
+        "semiDiameterMM": 8.1,
+        "nd": 1.6177,
+        "vd": 55.1
+      },
+      {
+        "label": "2",
+        "radiusMM": 39.06,
+        "thicknessMM": 0.098,
+        "semiDiameterMM": 7.4
+      },
+      {
+        "label": "3",
+        "radiusMM": 10.304,
+        "thicknessMM": 3.9235,
+        "semiDiameterMM": 6.5,
+        "nd": 1.6645,
+        "vd": 35.9
+      },
+      {
+        "label": "4",
+        "radiusMM": -35.42,
+        "thicknessMM": 0.588,
+        "semiDiameterMM": 5.5,
+        "nd": 1.74,
+        "vd": 28.2
+      },
+      {
+        "label": "5",
+        "radiusMM": 7.9625,
+        "thicknessMM": 1.9404,
+        "semiDiameterMM": 4.75
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 0.2156,
+        "semiDiameterMM": 6.2054,
+        "isStop": true
+      },
+      {
+        "label": "6",
+        "radiusMM": -1471.75,
+        "thicknessMM": 0.833,
+        "semiDiameterMM": 4.7,
+        "nd": 1.4645,
+        "vd": 65.7
+      },
+      {
+        "label": "7",
+        "radiusMM": 11.8685,
+        "thicknessMM": 10.0485,
+        "semiDiameterMM": 4.6,
+        "nd": 1.6204,
+        "vd": 60.3
+      },
+      {
+        "label": "8",
+        "radiusMM": -16.0965,
+        "thicknessMM": 1.113,
+        "semiDiameterMM": 6.55
+      },
+      {
+        "label": "9",
+        "radiusMM": -11.55,
+        "thicknessMM": 2.401,
+        "semiDiameterMM": 6.65,
+        "nd": 1.6204,
+        "vd": 60.3
+      },
+      {
+        "label": "10",
+        "radiusMM": -8.729,
+        "thicknessMM": 1.715,
+        "semiDiameterMM": 7.1,
+        "nd": 1.4645,
+        "vd": 65.7
+      },
+      {
+        "label": "11",
+        "radiusMM": -46.865,
+        "thicknessMM": 15.7821,
+        "semiDiameterMM": 9.2
+      }
+    ]
+  }
+}

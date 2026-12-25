@@ -165,6 +165,14 @@ actor PSFBaker {
         if let cached = cache[key] {
             return cached
         }
+        // Stage 9B: route real patent glass to the 3D skew-ray baker (legacy 6 calibrated
+        // profiles keep the Stage 5 analytic chromatic pupil baker bit-for-bit).
+        if let prescription = lens.prescription, prescription.isValidForRayTracing,
+           let patentBaker = PatentRayTracePSFBaker.shared {
+            let baked = try await patentBaker.bake(for: lens, aperture: effectiveAperture)
+            cache[key] = baked.pair
+            return baked.pair
+        }
         let apertureFactor = try Float(SignedCoCMath.apertureFactor(lens: lens, aperture: aperture))
         let frontBake = try await bakeAtlasTexture(
             lens: lens,
@@ -214,6 +222,14 @@ actor PSFBaker {
         let effectiveAperture = aperture ?? lens.physicalMinAperture
         guard effectiveAperture.isFinite, effectiveAperture > 0 else {
             throw PSFBakerError.invalidAperture
+        }
+        if lens.prescription != nil, let patentBaker = PatentRayTracePSFBaker.shared {
+            return try await patentBaker.bakeCanonicalKernel(
+                for: lens,
+                sign: sign,
+                fieldHeight: fieldHeight,
+                aperture: effectiveAperture
+            )
         }
         let apertureFactor = try Float(SignedCoCMath.apertureFactor(lens: lens, aperture: aperture))
         let baked = try await bakeAtlasTexture(

@@ -1,0 +1,185 @@
+import MetalKit
+import SwiftUI
+import UIKit
+
+/// Stage 9B 60 fps frame-driven Metal live viewfinder (`MTKView`, zero-copy YCbCr textures).
+///
+/// Replaces `AVCaptureVideoPreviewLayer` for the in-engine live look: the `MTKView` is paused
+/// (`isPaused = true`, `enableSetNeedsDisplay = true`) and redrawn only when `LiveFrameBroker`
+/// yields a new `LiveFrameTextures` frame, so the GPU draws at camera cadence and idles otherwise.
+/// Tap-to-focus maps view coordinates through the active rotation + aspect crop to the raw sensor
+/// focus point; pinch adjusts the manual 35mm-equivalent focal length.
+struct LiveMetalViewfinderView: UIViewRepresentable {
+    let broker: LiveFrameBroker
+    let configuration: LivePreviewConfiguration
+    let rotationSteps: Int
+    /// Raw landscape sensor aspect ratio (4:3 on iPhone) for crop-aware tap-to-focus mapping.
+    var sensorLandscapeAspectRatio: Double = 4.0 / 3.0
+    let currentFocalLength35mm: Double
+    let onTapToFocusAtPoint: @MainActor (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void
+    let onPinchFocalLength: @MainActor (Double) -> Void
+    var onRotationAngleResolved: (@MainActor (CGFloat) -> Void)? = nil
+
+    /// `true` when Metal is available (every iPhone; also the iOS Simulator host GPU).
+    static var isSupported: Bool {
+        MTLCreateSystemDefaultDevice() != nil
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        view.colorPixelFormat = .bgra8Unorm
+        view.framebufferOnly = true
+        view.isPaused = true
+        view.enableSetNeedsDisplay = true
+        view.autoResizeDrawable = true
+        view.isOpaque = true
+        view.backgroundColor = UIColor(red: 0.035, green: 0.035, blue: 0.043, alpha: 1.0)
+        view.clearColor = MTLClearColor(red: 0.035, green: 0.035, blue: 0.043, alpha: 1.0)
+        view.isMultipleTouchEnabled = true
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        view.addGestureRecognizer(pinch)
+
+        context.coordinator.configure(view: view, broker: broker)
+        return view
+    }
+
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        context.coordinator.update(parent: self, view: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: MTKView, coordinator: Coordinator) {
+        coordinator.stop()
+        uiView.delegate = nil
+    }
+
+    /// MainActor-confined coordinator + `MTKViewDelegate` bridge.
+    @MainActor
+    final class Coordinator: NSObject, MTKViewDelegate {
+        var parent: LiveMetalViewfinderView
+        private var renderer: LivePreviewRenderer?
+        private weak var view: MTKView?
+        private var frameTask: Task<Void, Never>?
+        private var pinchStartFocalLength: Double?
+        private var lastReportedAngle: CGFloat = 0
+        private var didReportRotation = false
+
+        init(parent: LiveMetalViewfinderView) {
+            self.parent = parent
+        }
+
+        func configure(view: MTKView, broker: LiveFrameBroker) {
+            self.view = view
+            if renderer == nil {
+                renderer = try? LivePreviewRenderer()
+            }
+            renderer?.update(configuration: parent.configuration)
+            view.delegate = self
+            frameTask?.cancel()
+            frameTask = Task { @MainActor [weak self] in
+                for await frame in broker.frames() {
+                    guard !Task.isCancelled, let self else { return }
+                    self.renderer?.update(frame: frame)
+                    self.view?.draw()
+                }
+            }
+            resolveRotationIfNeeded(for: view)
+        }
+
+        func update(parent: LiveMetalViewfinderView, view: MTKView) {
+            self.parent = parent
+            self.view = view
+            renderer?.update(configuration: parent.configuration)
+            if view.delegate == nil {
+                view.delegate = self
+            }
+            resolveRotationIfNeeded(for: view)
+        }
+
+        func stop() {
+            frameTask?.cancel()
+            frameTask = nil
+            renderer = nil
+        }
+
+        // MARK: MTKViewDelegate (always invoked by MetalKit on the main thread)
+
+        nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            // The drawable follows the view bounds automatically (`autoResizeDrawable`).
+        }
+
+        nonisolated func draw(in view: MTKView) {
+            MainActor.assumeIsolated {
+                guard let renderer = self.renderer else { return }
+                _ = renderer.render(into: view)
+            }
+        }
+
+        // MARK: Gestures
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let location = gesture.location(in: view)
+            let viewNormalized = CGPoint(
+                x: min(max(location.x / view.bounds.width, 0), 1),
+                y: min(max(location.y / view.bounds.height, 0), 1)
+            )
+            let crop = AspectCropper.normalizedDisplayCrop(
+                workingLandscapeAspectRatio: parent.configuration.workingAspectRatio,
+                rotationSteps: parent.rotationSteps,
+                sensorLandscapeAspectRatio: parent.sensorLandscapeAspectRatio
+            )
+            let sensorPoint = AspectCropper.sensorNormalizedPoint(
+                fromViewNormalized: viewNormalized,
+                rotationSteps: parent.rotationSteps,
+                normalizedCrop: crop
+            )
+            parent.onTapToFocusAtPoint(sensorPoint, location)
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                pinchStartFocalLength = parent.currentFocalLength35mm
+            case .changed:
+                let start = pinchStartFocalLength ?? parent.currentFocalLength35mm
+                let proposed = start * Double(gesture.scale)
+                parent.onPinchFocalLength(FocalLengthMapper.clampFocalLength35mm(proposed))
+            case .ended, .cancelled, .failed:
+                pinchStartFocalLength = nil
+            default:
+                break
+            }
+        }
+
+        /// Resolves the window scene orientation once and reports the matching photo-output angle.
+        private func resolveRotationIfNeeded(for view: MTKView) {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let scene = scenes.first(where: { $0.activationState == .foregroundActive })
+                ?? view.window?.windowScene
+                ?? scenes.first
+            guard let scene else { return }
+            let orientation: CameraInterfaceOrientation
+            switch scene.interfaceOrientation {
+            case .portrait: orientation = .portrait
+            case .portraitUpsideDown: orientation = .portraitUpsideDown
+            case .landscapeLeft: orientation = .landscapeLeft
+            case .landscapeRight: orientation = .landscapeRight
+            default: orientation = .unknown
+            }
+            let angle = CameraVideoRotation.rotationAngle(for: orientation)
+            guard !didReportRotation || abs(angle - lastReportedAngle) > 0.5 else { return }
+            didReportRotation = true
+            lastReportedAngle = angle
+            parent.onRotationAngleResolved?(angle)
+        }
+    }
+}

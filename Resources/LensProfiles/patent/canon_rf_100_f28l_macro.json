@@ -1,0 +1,277 @@
+{
+  "id": "canon_rf_100_f28l_macro",
+  "displayName": "CANON RF 100mm f/2.8 L MACRO IS USM",
+  "engravingLabel": "CANON RF 100mm f/2.8 L MACRO IS U…",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 100.0,
+  "physicalMinAperture": 2.8,
+  "equivalentFocalLength35mm": 100.81,
+  "equivalentMinAperture": 2.8,
+  "maxAperture": 32.0,
+  "defaultAperture": 2.8,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.23,
+    "lateralCACornerPx": 2.15,
+    "frontBaffleClip": 0.528,
+    "rearBaffleClip": 0.441,
+    "sphericalAberration": 0.278,
+    "comaStrength": 0.096,
+    "astigmatismRatio": 1.114
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.508,
+    "mechanicalVignetteK1": 0.215,
+    "mechanicalVignetteK2": 0.152,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.113,
+    "veilingGlareStreak": 0.027,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 52,
+    "anamorphicOval": 1.0,
+    "fringing": 12,
+    "vignette": 36,
+    "flare": 28
+  },
+  "prescription": {
+    "patentId": "JP 2021-047297 A Example 1",
+    "provenance": "CANON RF 100mm f/2.8 L MACRO IS USM - JP 2021-047297 A Example 1; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/canon/CanonRF100f28.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 100.81,
+    "designFNumber": 2.92,
+    "stopSurfaceIndex": 14,
+    "focusMode": "floating",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": -94.26,
+        "thicknessMM": 1.74,
+        "semiDiameterMM": 18.295,
+        "nd": 1.83481,
+        "vd": 42.7
+      },
+      {
+        "label": "2",
+        "radiusMM": 40.575,
+        "thicknessMM": 7.43,
+        "semiDiameterMM": 18.12,
+        "nd": 1.76182,
+        "vd": 26.5
+      },
+      {
+        "label": "3",
+        "radiusMM": -137.454,
+        "thicknessMM": 0.2,
+        "semiDiameterMM": 18.12
+      },
+      {
+        "label": "4",
+        "radiusMM": 124.812,
+        "thicknessMM": 2.98,
+        "semiDiameterMM": 18.375,
+        "nd": 1.83481,
+        "vd": 42.7
+      },
+      {
+        "label": "5",
+        "radiusMM": -698.851,
+        "thicknessMM": 0.2,
+        "semiDiameterMM": 18.35
+      },
+      {
+        "label": "6",
+        "radiusMM": 57.156,
+        "thicknessMM": 6.6,
+        "semiDiameterMM": 18.165,
+        "nd": 1.48749,
+        "vd": 70.2
+      },
+      {
+        "label": "7",
+        "radiusMM": -88.275,
+        "thicknessMM": 0.69,
+        "semiDiameterMM": 17.9
+      },
+      {
+        "label": "8",
+        "radiusMM": -105.533,
+        "thicknessMM": 1.65,
+        "semiDiameterMM": 17.54,
+        "nd": 1.84666,
+        "vd": 23.8
+      },
+      {
+        "label": "9",
+        "radiusMM": 51.436,
+        "thicknessMM": 2.28,
+        "semiDiameterMM": 16.975
+      },
+      {
+        "label": "10",
+        "radiusMM": 74.803,
+        "thicknessMM": 1.62,
+        "semiDiameterMM": 18.0,
+        "nd": 2.001,
+        "vd": 29.1
+      },
+      {
+        "label": "11",
+        "radiusMM": 39.852,
+        "thicknessMM": 6.53,
+        "semiDiameterMM": 18.0,
+        "nd": 1.7725,
+        "vd": 49.6
+      },
+      {
+        "label": "12",
+        "radiusMM": -185.173,
+        "thicknessMM": 0.53,
+        "semiDiameterMM": 18.0
+      },
+      {
+        "label": "13",
+        "radiusMM": 56.56,
+        "thicknessMM": 4.3,
+        "semiDiameterMM": 16.65,
+        "nd": 1.72916,
+        "vd": 54.7
+      },
+      {
+        "label": "14",
+        "radiusMM": -409.038,
+        "thicknessMM": 2.55,
+        "semiDiameterMM": 16.395
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 3.1,
+        "semiDiameterMM": 17.262,
+        "isStop": true
+      },
+      {
+        "label": "16",
+        "radiusMM": 312.322,
+        "thicknessMM": 1.37,
+        "semiDiameterMM": 14.215,
+        "nd": 1.734,
+        "vd": 51.5
+      },
+      {
+        "label": "17",
+        "radiusMM": 39.579,
+        "thicknessMM": 3.71,
+        "semiDiameterMM": 13.25
+      },
+      {
+        "label": "18",
+        "radiusMM": -83.866,
+        "thicknessMM": 1.23,
+        "semiDiameterMM": 13.25,
+        "nd": 1.7725,
+        "vd": 49.6
+      },
+      {
+        "label": "19",
+        "radiusMM": 44.224,
+        "thicknessMM": 2.95,
+        "semiDiameterMM": 13.51,
+        "nd": 1.94595,
+        "vd": 18.0
+      },
+      {
+        "label": "20",
+        "radiusMM": 176.627,
+        "thicknessMM": 27.41,
+        "semiDiameterMM": 13.485
+      },
+      {
+        "label": "21",
+        "radiusMM": 0.0,
+        "thicknessMM": 4.0,
+        "semiDiameterMM": 15.55,
+        "nd": 1.76385,
+        "vd": 48.5
+      },
+      {
+        "label": "22",
+        "radiusMM": -44.068,
+        "thicknessMM": 0.2,
+        "semiDiameterMM": 15.55
+      },
+      {
+        "label": "23",
+        "radiusMM": 96.46,
+        "thicknessMM": 6.22,
+        "semiDiameterMM": 14.565,
+        "nd": 1.72916,
+        "vd": 54.7
+      },
+      {
+        "label": "24",
+        "radiusMM": -37.249,
+        "thicknessMM": 1.37,
+        "semiDiameterMM": 14.46,
+        "nd": 2.00069,
+        "vd": 25.5
+      },
+      {
+        "label": "25",
+        "radiusMM": -102.953,
+        "thicknessMM": 4.17,
+        "semiDiameterMM": 14.52
+      },
+      {
+        "label": "26",
+        "radiusMM": -51.432,
+        "thicknessMM": 1.21,
+        "semiDiameterMM": 14.17,
+        "nd": 1.83481,
+        "vd": 42.7
+      },
+      {
+        "label": "27",
+        "radiusMM": 224.397,
+        "thicknessMM": 19.35,
+        "semiDiameterMM": 14.43
+      },
+      {
+        "label": "28",
+        "radiusMM": -76.056,
+        "thicknessMM": 3.76,
+        "semiDiameterMM": 17.605,
+        "nd": 1.6727,
+        "vd": 32.1
+      },
+      {
+        "label": "29",
+        "radiusMM": -37.684,
+        "thicknessMM": 26.63,
+        "semiDiameterMM": 17.88
+      },
+      {
+        "label": "30",
+        "radiusMM": -53.234,
+        "thicknessMM": 1.73,
+        "semiDiameterMM": 17.815,
+        "nd": 1.58913,
+        "vd": 61.1
+      },
+      {
+        "label": "31",
+        "radiusMM": 291.242,
+        "thicknessMM": 14.66,
+        "semiDiameterMM": 18.505
+      }
+    ]
+  }
+}

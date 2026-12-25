@@ -228,6 +228,12 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
     /// backward compatibility with earlier profile JSONs and legacy memberwise construction).
     var psfShape: PSFShapeParameters? = nil
     let finishing: Finishing
+    /// Stage 9B patent glass prescription (Surface & Stop schema 2). Present on the 20 patent
+    /// lens JSONs; `nil` on the 6 legacy calibrated lenses (which keep the Stage 5 analytic baker).
+    var prescription: OpticalPrescription? = nil
+    /// Stage 9B lens character controls (`character`, `anamorphicOval`, `fringing`, `vignette`,
+    /// `flare`); optional so legacy profiles decode unchanged.
+    var characterOverrides: LensCharacterOverrides? = nil
 
     /// Compact barrel marking for the lens dial: the engraving without its `mm` focal token
     /// and aperture suffix, e.g. `"HC 80"`, `"Q 28"`, `"Q3 43"`, `"Batis 85"`.
@@ -276,21 +282,84 @@ enum LensProfileLoader {
         "hc_150_f32"
     ]
 
+    /// Stage 9B: the 20 Surface & Stop patent lens profiles in `Resources/LensProfiles/`
+    /// (12mm -> 200mm). Loaded through `loadPatentProfiles` / `loadAllCatalog`; `loadAll` keeps
+    /// returning the original 6 calibrated lenses so every Stage 1-9A.2 test stays green.
+    static let patentProfileFileNames: [String] = [
+        "laowa_12_f28_zerod",
+        "zeiss_biogon_21_f45",
+        "leica_summilux_28_f17_patent",
+        "nikon_afs_28_f14e",
+        "nikon_w_nikkor_35_f18",
+        "zeiss_biogon_35_f28",
+        "voigtlander_nokton_35_f12",
+        "fujinon_gw690_90_f35",
+        "schneider_supersymmar_110_f56",
+        "leica_elcan_50_f2",
+        "zeiss_planar_50_f14",
+        "nikon_nikkor_50_f14",
+        "canon_rf_50_f12l",
+        "nikon_z_58_f095_noct",
+        "nikon_af_85_f14d",
+        "fujinon_85_f4_sf",
+        "cooke_100_f15",
+        "canon_rf_100_f28l_macro",
+        "canon_rf_135_f18l",
+        "vivitar_s1_200_f3"
+    ]
+
     /// Loads, decodes, and deterministically sorts every bundled lens profile.
     ///
     /// `project.yml` copies `Resources/LensProfiles/*.json` into the app bundle root, so the
     /// loader looks there first and falls back to a `LensProfiles/` folder reference.
     static func loadAll(from bundle: Bundle = .main) -> [LensProfile] {
-        let decoder = JSONDecoder()
-        let profiles: [LensProfile] = profileFileNames.compactMap { fileName in
-            guard let url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: "LensProfiles")
-                ?? bundle.url(forResource: fileName, withExtension: "json") else {
-                return nil
+        sorted(decodeProfiles(named: profileFileNames, subdirectories: ["LensProfiles", nil], from: bundle))
+    }
+
+    /// Loads the 20 Stage 9B patent-prescription lenses from the same bundle
+    /// (`Resources/LensProfiles/patent/` -> flat bundle root after XcodeGen resource copy).
+    static func loadPatentProfiles(from bundle: Bundle = .main) -> [LensProfile] {
+        sorted(decodeProfiles(
+            named: patentProfileFileNames,
+            subdirectories: ["LensProfiles/patent", "patent", "LensProfiles", nil],
+            from: bundle
+        ))
+    }
+
+    /// Full path of a bundled lens profile JSON for a given file name (catalog-aware).
+    static func profileURL(named fileName: String, from bundle: Bundle = .main) -> URL? {
+        let isLegacy = profileFileNames.contains(fileName)
+        let subdirectories: [String?] = isLegacy
+            ? ["LensProfiles", nil]
+            : ["LensProfiles/patent", "patent", "LensProfiles", nil]
+        for subdirectory in subdirectories {
+            if let url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: subdirectory) {
+                return url
             }
-            guard let data = try? Data(contentsOf: url) else { return nil }
+        }
+        return nil
+    }
+
+    /// Complete 26-lens catalog: the 6 calibrated legacy lenses + the 20 patent lenses.
+    static func loadAllCatalog(from bundle: Bundle = .main) -> [LensProfile] {
+        sorted(loadAll(from: bundle) + loadPatentProfiles(from: bundle))
+    }
+
+    private static func decodeProfiles(
+        named fileNames: [String],
+        subdirectories: [String?],
+        from bundle: Bundle
+    ) -> [LensProfile] {
+        let decoder = JSONDecoder()
+        return fileNames.compactMap { fileName in
+            var url: URL?
+            for subdirectory in subdirectories {
+                url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: subdirectory)
+                if url != nil { break }
+            }
+            guard let url, let data = try? Data(contentsOf: url) else { return nil }
             return try? decoder.decode(LensProfile.self, from: data)
         }
-        return sorted(profiles)
     }
 
     /// Deterministic fallback order: 35mm-equivalent focal length ascending, then `id`.

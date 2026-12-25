@@ -1,0 +1,119 @@
+{
+  "id": "leica_elcan_50_f2",
+  "displayName": "LEICA ELCAN 50mm f/2",
+  "engravingLabel": "LEICA ELCAN 50mm f/2",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 50.0,
+  "physicalMinAperture": 2.0,
+  "equivalentFocalLength35mm": 50.0,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 22.0,
+  "defaultAperture": 2.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.173,
+    "lateralCACornerPx": 2.26,
+    "frontBaffleClip": 0.54,
+    "rearBaffleClip": 0.452,
+    "sphericalAberration": 0.293,
+    "comaStrength": 0.12,
+    "astigmatismRatio": 1.123
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.52,
+    "mechanicalVignetteK1": 0.228,
+    "mechanicalVignetteK2": 0.16,
+    "glassTintRGB": [
+      0.992,
+      1.0,
+      1.012
+    ],
+    "veilingGlareStrength": 0.118,
+    "veilingGlareStreak": 0.028,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 56,
+    "anamorphicOval": 1.0,
+    "fringing": 20,
+    "vignette": 40,
+    "flare": 30
+  },
+  "prescription": {
+    "patentId": "US 3,649,104 Example 3",
+    "provenance": "LEICA ELCAN 50mm f/2 - US 3,649,104 Example 3; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/leica/LeicaElcan50mmf2.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 50.0,
+    "designFNumber": 2.0,
+    "stopSurfaceIndex": 6,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 18.941,
+        "thicknessMM": 5.1888,
+        "semiDiameterMM": 13.0,
+        "nd": 1.694,
+        "vd": 54.5
+      },
+      {
+        "label": "2",
+        "radiusMM": 95.1681,
+        "thicknessMM": 0.0961,
+        "semiDiameterMM": 12.5
+      },
+      {
+        "label": "3",
+        "radiusMM": 16.06985,
+        "thicknessMM": 2.97875,
+        "semiDiameterMM": 11.0,
+        "nd": 1.6734,
+        "vd": 46.8
+      },
+      {
+        "label": "4",
+        "radiusMM": 24.9725,
+        "thicknessMM": 1.6335,
+        "semiDiameterMM": 10.0
+      },
+      {
+        "label": "5",
+        "radiusMM": 100.24065,
+        "thicknessMM": 0.7687,
+        "semiDiameterMM": 9.8,
+        "nd": 1.7471,
+        "vd": 27.4
+      },
+      {
+        "label": "6",
+        "radiusMM": 11.7132,
+        "thicknessMM": 6.0,
+        "semiDiameterMM": 9.8
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 4.9541,
+        "semiDiameterMM": 12.5,
+        "isStop": true
+      },
+      {
+        "label": "7",
+        "radiusMM": 47.6244,
+        "thicknessMM": 5.7653,
+        "semiDiameterMM": 12.5,
+        "nd": 1.7546,
+        "vd": 34.7
+      },
+      {
+        "label": "8",
+        "radiusMM": -212.1935,
+        "thicknessMM": 25.255,
+        "semiDiameterMM": 12.5
+      }
+    ]
+  }
+}

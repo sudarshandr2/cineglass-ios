@@ -1,0 +1,212 @@
+{
+  "schemaVersion": "2.0",
+  "id": "fuji_provia_100f",
+  "displayName": "Fuji Provia 100F",
+  "shortBadge": "Provia 100F",
+  "description": "Balanced E-6 colour reversal slide: direct positive dye image, zero orange mask, faithful neutral colour.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.76,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.96,
+    "strength": 0.05,
+    "radiusFraction": 0.006,
+    "tintRGB": [
+      1.0,
+      0.4,
+      0.12
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.72,
+      0.72,
+      0.72
+    ],
+    "dMinRGB": [
+      0.08,
+      0.09,
+      0.1
+    ],
+    "dMaxRGB": [
+      2.92,
+      3.0,
+      3.08
+    ],
+    "layerSpeedLogE": [
+      -0.004,
+      0.0,
+      0.006
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.1,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.004,
+      0.0041,
+      0.0045
+    ],
+    "clumpSigmaPx": 0.65,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "fuji3513",
+    "name": "Fuji 3513",
+    "gammaRGB": [
+      2.28,
+      2.48,
+      2.4
+    ],
+    "dMinRGB": [
+      0.062,
+      0.048,
+      0.05
+    ],
+    "dMaxRGB": [
+      2.5,
+      2.4,
+      2.46
+    ],
+    "midDensityRGB": [
+      1.23,
+      1.168,
+      1.205
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "highlightDesatStart": 0.58,
+    "highlightDesatStrength": 0.32,
+    "saturation": 1.04
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.0,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Provia 100F",
+  "brand": "Fujifilm",
+  "processType": "e6Slide",
+  "category": "slide",
+  "isoRating": 100.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Balanced E-6 slide with faithful colour and fine grain.",
+  "tags": [
+    "slide",
+    "e6",
+    "reversal",
+    "landscape",
+    "neutral",
+    "vivid",
+    "fujifilm",
+    "fuji"
+  ],
+  "canisterPalette": [
+    "#2E5E8C",
+    "#F5F5F7",
+    "#7FB2E5"
+  ],
+  "structuralMTFSigma": 0.44
+}

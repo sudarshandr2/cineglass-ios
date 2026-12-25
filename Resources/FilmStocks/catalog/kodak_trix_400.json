@@ -1,0 +1,213 @@
+{
+  "schemaVersion": "2.0",
+  "id": "kodak_trix_400",
+  "displayName": "Kodak Tri-X 400",
+  "shortBadge": "Tri-X 400",
+  "description": "Iconic panchromatic B&W negative: punchy contrast, forgiving exposure, unmistakable clumpy grain and silver paper tone.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.72,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.95,
+    "strength": 0.05,
+    "radiusFraction": 0.006,
+    "tintRGB": [
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.62,
+      0.62,
+      0.62
+    ],
+    "dMinRGB": [
+      0.12,
+      0.12,
+      0.12
+    ],
+    "dMaxRGB": [
+      2.62,
+      2.62,
+      2.62
+    ],
+    "layerSpeedLogE": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.08,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.013,
+      0.013,
+      0.013
+    ],
+    "clumpSigmaPx": 1.25,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "kodak2383",
+    "name": "Kodak 2383",
+    "gammaRGB": [
+      2.35,
+      2.3,
+      2.42
+    ],
+    "dMinRGB": [
+      0.055,
+      0.06,
+      0.07
+    ],
+    "dMaxRGB": [
+      2.52,
+      2.48,
+      2.56
+    ],
+    "midDensityRGB": [
+      1.2,
+      1.19,
+      1.215
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "highlightDesatStart": 0.5,
+    "highlightDesatStrength": 0.45,
+    "saturation": 0.0
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.06,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Tri-X 400",
+  "brand": "Kodak",
+  "processType": "blackAndWhite",
+  "category": "blackAndWhite",
+  "isoRating": 400.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Iconic gritty panchromatic B&W with clumpy grain.",
+  "tags": [
+    "black-and-white",
+    "bw",
+    "street",
+    "documentary",
+    "grain",
+    "push",
+    "kodak",
+    "negative"
+  ],
+  "canisterPalette": [
+    "#1C1C1E",
+    "#F5F5F7",
+    "#8E8E93"
+  ],
+  "structuralMTFSigma": 1.25,
+  "monochrome": true
+}

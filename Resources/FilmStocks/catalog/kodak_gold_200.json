@@ -1,0 +1,224 @@
+{
+  "schemaVersion": "2.0",
+  "id": "kodak_gold_200",
+  "displayName": "Kodak Gold 200",
+  "shortBadge": "Gold 200",
+  "description": "Sunny consumer negative: golden highlights, saturated blues, nostalgic warm print on 2383.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.72,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.93,
+    "strength": 0.13,
+    "radiusFraction": 0.008,
+    "tintRGB": [
+      1.0,
+      0.38,
+      0.1
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.6,
+      0.6,
+      0.6
+    ],
+    "dMinRGB": [
+      0.15,
+      0.15,
+      0.18
+    ],
+    "dMaxRGB": [
+      2.5,
+      2.54,
+      2.58
+    ],
+    "layerSpeedLogE": [
+      -0.014,
+      0.0,
+      0.016
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.12,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.006,
+      0.0062,
+      0.0068
+    ],
+    "clumpSigmaPx": 0.78,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "kodak2383",
+    "name": "Kodak 2383",
+    "gammaRGB": [
+      2.35,
+      2.3,
+      2.42
+    ],
+    "dMinRGB": [
+      0.055,
+      0.06,
+      0.07
+    ],
+    "dMaxRGB": [
+      2.52,
+      2.48,
+      2.56
+    ],
+    "midDensityRGB": [
+      1.2,
+      1.19,
+      1.215
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.03,
+        0.0,
+        -0.01
+      ],
+      [
+        0.005,
+        1.0,
+        -0.005
+      ],
+      [
+        -0.01,
+        0.0,
+        0.98
+      ]
+    ],
+    "highlightDesatStart": 0.5,
+    "highlightDesatStrength": 0.44,
+    "saturation": 1.05
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.0,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Gold 200",
+  "brand": "Kodak",
+  "processType": "colorNegative",
+  "category": "colorNegative",
+  "isoRating": 200.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Golden-hour consumer negative with nostalgic warmth.",
+  "tags": [
+    "warm",
+    "sunny",
+    "consumer",
+    "nostalgic",
+    "daylight",
+    "kodak",
+    "negative"
+  ],
+  "canisterPalette": [
+    "#E0B23C",
+    "#2B2620",
+    "#FFE08A"
+  ],
+  "structuralMTFSigma": 0.58,
+  "orangeMask": {
+    "dMask0RGB": [
+      0.2,
+      0.46,
+      0.78
+    ],
+    "kappa": 0.55,
+    "dBaseRGB": [
+      0.05,
+      0.08,
+      0.14
+    ]
+  }
+}

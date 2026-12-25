@@ -39,7 +39,10 @@ final class DarkroomState {
     // MARK: - Dependencies
 
     let lenses: [LensProfile]
+    /// Legacy 4-stock Film V2 roster (kept intact for Stage 4 parity + existing tests).
     let filmStocks: [FilmStockProfile]
+    /// Stage 9B complete 23-stock calibrated catalog (4 legacy + 19 new) used for discovery.
+    let filmCatalog: [FilmStockProfile]
     let sessionStore: DarkroomSessionStore
     let presetStore: PresetStore
     let photoSaver: PhotoKitSaver
@@ -100,6 +103,15 @@ final class DarkroomState {
     var grainEnabled = true
     var negativeFadeEnabled = false
     var printFadeEnabled = false
+    /// Stage 9B working aspect crop (`.native` = full uncropped sensor frame).
+    var selectedAspectRatio: AspectRatioOption = .native
+    /// Orientation assumed when resolving the orientation-aware export crop.
+    var exportOrientation: CameraInterfaceOrientation = .portrait
+
+    /// Persisted Stage 9B non-destructive Chromagraph sidecar for the open session.
+    var activeFilmEditSidecar: FilmEditSidecar? {
+        activeRecord?.filmEditSidecar
+    }
 
     // MARK: - Preview / export state
 
@@ -145,6 +157,7 @@ final class DarkroomState {
     init(
         lenses: [LensProfile]? = nil,
         filmStocks: [FilmStockProfile]? = nil,
+        filmCatalog: [FilmStockProfile]? = nil,
         sessionStore: DarkroomSessionStore = .shared,
         presetStore: PresetStore = .shared,
         photoSaver: PhotoKitSaver = .shared,
@@ -156,6 +169,7 @@ final class DarkroomState {
         let loadedStocks = filmStocks ?? FilmStockLoader.loadAll(from: .main)
         self.lenses = loadedLenses
         self.filmStocks = loadedStocks
+        self.filmCatalog = filmCatalog ?? FilmStockLoader.loadCatalog(from: .main)
         self.sessionStore = sessionStore
         self.presetStore = presetStore
         self.photoSaver = photoSaver
@@ -185,7 +199,9 @@ final class DarkroomState {
     }
 
     var selectedFilmStock: FilmStockProfile? {
-        filmStocks.first { $0.id == selectedFilmStockId } ?? filmStocks.first
+        filmCatalog.first { $0.id == selectedFilmStockId }
+            ?? filmStocks.first { $0.id == selectedFilmStockId }
+            ?? filmStocks.first
     }
 
     var hasActiveSession: Bool { activeSessionId != nil }
@@ -195,7 +211,20 @@ final class DarkroomState {
     }
 
     var canExport: Bool {
-        hasActiveSession && !isExporting && !isOpeningSession && coordinator != nil
+        hasActiveSession && !isExporting && !isOpeningSession
+            && (coordinator != nil || activeRecord?.filmEditSidecar != nil)
+    }
+
+    /// Persists a non-destructive Chromagraph sidecar update for the open session.
+    func updateFilmEditSidecar(_ sidecar: FilmEditSidecar?) async {
+        guard let sessionId = activeSessionId else { return }
+        do {
+            let updated = try await sessionStore.storeFilmEditSidecar(id: sessionId, sidecar: sidecar)
+            guard sessionId == activeSessionId else { return }
+            activeRecord = updated
+        } catch {
+            noticeMessage = "Couldn't save Chromagraph edits."
+        }
     }
 
     var displayedRenderedImage: UIImage? { renderedImage ?? sourcePreviewImage }
@@ -336,6 +365,7 @@ final class DarkroomState {
         resolvedFocusDistanceMeters = nil
         lastPersistedSignature = nil
         lastPersistedSessionId = nil
+        selectedAspectRatio = .native
     }
 
     private func applyLoadedSession(_ loaded: LoadedDarkroomSession) {
@@ -786,6 +816,13 @@ final class DarkroomState {
     /// full lens + film EXIF metadata, and saves directly to Photos via `PhotoKitSaver`.
     func exportToPhotos() async {
         guard !isExporting else { return }
+        // Stage 9B: when the open DNG session carries a Chromagraph `FilmEditSidecar`, export
+        // through the scene-linear decoder + Chromagraph film graph (Display P3 10-bit HEIC).
+        if activeSourceFormat == .dng, activeRecord?.filmEditSidecar != nil {
+            exportGeneration += 1
+            await exportChromagraphSidecar(generation: exportGeneration)
+            return
+        }
         guard let coordinator else {
             exportErrorMessage = MasterRenderError.metalUnavailable.errorDescription
             return
@@ -843,8 +880,11 @@ final class DarkroomState {
             guard let encoded = result.encodedData else {
                 throw MasterRenderError.encodingFailed
             }
+            // Stage 9B working aspect crop: reframes the exported HEIF/JPEG while the full
+            // uncropped RAW DNG stays in DarkroomSessionStore.
+            let exportData = try croppedMasterExportData(result: result, lens: lens, stock: stock)
             exportProgress = .savingPhase
-            try await photoSaver.save(encodedData: encoded)
+            try await photoSaver.save(encodedData: exportData)
             guard generation == exportGeneration else { return }
             lastExportMilliseconds = result.totalMilliseconds
             lastExportPixelWidth = result.width
@@ -875,6 +915,121 @@ final class DarkroomState {
             }
             self.exportProgress = .filmPhase
         }
+    }
+
+    // MARK: - Stage 9B Chromagraph sidecar export & working aspect crop
+
+    /// Exports the open DNG session through the non-destructive Chromagraph film graph:
+    /// untouched `raw.dng` -> `SceneLinearDecoder` (ACEScg scene-linear) -> `FilmPipelineEngine`
+    /// -> optional working aspect crop -> Display P3 10-bit HEIC/JPEG with rewritten EXIF.
+    private func exportChromagraphSidecar(generation: Int) async {
+        guard let sessionId = activeSessionId,
+              let record = activeRecord,
+              let sidecar = record.filmEditSidecar,
+              let dngData = activeSourceData, !dngData.isEmpty,
+              let lens = selectedLens,
+              let stock = selectedFilmStock,
+              let exporter = ChromagraphExporter.shared else {
+            exportErrorMessage = ChromagraphExporterError.engineUnavailable.errorDescription
+            return
+        }
+        isExporting = true
+        exportErrorMessage = nil
+        exportSuccessMessage = nil
+        exportPhaseTask?.cancel()
+        exportProgress = RenderProgressState(
+            phase: .film,
+            stage: 1,
+            total: 1,
+            label: "Chromagraph Scene-Linear Develop → Display P3"
+        )
+        haptics.play(.shutterPress)
+        defer {
+            if generation == exportGeneration {
+                isExporting = false
+                exportProgress = nil
+            }
+        }
+        do {
+            let metadata = resolvedMetadata(lens: lens)
+            let tag = FilmExifTag(
+                lensId: lens.id,
+                filmStockId: stock.id,
+                printStock: stock.printStock.name,
+                printerLightsRGB: [25, 25, 25],
+                pipeline: "Chromagraph"
+            )
+            let crop = AspectCropRequest(
+                option: selectedAspectRatio,
+                lensNativeGuide: lens.aspectRatioGuide,
+                orientation: exportOrientation
+            )
+            let result = try await exporter.export(
+                dngData: dngData,
+                label: "\(sessionId.uuidString).dng",
+                sidecar: sidecar,
+                metadata: metadata,
+                filmTag: tag,
+                lutCubeText: nil,
+                maxLongEdge: nil,
+                crop: crop
+            )
+            guard generation == exportGeneration else { return }
+            exportProgress = .savingPhase
+            try await photoSaver.save(encodedData: result.encodedData)
+            guard generation == exportGeneration else { return }
+            lastExportMilliseconds = result.renderMilliseconds
+            lastExportPixelWidth = result.width
+            lastExportPixelHeight = result.height
+            let megapixels = Double(result.width * result.height) / 1_000_000.0
+            let megapixelText = megapixels.formatted(.number.precision(.fractionLength(1)).grouping(.never))
+            exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · Display P3 · \(Int(result.renderMilliseconds.rounded())) ms"
+            haptics.play(.lensDetent)
+        } catch let error as PhotoKitSaveError {
+            guard generation == exportGeneration else { return }
+            exportErrorMessage = error.errorDescription ?? "Couldn't save to Photos."
+        } catch {
+            guard generation == exportGeneration else { return }
+            exportErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    /// Applies the working aspect-ratio crop to a full-cinema export when a non-native crop is
+    /// selected and the rendered image is already upright for `exportOrientation`.
+    private func croppedMasterExportData(
+        result: MasterRenderResult,
+        lens: LensProfile,
+        stock: FilmStockProfile
+    ) throws -> Data {
+        guard selectedAspectRatio != .native, let original = result.encodedData else {
+            return result.encodedData ?? Data()
+        }
+        let width = result.width
+        let height = result.height
+        let oriented = AspectCropper.orientedDimensions(width: width, height: height, orientation: exportOrientation)
+        let geometry = AspectCropper.cropGeometry(
+            pixelWidth: width,
+            pixelHeight: height,
+            option: selectedAspectRatio,
+            lensNativeGuide: lens.aspectRatioGuide,
+            orientation: exportOrientation
+        )
+        let rect = geometry.rect
+        // Only crop directly when the render buffer already matches the upright orientation.
+        guard oriented.width == width, oriented.height == height,
+              rect.width < CGFloat(width) || rect.height < CGFloat(height),
+              let cropped = result.cgImage.cropping(to: rect) else {
+            return original
+        }
+        let tag = FilmExifTag(
+            lensId: lens.id,
+            filmStockId: stock.id,
+            printStock: stock.printStock.name,
+            printerLightsRGB: [25, 25, 25],
+            pipeline: "Optical23+FilmV2"
+        )
+        let metadata = resolvedMetadata(lens: lens)
+        return try PhotoKitSaver.encodeImageWithMetadata(cropped, metadata: metadata, filmTag: tag)
     }
 
     // MARK: - Request building

@@ -1,0 +1,225 @@
+{
+  "schemaVersion": "2.0",
+  "id": "fuji_pro_400h",
+  "displayName": "Fuji Pro 400H",
+  "shortBadge": "Pro 400H",
+  "description": "Airy pastel portrait negative: mint-cyan shadows, soft blush highlights and mellow grain on Fuji 3513.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.72,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.93,
+    "strength": 0.13,
+    "radiusFraction": 0.008,
+    "tintRGB": [
+      1.0,
+      0.38,
+      0.1
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.59,
+      0.59,
+      0.6
+    ],
+    "dMinRGB": [
+      0.16,
+      0.15,
+      0.19
+    ],
+    "dMaxRGB": [
+      2.46,
+      2.52,
+      2.58
+    ],
+    "layerSpeedLogE": [
+      -0.01,
+      0.0,
+      0.012
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.11,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.007,
+      0.0072,
+      0.0078
+    ],
+    "clumpSigmaPx": 0.82,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "fuji3513",
+    "name": "Fuji 3513",
+    "gammaRGB": [
+      2.28,
+      2.48,
+      2.4
+    ],
+    "dMinRGB": [
+      0.062,
+      0.048,
+      0.05
+    ],
+    "dMaxRGB": [
+      2.5,
+      2.4,
+      2.46
+    ],
+    "midDensityRGB": [
+      1.23,
+      1.168,
+      1.205
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        0.985,
+        0.005,
+        0.0
+      ],
+      [
+        -0.008,
+        1.015,
+        0.0
+      ],
+      [
+        0.0,
+        0.012,
+        1.005
+      ]
+    ],
+    "highlightDesatStart": 0.54,
+    "highlightDesatStrength": 0.38,
+    "saturation": 0.94
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 0.99,
+    "printSaturation": 1.0
+  },
+  "shortCode": "Pro 400H",
+  "brand": "Fujifilm",
+  "processType": "colorNegative",
+  "category": "colorNegative",
+  "isoRating": 400.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Airy pastel portrait negative with mint-cyan shadows.",
+  "tags": [
+    "portrait",
+    "wedding",
+    "pastel",
+    "daylight",
+    "fujifilm",
+    "negative",
+    "fuji",
+    "skin-tone"
+  ],
+  "canisterPalette": [
+    "#8FC1B5",
+    "#22262A",
+    "#F6E3D7"
+  ],
+  "structuralMTFSigma": 0.7,
+  "orangeMask": {
+    "dMask0RGB": [
+      0.17,
+      0.42,
+      0.72
+    ],
+    "kappa": 0.48,
+    "dBaseRGB": [
+      0.04,
+      0.07,
+      0.12
+    ]
+  }
+}

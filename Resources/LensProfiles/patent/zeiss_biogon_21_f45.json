@@ -1,0 +1,157 @@
+{
+  "id": "zeiss_biogon_21_f45",
+  "displayName": "Carl Zeiss Oberkochen CARL ZEISS BIOGON 21mm f/4.5",
+  "engravingLabel": "CARL ZEISS BIOGON 21mm f/4.5",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 21.0,
+  "physicalMinAperture": 4.5,
+  "equivalentFocalLength35mm": 21.0,
+  "equivalentMinAperture": 4.5,
+  "maxAperture": 22.0,
+  "defaultAperture": 4.5,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.348,
+    "lateralCACornerPx": 2.31,
+    "frontBaffleClip": 0.606,
+    "rearBaffleClip": 0.514,
+    "sphericalAberration": 0.3,
+    "comaStrength": 0.162,
+    "astigmatismRatio": 1.128
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.586,
+    "mechanicalVignetteK1": 0.298,
+    "mechanicalVignetteK2": 0.204,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.128,
+    "veilingGlareStreak": 0.03,
+    "distortionK1": -0.012,
+    "distortionK2": 0.004
+  },
+  "characterOverrides": {
+    "character": 58,
+    "anamorphicOval": 1.0,
+    "fringing": 34,
+    "vignette": 62,
+    "flare": 34
+  },
+  "prescription": {
+    "patentId": "US 2,721,499 Example 2",
+    "provenance": "CARL ZEISS BIOGON 21mm f/4.5 - US 2,721,499 Example 2; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/carl-zeiss-oberkochen/ZeissBiogon21mmf45.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 21.0,
+    "designFNumber": 4.5,
+    "stopSurfaceIndex": 7,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 22.9194,
+        "thicknessMM": 0.777,
+        "semiDiameterMM": 11.9,
+        "nd": 1.5038,
+        "vd": 66.7
+      },
+      {
+        "label": "2",
+        "radiusMM": 11.0523,
+        "thicknessMM": 2.772,
+        "semiDiameterMM": 8.5
+      },
+      {
+        "label": "3",
+        "radiusMM": 23.1525,
+        "thicknessMM": 0.777,
+        "semiDiameterMM": 10.5,
+        "nd": 1.48697,
+        "vd": 70.3
+      },
+      {
+        "label": "4",
+        "radiusMM": 10.6512,
+        "thicknessMM": 7.35,
+        "semiDiameterMM": 7.35
+      },
+      {
+        "label": "5",
+        "radiusMM": 11.8104,
+        "thicknessMM": 6.153,
+        "semiDiameterMM": 6.0,
+        "nd": 1.7205,
+        "vd": 50.3
+      },
+      {
+        "label": "6",
+        "radiusMM": 5.3277,
+        "thicknessMM": 2.793,
+        "semiDiameterMM": 4.41,
+        "nd": 1.60739,
+        "vd": 59.5
+      },
+      {
+        "label": "7",
+        "radiusMM": -40.9332,
+        "thicknessMM": 0.4935,
+        "semiDiameterMM": 4.1
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 0.4935,
+        "semiDiameterMM": 2.3333,
+        "isStop": true
+      },
+      {
+        "label": "8",
+        "radiusMM": -53.067,
+        "thicknessMM": 0.588,
+        "semiDiameterMM": 4.1,
+        "nd": 1.56993,
+        "vd": 57.5
+      },
+      {
+        "label": "9",
+        "radiusMM": 6.4239,
+        "thicknessMM": 4.977,
+        "semiDiameterMM": 3.78,
+        "nd": 1.625,
+        "vd": 53.3
+      },
+      {
+        "label": "10",
+        "radiusMM": -5.3571,
+        "thicknessMM": 3.822,
+        "semiDiameterMM": 4.62,
+        "nd": 1.71966,
+        "vd": 29.3
+      },
+      {
+        "label": "11",
+        "radiusMM": -12.0498,
+        "thicknessMM": 8.19,
+        "semiDiameterMM": 6.4
+      },
+      {
+        "label": "12",
+        "radiusMM": -8.4315,
+        "thicknessMM": 2.058,
+        "semiDiameterMM": 7.5,
+        "nd": 1.642,
+        "vd": 58.1
+      },
+      {
+        "label": "13",
+        "radiusMM": -21.5544,
+        "thicknessMM": 10.3656,
+        "semiDiameterMM": 11.0
+      }
+    ]
+  }
+}

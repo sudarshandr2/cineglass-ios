@@ -113,7 +113,7 @@ struct ViewfinderTopBar: View {
 
     private var aspectPill: some View {
         Button {
-            appState.cycleFrameGuide()
+            appState.cycleAspectRatio()
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "aspectratio")
@@ -134,17 +134,22 @@ struct ViewfinderTopBar: View {
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel("Aspect frame guide")
+        .accessibilityLabel("Aspect ratio and working crop")
         .accessibilityValue(aspectAccessibilityValue)
-        .accessibilityHint("Cycles native, 4 by 3, 3 by 2, 1.85 to 1, and 2.39 to 1.")
+        .accessibilityHint("Cycles native, 4 by 3, 3 by 2, 16 by 9, 1.85 to 1, 2.39 to 1, and 1 to 1.")
     }
 
     private var isAspectHighlighted: Bool {
-        appState.selectedFrameGuide != .lensNative
+        appState.selectedAspectRatio != .native
     }
 
     private var aspectCaption: String {
-        let ratio = appState.resolvedFrameGuideCaption
+        let ratio: String = {
+            if appState.selectedAspectRatio == .native {
+                return appState.selectedLens?.aspectRatioGuide ?? "3:2"
+            }
+            return appState.selectedAspectRatio.label
+        }()
         if layout.orientation == .landscape {
             let lensName = appState.selectedLens?.engravingLabel ?? "No lens"
             return "\(ratio) | \(lensName)"
@@ -153,9 +158,14 @@ struct ViewfinderTopBar: View {
     }
 
     private var aspectAccessibilityValue: String {
-        let guide = appState.selectedFrameGuide.accessibilityName(
-            lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2"
-        )
+        let option = appState.selectedAspectRatio
+        let guide: String = {
+            if option == .native {
+                let native = appState.selectedLens?.aspectRatioGuide ?? "3:2"
+                return "Lens native, \(native)"
+            }
+            return option.accessibilityName
+        }()
         let lensName = appState.selectedLens?.engravingLabel ?? "No lens"
         let aperture = ParameterScale.formatAperture(appState.controlState.aperture)
         return "\(guide), \(lensName), \(aperture)"

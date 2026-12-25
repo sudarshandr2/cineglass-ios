@@ -162,7 +162,9 @@ final class CapturePipeline {
     func refreshCapabilities() -> CaptureOutputCapabilities {
         let rawFormats = photoOutput.availableRawPhotoPixelFormatTypes
         let proRAW = rawFormats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) ?? 0
-        let bayer = rawFormats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }) ?? 0
+        // Stage 9B: prefer true single-frame 14-bit Bayer CFA RAW (RGGB/BGGR/GRBG/GBRG) so
+        // Process Zero and 12MP Native Film bypass Apple ISP fusion entirely.
+        let bayer = RAWCaptureManager.preferredBayerPixelFormat(from: rawFormats) ?? 0
         let codec: AVVideoCodecType = photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
         let maxDims = photoOutput.maxPhotoDimensions
         capabilities = CaptureOutputCapabilities(
@@ -289,8 +291,13 @@ final class CapturePipeline {
         }
 
         // Quality prioritization: never exceed the photo output's advertised maximum.
+        // Stage 9B: pure Bayer RAW paths (Process Zero and 12MP Native Film) always request
+        // `.speed` so AVFoundation returns a single-frame 14-bit Bayer DNG without multi-frame
+        // Apple ISP fusion; 24/48MP ProRAW and Apple Max keep their calibrated priorities.
+        let bypassFusion = mode == .processZero || (mode == .nativeFilm && resolution == .mp12)
+        let requestedPriority: CaptureProcessingMode.QualityPriority = bypassFusion ? .speed : mode.qualityPriority
         settings.photoQualityPrioritization = Self.avQualityPriority(
-            mode.qualityPriority,
+            requestedPriority,
             maximum: photoOutput.maxPhotoQualityPrioritization
         )
 

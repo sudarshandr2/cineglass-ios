@@ -26,9 +26,9 @@ struct FilmLabSheet: View {
 
     private var filmStockRoster: some View {
         VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("FILM STOCK · PRINT CURVE")
+            sectionTitle("FILM STOCK · 23 STOCK CATALOG")
             LazyVGrid(columns: stockColumns, spacing: ThemeTokens.Spacing.sm) {
-                ForEach(darkroom.filmStocks) { stock in
+                ForEach(darkroom.filmCatalog) { stock in
                     filmStockChip(stock)
                 }
             }

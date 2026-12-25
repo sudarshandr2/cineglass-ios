@@ -1,0 +1,213 @@
+{
+  "schemaVersion": "2.0",
+  "id": "ilford_hp5_400",
+  "displayName": "Ilford HP5 Plus 400",
+  "shortBadge": "HP5 400",
+  "description": "Versatile British panchromatic B&W: broad midtones, reportage grit, high-contrast push look and classic grain.",
+  "balanceKelvin": 5500.0,
+  "cat16DegreeFactor": 0.72,
+  "sensor": {
+    "clipLevel": 1.0,
+    "neutralizeStrength": 0.55,
+    "clipExtensionHeadroom": 16.0
+  },
+  "halation": {
+    "threshold": 0.95,
+    "strength": 0.05,
+    "radiusFraction": 0.006,
+    "tintRGB": [
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "negativeCurve": {
+    "formula": "logistic",
+    "gammaRGB": [
+      0.61,
+      0.61,
+      0.61
+    ],
+    "dMinRGB": [
+      0.13,
+      0.13,
+      0.13
+    ],
+    "dMaxRGB": [
+      2.58,
+      2.58,
+      2.58
+    ],
+    "layerSpeedLogE": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "dirCoupler": {
+    "edgeStrength": 0.08,
+    "edgeSigmaPx": 1.0,
+    "interlayerMatrix3x3": [
+      [
+        0.0,
+        -0.055,
+        0.02
+      ],
+      [
+        0.05,
+        0.0,
+        -0.03
+      ],
+      [
+        -0.02,
+        0.04,
+        0.0
+      ]
+    ],
+    "densityModulation": 0.5
+  },
+  "grain": {
+    "sigmaRGB": [
+      0.0118,
+      0.0118,
+      0.0118
+    ],
+    "clumpSigmaPx": 1.15,
+    "dMin": 0.02
+  },
+  "negativeFade": {
+    "enabled": false,
+    "baseFogLiftRGB": [
+      0.075,
+      0.055,
+      0.095
+    ],
+    "shoulderSoften": 0.42,
+    "shoulderKnee": 1.42
+  },
+  "printStock": {
+    "family": "kodak2383",
+    "name": "Kodak 2383",
+    "gammaRGB": [
+      2.35,
+      2.3,
+      2.42
+    ],
+    "dMinRGB": [
+      0.055,
+      0.06,
+      0.07
+    ],
+    "dMaxRGB": [
+      2.52,
+      2.48,
+      2.56
+    ],
+    "midDensityRGB": [
+      1.2,
+      1.19,
+      1.215
+    ],
+    "printerLightStepLogE": 0.035,
+    "defaultPrinterLightsRGB": [
+      25,
+      25,
+      25
+    ]
+  },
+  "printFade": {
+    "enabled": false,
+    "dyeAttenuationCMY": [
+      0.4,
+      0.22,
+      0.15
+    ],
+    "densityLiftRGB": [
+      0.03,
+      0.015,
+      0.04
+    ]
+  },
+  "viewing": {
+    "surroundGamma": 1.06,
+    "flareStrength": 0.028,
+    "flareBlurFraction": 0.02,
+    "blackTighten": 0.012
+  },
+  "perceptual": {
+    "huntDarkDesatStrength": 0.42,
+    "huntLumaKnee": 0.34
+  },
+  "export": {
+    "dyeMatrix3x3": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "highlightDesatStart": 0.5,
+    "highlightDesatStrength": 0.44,
+    "saturation": 0.0
+  },
+  "timing": {
+    "zoneBoundariesStops": [
+      -4.0,
+      -2.0,
+      -0.7,
+      0.7,
+      2.2,
+      4.0
+    ],
+    "zoneCentersStops": [
+      -5.0,
+      -3.0,
+      -1.35,
+      0.0,
+      1.45,
+      3.1,
+      5.0
+    ],
+    "keyTargetStops": 0.0,
+    "keyWeight": 0.5,
+    "specularBoostStops": 0.5,
+    "highKeyPullStops": 0.25,
+    "printerLightTrimGain": 3.5,
+    "printContrast": 1.04,
+    "printSaturation": 1.0
+  },
+  "shortCode": "HP5 Plus",
+  "brand": "Ilford",
+  "processType": "blackAndWhite",
+  "category": "blackAndWhite",
+  "isoRating": 400.0,
+  "colorBalanceKelvin": 5500.0,
+  "tagline": "Versatile reportage B&W with broad midtones and grit.",
+  "tags": [
+    "black-and-white",
+    "bw",
+    "reportage",
+    "high-contrast",
+    "grain",
+    "street",
+    "ilford",
+    "negative"
+  ],
+  "canisterPalette": [
+    "#2A2A2C",
+    "#F5F5F7",
+    "#B0B0B4"
+  ],
+  "structuralMTFSigma": 1.12,
+  "monochrome": true
+}

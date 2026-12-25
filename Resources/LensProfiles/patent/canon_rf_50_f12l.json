@@ -1,0 +1,255 @@
+{
+  "id": "canon_rf_50_f12l",
+  "displayName": "CANON RF 50mm f/1.2 L USM",
+  "engravingLabel": "CANON RF 50mm f/1.2 L USM",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 50.0,
+  "physicalMinAperture": 1.2,
+  "equivalentFocalLength35mm": 51.1,
+  "equivalentMinAperture": 1.2,
+  "maxAperture": 22.0,
+  "defaultAperture": 1.2,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 10,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.198,
+    "lateralCACornerPx": 2.93,
+    "frontBaffleClip": 0.6,
+    "rearBaffleClip": 0.508,
+    "sphericalAberration": 0.392,
+    "comaStrength": 0.132,
+    "astigmatismRatio": 1.18
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.58,
+    "mechanicalVignetteK1": 0.292,
+    "mechanicalVignetteK2": 0.2,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.154,
+    "veilingGlareStreak": 0.036,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 82,
+    "anamorphicOval": 1.0,
+    "fringing": 24,
+    "vignette": 60,
+    "flare": 44
+  },
+  "prescription": {
+    "patentId": "US 2019/0265441 A1 Numerical Data 2",
+    "provenance": "CANON RF 50mm f/1.2 L USM - US 2019/0265441 A1 Numerical Data 2; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/canon/CanonRF50mmf12L.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 51.1,
+    "designFNumber": 1.25,
+    "stopSurfaceIndex": 10,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1A",
+        "radiusMM": 80.11,
+        "thicknessMM": 9.67,
+        "semiDiameterMM": 21.3,
+        "nd": 1.804,
+        "vd": 46.58,
+        "conicK": 0.0,
+        "a4": -1.44652e-06,
+        "a6": -1.02693e-09,
+        "a8": 1.91678e-12,
+        "a10": -3.07794e-15,
+        "a12": 2.00476e-18
+      },
+      {
+        "label": "2",
+        "radiusMM": -68.243,
+        "thicknessMM": 1.64,
+        "semiDiameterMM": 21.3,
+        "nd": 1.68893,
+        "vd": 31.07
+      },
+      {
+        "label": "3",
+        "radiusMM": 52.862,
+        "thicknessMM": 0.2,
+        "semiDiameterMM": 21.3
+      },
+      {
+        "label": "4",
+        "radiusMM": 42.184,
+        "thicknessMM": 7.47,
+        "semiDiameterMM": 19.9,
+        "nd": 2.001,
+        "vd": 29.13
+      },
+      {
+        "label": "5",
+        "radiusMM": 2510.576,
+        "thicknessMM": 0.7,
+        "semiDiameterMM": 19.9
+      },
+      {
+        "label": "6",
+        "radiusMM": 99.979,
+        "thicknessMM": 1.6,
+        "semiDiameterMM": 18.5,
+        "nd": 1.65412,
+        "vd": 39.68
+      },
+      {
+        "label": "7",
+        "radiusMM": 24.508,
+        "thicknessMM": 7.45,
+        "semiDiameterMM": 16.0
+      },
+      {
+        "label": "8",
+        "radiusMM": -101.919,
+        "thicknessMM": 1.34,
+        "semiDiameterMM": 16.6,
+        "nd": 1.66565,
+        "vd": 35.64
+      },
+      {
+        "label": "9",
+        "radiusMM": 34.799,
+        "thicknessMM": 5.56,
+        "semiDiameterMM": 16.6,
+        "nd": 1.95375,
+        "vd": 32.32
+      },
+      {
+        "label": "10",
+        "radiusMM": 516.053,
+        "thicknessMM": 2.44,
+        "semiDiameterMM": 16.6
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 2.58,
+        "semiDiameterMM": 20.44,
+        "isStop": true
+      },
+      {
+        "label": "12",
+        "radiusMM": -1398.232,
+        "thicknessMM": 10.02,
+        "semiDiameterMM": 16.8,
+        "nd": 1.497,
+        "vd": 81.54
+      },
+      {
+        "label": "13",
+        "radiusMM": -20.985,
+        "thicknessMM": 1.29,
+        "semiDiameterMM": 16.8,
+        "nd": 1.738,
+        "vd": 32.26
+      },
+      {
+        "label": "14",
+        "radiusMM": 251.143,
+        "thicknessMM": 0.44,
+        "semiDiameterMM": 16.8
+      },
+      {
+        "label": "15",
+        "radiusMM": 87.566,
+        "thicknessMM": 7.29,
+        "semiDiameterMM": 17.2,
+        "nd": 1.76385,
+        "vd": 48.51
+      },
+      {
+        "label": "16",
+        "radiusMM": -43.447,
+        "thicknessMM": 1.28,
+        "semiDiameterMM": 17.2,
+        "nd": 1.66565,
+        "vd": 35.64
+      },
+      {
+        "label": "17",
+        "radiusMM": 105.692,
+        "thicknessMM": 1.79,
+        "semiDiameterMM": 17.2
+      },
+      {
+        "label": "18A",
+        "radiusMM": 161.695,
+        "thicknessMM": 7.96,
+        "semiDiameterMM": 18.7,
+        "nd": 1.883,
+        "vd": 40.8,
+        "conicK": 0.0,
+        "a4": -2.17027e-06,
+        "a6": 4.00496e-09,
+        "a8": -1.90948e-11,
+        "a10": 4.86536e-14,
+        "a12": -4.89586e-17
+      },
+      {
+        "label": "19",
+        "radiusMM": -42.423,
+        "thicknessMM": 1.95,
+        "semiDiameterMM": 18.7
+      },
+      {
+        "label": "20",
+        "radiusMM": 54.474,
+        "thicknessMM": 8.77,
+        "semiDiameterMM": 19.8,
+        "nd": 1.883,
+        "vd": 40.8
+      },
+      {
+        "label": "21",
+        "radiusMM": -60.531,
+        "thicknessMM": 1.54,
+        "semiDiameterMM": 19.8,
+        "nd": 1.59551,
+        "vd": 39.24
+      },
+      {
+        "label": "22",
+        "radiusMM": 40.56,
+        "thicknessMM": 7.14,
+        "semiDiameterMM": 19.8
+      },
+      {
+        "label": "23",
+        "radiusMM": -58.17,
+        "thicknessMM": 1.21,
+        "semiDiameterMM": 17.5,
+        "nd": 1.673,
+        "vd": 38.15
+      },
+      {
+        "label": "24",
+        "radiusMM": 105.985,
+        "thicknessMM": 5.08,
+        "semiDiameterMM": 19.1,
+        "nd": 1.804,
+        "vd": 46.58
+      },
+      {
+        "label": "25A",
+        "radiusMM": -216.191,
+        "thicknessMM": 14.6,
+        "semiDiameterMM": 19.1,
+        "conicK": 0.0,
+        "a4": 3.50064e-06,
+        "a6": -5.9867e-10,
+        "a8": 1.34319e-11,
+        "a10": -2.56798e-14,
+        "a12": 2.5993e-17
+      }
+    ]
+  }
+}

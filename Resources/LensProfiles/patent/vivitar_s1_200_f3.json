@@ -1,0 +1,147 @@
+{
+  "id": "vivitar_s1_200_f3",
+  "displayName": "VIVITAR SERIES 1 200mm f/3 VMC",
+  "engravingLabel": "VIVITAR SERIES 1 200mm f/3 VMC",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 200.0,
+  "physicalMinAperture": 3.0,
+  "equivalentFocalLength35mm": 202.0,
+  "equivalentMinAperture": 3.0,
+  "maxAperture": 22.0,
+  "defaultAperture": 3.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "opticalPSF": {
+    "locaShiftDiopters": 0.243,
+    "lateralCACornerPx": 3.56,
+    "frontBaffleClip": 0.576,
+    "rearBaffleClip": 0.486,
+    "sphericalAberration": 0.308,
+    "comaStrength": 0.198,
+    "astigmatismRatio": 1.132
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.556,
+    "mechanicalVignetteK1": 0.266,
+    "mechanicalVignetteK2": 0.184,
+    "glassTintRGB": [
+      1.0,
+      0.998,
+      0.988
+    ],
+    "veilingGlareStrength": 0.175,
+    "veilingGlareStreak": 0.041,
+    "distortionK1": 0.004,
+    "distortionK2": -0.001
+  },
+  "characterOverrides": {
+    "character": 60,
+    "anamorphicOval": 1.0,
+    "fringing": 46,
+    "vignette": 52,
+    "flare": 52
+  },
+  "prescription": {
+    "patentId": "US 3,942,876 Table IV",
+    "provenance": "VIVITAR SERIES 1 200mm f/3 VMC - US 3,942,876 Table IV; numeric prescription from Surface & Stop (ronbuening/LensVisualizer, src/lens-data/vivitar/VivitarSeries1200mmf3.data.ts); license: GitHub metadata reports no license (license: null). No LICENSE file is present; patent numeric prescriptions are public-domain facts and only numeric tables are read into an independent CineGlass schema.",
+    "formatWidthMM": 36.0,
+    "formatHeightMM": 24.0,
+    "designEFLMm": 202.0,
+    "designFNumber": 3.0,
+    "stopSurfaceIndex": 6,
+    "focusMode": "unit",
+    "surfaces": [
+      {
+        "label": "1",
+        "radiusMM": 56.828,
+        "thicknessMM": 12.0,
+        "semiDiameterMM": 33.8,
+        "nd": 1.56873,
+        "vd": 63.1
+      },
+      {
+        "label": "2",
+        "radiusMM": 3586.0,
+        "thicknessMM": 0.5,
+        "semiDiameterMM": 33.8
+      },
+      {
+        "label": "3",
+        "radiusMM": 62.384,
+        "thicknessMM": 11.3,
+        "semiDiameterMM": 31.0,
+        "nd": 1.5168,
+        "vd": 64.2
+      },
+      {
+        "label": "4",
+        "radiusMM": 428.03,
+        "thicknessMM": 5.46,
+        "semiDiameterMM": 28.5
+      },
+      {
+        "label": "5",
+        "radiusMM": -254.83,
+        "thicknessMM": 4.13,
+        "semiDiameterMM": 26.0,
+        "nd": 1.80518,
+        "vd": 25.5
+      },
+      {
+        "label": "6",
+        "radiusMM": 64.06,
+        "thicknessMM": 15.0,
+        "semiDiameterMM": 24.0
+      },
+      {
+        "label": "STO",
+        "radiusMM": 0.0,
+        "thicknessMM": 14.21,
+        "semiDiameterMM": 33.6667,
+        "isStop": true
+      },
+      {
+        "label": "8",
+        "radiusMM": -567.0,
+        "thicknessMM": 5.61,
+        "semiDiameterMM": 18.2,
+        "nd": 1.80518,
+        "vd": 25.5
+      },
+      {
+        "label": "9",
+        "radiusMM": -54.7,
+        "thicknessMM": 5.24,
+        "semiDiameterMM": 18.0
+      },
+      {
+        "label": "10",
+        "radiusMM": -38.14,
+        "thicknessMM": 1.85,
+        "semiDiameterMM": 15.0,
+        "nd": 1.7127,
+        "vd": 43.3
+      },
+      {
+        "label": "11",
+        "radiusMM": -157.93,
+        "thicknessMM": 3.2,
+        "semiDiameterMM": 14.5
+      },
+      {
+        "label": "12",
+        "radiusMM": 71.98,
+        "thicknessMM": 2.0,
+        "semiDiameterMM": 14.0,
+        "nd": 1.57957,
+        "vd": 53.7
+      },
+      {
+        "label": "13",
+        "radiusMM": 47.56,
+        "thicknessMM": 75.5,
+        "semiDiameterMM": 13.5
+      }
+    ]
+  }
+}
