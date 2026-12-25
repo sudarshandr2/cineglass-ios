@@ -306,8 +306,12 @@ struct LiveViewfinderAndAspectTests {
     // MARK: - 2. Real-Metal live viewfinder kernels
 
     @Test("Real-Metal live viewfinder compiles all kernels and composites YCbCr across all 4 modes")
-    @MainActor
     func realMetalLiveCompositeModes() async throws {
+        try await Self.probe_realMetalLiveCompositeModes()
+    }
+
+    @MainActor
+    private static func probe_realMetalLiveCompositeModes() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         // Building the real renderer proves all compute + fragment entry points compile.
         let renderer = try LivePreviewRenderer(device: device, commandQueue: queue, library: library)
@@ -369,8 +373,12 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder applies lens vignette, glass tint and glare/halation")
-    @MainActor
     func realMetalVignetteTintGlare() async throws {
+        try await Self.probe_realMetalVignetteTintGlare()
+    }
+
+    @MainActor
+    private static func probe_realMetalVignetteTintGlare() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let width = 64
         let height = 48
@@ -433,8 +441,12 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder draws Tungsten Amber focus peaking only at MF edges")
-    @MainActor
     func realMetalFocusPeaking() async throws {
+        try await Self.probe_realMetalFocusPeaking()
+    }
+
+    @MainActor
+    private static func probe_realMetalFocusPeaking() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let width = 64
         let height = 48
@@ -503,8 +515,12 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal live viewfinder rotates portrait frames and respects the working aspect crop")
-    @MainActor
     func realMetalRotationAndCrop() async throws {
+        try await Self.probe_realMetalRotationAndCrop()
+    }
+
+    @MainActor
+    private static func probe_realMetalRotationAndCrop() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
 
         // --- Rotation: 64×48 sensor with dark left half / bright right half. -------------
@@ -586,8 +602,12 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @Test("Real-Metal highlight extract kernel seeds live halation only from bright highlights")
-    @MainActor
     func realMetalHighlightExtract() async throws {
+        try await Self.probe_realMetalHighlightExtract()
+    }
+
+    @MainActor
+    private static func probe_realMetalHighlightExtract() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         let sourceWidth = 64
         let sourceHeight = 48
