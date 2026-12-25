@@ -328,15 +328,13 @@ struct PatentRayTraceOpticalTests {
         let front = baked.frontDiagnostics
         let rear = baked.rearDiagnostics
         print("STAGE9B_DEBUG geom efl=\(baked.geometry.eflMM) bfd=\(baked.geometry.bfdMM) zEP=\(baked.geometry.entrancePupilOffsetMM) epR=\(baked.geometry.entrancePupilRadiusMM) stopR=\(baked.geometry.stopRadiusMM) lastZ=\(baked.geometry.lastVertexZMM) mmPerPx=\(baked.mmPerAtlasPixel) grid=\(baked.rayGrid)")
-        print("STAGE9B_DEBUG frontRI=\(front.relativeIllumination.map { String(format: "%.2f", $0) })")
-        print("STAGE9B_DEBUG frontDist=\(front.distortionPercent.map { String(format: "%.2f", $0) })")
-        print("STAGE9B_DEBUG energy0=\(front.rgbEnergySums.first ?? .zero) energy1=\(front.rgbEnergySums[1])")
-        let debugFrontRGBA = PSFBaker.readAtlasRGBA(from: baked.pair.frontAtlas) ?? []
-        if debugFrontRGBA.count > 4 * (24 * 637 + 24 + 6 * 49) {
-            let idx0 = (24 * 637 + 24) * 4
-            let idx1 = (24 * 637 + 75) * 4
-            print("STAGE9B_DEBUG cell(0,0) center=\(debugFrontRGBA[idx0]) \(debugFrontRGBA[idx0 + 1]) cell(1,0) center=\(debugFrontRGBA[idx1])")
-        }
+        let riText = front.relativeIllumination.map { String(format: "%.2f", $0) }.joined(separator: ",")
+        let distText = front.distortionPercent.map { String(format: "%.2f", $0) }.joined(separator: ",")
+        print("STAGE9B_DEBUG frontRI=" + riText)
+        print("STAGE9B_DEBUG frontDist=" + distText)
+        let energy0 = front.rgbEnergySums.first ?? SIMD3<Double>(0, 0, 0)
+        let energy1 = front.rgbEnergySums.count > 1 ? front.rgbEnergySums[1] : SIMD3<Double>(0, 0, 0)
+        print("STAGE9B_DEBUG energy0=" + String(describing: energy0) + " energy1=" + String(describing: energy1))
         #expect(front.rgbEnergySums.count == 104 && rear.rgbEnergySums.count == 104)
         #expect(front.maxEnergyDeviation <= 1e-4, "front diagnostics energy dev \(front.maxEnergyDeviation)")
         #expect(rear.maxEnergyDeviation <= 1e-4, "rear diagnostics energy dev \(rear.maxEnergyDeviation)")
