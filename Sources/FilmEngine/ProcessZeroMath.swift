@@ -13,6 +13,22 @@ struct ProcessZeroParams: Sendable, Equatable {
     var geometry: SIMD4<Float>
 }
 
+/// Compact scene statistics estimated from a ≤ 192 px linear probe for Process Zero.
+struct ProcessZeroSceneStats: Sendable, Equatable {
+    /// Geometric-mean scene luminance (`exp(mean(log(max(luma, 1e-6))))`).
+    let logAverageKey: Float
+    /// Estimated scene illuminant RGB normalized to green = 1.
+    let illuminantRGB: SIMD3<Float>
+    /// Arithmetic mean linear RGB of the probe (telemetry only).
+    let meanRGB: SIMD3<Float>
+
+    static let neutral = ProcessZeroSceneStats(
+        logAverageKey: 0.18,
+        illuminantRGB: SIMD3<Float>(1, 1, 1),
+        meanRGB: SIMD3<Float>(0.18, 0.18, 0.18)
+    )
+}
+
 /// Pure math for the Halide-style **Process Zero** RAW developer (Stage 9A).
 ///
 /// Zero denoising, zero sharpening, zero Smart HDR local tone mapping: only optical-grade
@@ -44,16 +60,87 @@ enum ProcessZeroMath {
     /// `[toeStrength, toeKnee, shoulderStart, shoulderCeiling]`.
     static let defaultCurve = SIMD4<Float>(toeStrength, toeKnee, shoulderStart, shoulderCeiling)
 
-    // MARK: - Analysis → develop parameters
+    // MARK: - Scene statistics (mirror of ref_film_v2.analyze_light, CPU probe)
+
+    /// Estimates the geometric-mean scene key and scene illuminant RGB from a compact set of
+    /// linear RGB samples (the GPU probe texture). Mirrors the saturation-weighted illuminant
+    /// cascade of `LightAnalysisReduce.metal` (primary -> fallback -> all pixels).
+    static func sceneStats(fromRGB rgb: [Float]) -> ProcessZeroSceneStats {
+        let pixelCount = rgb.count / 3
+        guard pixelCount > 0 else { return .neutral }
+        var logSum = 0.0
+        var mean = SIMD3<Double>(0, 0, 0)
+        var primary = IlluminantAccumulator()
+        var fallback = IlluminantAccumulator()
+        var all = IlluminantAccumulator()
+        for index in 0..<pixelCount {
+            let r = Double(sanitizeSample(rgb[index * 3]))
+            let g = Double(sanitizeSample(rgb[index * 3 + 1]))
+            let b = Double(sanitizeSample(rgb[index * 3 + 2]))
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            logSum += log(max(luma, 1e-6))
+            mean += SIMD3<Double>(r, g, b)
+            let weight = illuminantWeight(r: r, g: g, b: b)
+            let sample = SIMD3<Double>(r, g, b)
+            if luma > 0.04, luma < 0.95 { primary.add(sample, weight: weight) }
+            if luma > 1e-4, luma < 1.5 { fallback.add(sample, weight: weight) }
+            all.add(sample, weight: weight)
+        }
+        let count = Double(pixelCount)
+        let logAverageKey = exp(logSum / count)
+        let meanRGB = mean / count
+
+        var selected = primary
+        if selected.count < 8.0 { selected = fallback }
+        if selected.count < 1.0 { selected = all }
+        var illuminant = selected.weightSum < 8.0
+            ? selected.unweighted / max(selected.count, 1e-9)
+            : selected.weighted / max(selected.weightSum, 1e-9)
+        illuminant = SIMD3<Double>(
+            max(illuminant.x, 1e-6),
+            max(illuminant.y, 1e-6),
+            max(illuminant.z, 1e-6)
+        )
+        let illuminantRGB = illuminant / max(illuminant.y, 1e-6)
+        return ProcessZeroSceneStats(
+            logAverageKey: finiteFloat(logAverageKey, fallback: midGray),
+            illuminantRGB: SIMD3<Float>(
+                finiteFloat(illuminantRGB.x, fallback: 1.0),
+                finiteFloat(illuminantRGB.y, fallback: 1.0),
+                finiteFloat(illuminantRGB.z, fallback: 1.0)
+            ),
+            meanRGB: SIMD3<Float>(
+                finiteFloat(meanRGB.x, fallback: midGray),
+                finiteFloat(meanRGB.y, fallback: midGray),
+                finiteFloat(meanRGB.z, fallback: midGray)
+            )
+        )
+    }
+
+    /// Same as `sceneStats(fromRGB:)` for interleaved RGBA probe pixels (alpha ignored).
+    static func sceneStats(fromProbeRGBA rgba: [Float]) -> ProcessZeroSceneStats {
+        let pixelCount = rgba.count / 4
+        guard pixelCount > 0 else { return .neutral }
+        var rgb = [Float]()
+        rgb.reserveCapacity(pixelCount * 3)
+        for index in 0..<pixelCount {
+            rgb.append(rgba[index * 4])
+            rgb.append(rgba[index * 4 + 1])
+            rgb.append(rgba[index * 4 + 2])
+        }
+        return sceneStats(fromRGB: rgb)
+    }
+
+    // MARK: - Analysis to develop parameters
 
     /// Mild gray-world linear white-balance gains derived from the scene illuminant estimate.
     ///
-    /// `LightAnalyzer` returns the illuminant RGB normalized to green = 1, so the neutral
-    /// correction is `(1/r, 1, 1/b)`; only `whiteBalanceStrength` of that correction is applied,
-    /// clamped to `[0.75, 1.35]` so a strongly colored scene can never produce a wild tint.
-    static func whiteBalanceGains(for analysis: LightAnalysisResult) -> SIMD3<Float> {
-        let r = sanitizedPositive(analysis.illuminantRGB.x, fallback: 1.0)
-        let b = sanitizedPositive(analysis.illuminantRGB.z, fallback: 1.0)
+    /// `illuminantRGB` is normalized to green = 1, so the neutral correction is `(1/r, 1, 1/b)`;
+    /// only `whiteBalanceStrength` of that correction is applied, clamped to `[0.75, 1.35]` so a
+    /// strongly colored scene can never produce a wild tint.
+    static func whiteBalanceGains(illuminantRGB: SIMD3<Float>) -> SIMD3<Float> {
+        let r = sanitizedPositive(illuminantRGB.x, fallback: 1.0)
+        let b = sanitizedPositive(illuminantRGB.z, fallback: 1.0)
         let rawRed = 1.0 / r
         let rawBlue = 1.0 / b
         let red = 1.0 + (rawRed - 1.0) * whiteBalanceStrength
@@ -65,14 +152,29 @@ enum ProcessZeroMath {
         )
     }
 
+    static func whiteBalanceGains(for analysis: LightAnalysisResult) -> SIMD3<Float> {
+        whiteBalanceGains(illuminantRGB: analysis.illuminantRGB)
+    }
+
+    static func whiteBalanceGains(for stats: ProcessZeroSceneStats) -> SIMD3<Float> {
+        whiteBalanceGains(illuminantRGB: stats.illuminantRGB)
+    }
+
     /// Scene-key exposure gain that maps the geometric-mean scene luminance to mid-gray `0.18`,
-    /// bounded to `±2 EV` (`0.25× ... 4×`) so dark or bright scenes stay physically plausible.
-    static func exposureGain(for analysis: LightAnalysisResult) -> Float {
-        let key = analysis.logAverageKey
+    /// bounded to +-2 EV (`0.25x ... 4x`) so dark or bright scenes stay physically plausible.
+    static func exposureGain(logAverageKey key: Float) -> Float {
         guard key.isFinite, key > 0 else { return 1.0 }
         let gain = midGray / key
         guard gain.isFinite else { return 1.0 }
         return min(max(gain, minimumExposureGain), maximumExposureGain)
+    }
+
+    static func exposureGain(for analysis: LightAnalysisResult) -> Float {
+        exposureGain(logAverageKey: analysis.logAverageKey)
+    }
+
+    static func exposureGain(for stats: ProcessZeroSceneStats) -> Float {
+        exposureGain(logAverageKey: stats.logAverageKey)
     }
 
     /// Exposure gain expressed in stops for telemetry.
@@ -153,17 +255,17 @@ enum ProcessZeroMath {
         return SIMD3<Float>(srgbOETF(linear.x), srgbOETF(linear.y), srgbOETF(linear.z))
     }
 
-    /// Builds the 64-byte Metal uniform block for one render.
+    /// Builds the 64-byte Metal uniform block for one render from scene statistics.
     static func makeParams(
-        analysis: LightAnalysisResult,
+        stats: ProcessZeroSceneStats,
         width: Int,
         height: Int,
         grainSeed: UInt32 = defaultGrainSeed,
         grainAmplitude: Float = defaultGrainAmplitude,
         grainEnabled: Bool = true
     ) -> ProcessZeroParams {
-        let gains = whiteBalanceGains(for: analysis)
-        let gain = exposureGain(for: analysis)
+        let gains = whiteBalanceGains(for: stats)
+        let gain = exposureGain(for: stats)
         let seedA = Float(grainSeed & 0x00FF_FFFF)
         let seedB = Float((grainSeed &+ 0x9E37_79B9) & 0x00FF_FFFF)
         return ProcessZeroParams(
@@ -174,11 +276,54 @@ enum ProcessZeroMath {
         )
     }
 
+    /// Builds the 64-byte Metal uniform block from a full `LightAnalysisResult` (tests).
+    static func makeParams(
+        analysis: LightAnalysisResult,
+        width: Int,
+        height: Int,
+        grainSeed: UInt32 = defaultGrainSeed,
+        grainAmplitude: Float = defaultGrainAmplitude,
+        grainEnabled: Bool = true
+    ) -> ProcessZeroParams {
+        let stats = ProcessZeroSceneStats(
+            logAverageKey: analysis.logAverageKey,
+            illuminantRGB: analysis.illuminantRGB,
+            meanRGB: analysis.illuminantRGB
+        )
+        return makeParams(
+            stats: stats,
+            width: width,
+            height: height,
+            grainSeed: grainSeed,
+            grainAmplitude: grainAmplitude,
+            grainEnabled: grainEnabled
+        )
+    }
+
     // MARK: - Helpers
 
     private static func sanitizedPositive(_ value: Float, fallback: Float) -> Float {
         guard value.isFinite, value > 1e-3 else { return fallback }
         return value
+    }
+
+    private static func sanitizeSample(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return max(value, 0)
+    }
+
+    private static func finiteFloat(_ value: Double, fallback: Float) -> Float {
+        guard value.isFinite else { return fallback }
+        return Float(value)
+    }
+
+    /// Saturation-weighted gray-world illuminant weight (mirrors `filmIlluminantWeight`).
+    static func illuminantWeight(r: Double, g: Double, b: Double) -> Double {
+        let maximum = max(r, max(g, b))
+        let minimum = min(r, min(g, b))
+        let ratio = (maximum + 1e-6) / (minimum + 1e-6)
+        let t = (ratio - 1.0) / 0.8
+        return exp(-(t * t))
     }
 
     private static func sanitize(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
@@ -192,5 +337,20 @@ enum ProcessZeroMath {
 
     private static func clamp(_ value: Float, _ range: ClosedRange<Float>) -> Float {
         min(max(value, range.lowerBound), range.upperBound)
+    }
+}
+
+/// Accumulator for the saturation-weighted scene illuminant estimate used by Process Zero.
+private struct IlluminantAccumulator {
+    var count: Double = 0
+    var weightSum: Double = 0
+    var weighted = SIMD3<Double>(0, 0, 0)
+    var unweighted = SIMD3<Double>(0, 0, 0)
+
+    mutating func add(_ sample: SIMD3<Double>, weight: Double) {
+        count += 1
+        weightSum += weight
+        weighted += sample * weight
+        unweighted += sample
     }
 }

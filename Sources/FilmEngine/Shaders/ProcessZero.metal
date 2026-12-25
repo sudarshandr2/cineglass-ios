@@ -55,6 +55,30 @@ static inline float pzGaussian(uint2 p, uint seed) {
 }
 
 // ---------------------------------------------------------------------------
+// Stats probe: nearest-neighbor downsample of the scene-linear frame to a
+// compact shared texture (one pass, no readback of the full-resolution frame)
+// so Process Zero can estimate scene key + illuminant on CPU.
+// ---------------------------------------------------------------------------
+
+kernel void processZeroProbeKernel(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint dstW = dst.get_width();
+    uint dstH = dst.get_height();
+    if (gid.x >= dstW || gid.y >= dstH) {
+        return;
+    }
+    uint srcW = max(src.get_width(), 1u);
+    uint srcH = max(src.get_height(), 1u);
+    uint sx = min((gid.x * srcW) / max(dstW, 1u), srcW - 1u);
+    uint sy = min((gid.y * srcH) / max(dstH, 1u), srcH - 1u);
+    float3 rgb = pzSanitize(src.read(uint2(sx, sy)).rgb);
+    dst.write(float4(rgb, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
 // Develop: linear WB + exposure normalization + gentle toe + soft shoulder.
 // ---------------------------------------------------------------------------
 

@@ -737,7 +737,7 @@ actor CameraActor {
     ) -> HardwareCameraGeometry {
         let native = descriptor?.nativeFocalLength35mm ?? geometry?.wideFocalLength35mm ?? 24.0
         let cleanLimit = descriptor?.cleanZoomLimit ?? 4.0
-        let deviceMax = Double(device?.maxAvailableVideoZoomFactor ?? cleanLimit)
+        let deviceMax = device.map { Double($0.maxAvailableVideoZoomFactor) } ?? cleanLimit
         return HardwareCameraGeometry(
             wideFocalLength35mm: native,
             wideSwitchOverZoomFactor: 1.0,
