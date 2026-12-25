@@ -29,7 +29,8 @@ enum LivePreviewRendererError: Error, LocalizedError, Sendable, Equatable {
 /// Consumes `LiveFrameTextures` from `LiveFrameBroker` (raw `r8Unorm` Y + `rg8Unorm` CbCr planes),
 /// runs a quarter-resolution highlight extract + Dual-Kawase blur for live halation/glare, then
 /// composites in one full-screen fragment pass with rotation, working aspect crop, live lens
-/// character and active capture mode. Confined to the main thread (owned by the view coordinator).
+/// character and active capture mode. MainActor-confined (MetalKit views are main-thread only).
+@MainActor
 final class LivePreviewRenderer {
     static let highlightExtractKernel = "liveHighlightExtractKernel"
     static let kawaseDownKernel = "liveKawaseDownKernel"

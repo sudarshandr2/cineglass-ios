@@ -296,6 +296,7 @@ struct LiveViewfinderAndAspectTests {
     // MARK: - 2. Real-Metal live viewfinder kernels
 
     @Test("Real-Metal live viewfinder compiles all kernels and composites YCbCr across all 4 modes")
+    @MainActor
     func realMetalLiveCompositeModes() async throws {
         let (device, queue, library) = try Self.makeDeviceAssets()
         // Building the real renderer proves all compute + fragment entry points compile.
