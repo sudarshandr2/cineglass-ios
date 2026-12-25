@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// Bottom action bar: last-capture thumbnail (opens Capture Inspector), centered mechanical
-/// shutter button with capture progress ring, and quick Reset-All / Grid + Film Stock controls.
+/// Bottom action bar: last-capture thumbnail (opens the Stage 7 Darkroom editor on the persisted
+/// capture session), centered mechanical shutter button with capture progress ring, and quick
+/// Reset-All / Grid + Film Stock controls.
 struct ShutterActionBar: View {
     let appState: AppState
-    let onOpenInspector: () -> Void
+    let onOpenDarkroom: () -> Void
 
     var body: some View {
         ZStack {
@@ -13,7 +14,7 @@ struct ShutterActionBar: View {
                     thumbnailData: appState.lastThumbnailData,
                     thumbnailToken: appState.lastCapture?.timestamp,
                     summaryText: appState.lastCapture?.summaryText,
-                    action: onOpenInspector
+                    action: onOpenDarkroom
                 )
 
                 Spacer(minLength: ThemeTokens.Spacing.md)

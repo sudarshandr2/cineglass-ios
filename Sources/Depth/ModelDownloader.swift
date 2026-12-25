@@ -9,40 +9,114 @@ import FoundationNetworking
 struct ModelManifest: Sendable, Equatable, Codable {
     let modelID: String
     let version: String
-    let downloadURL: URL
-    /// Lowercase hex SHA-256 digest of the `.mlpackage.zip` archive.
-    let expectedSHA256: String
+    /// Remote `.zip` archive URL (GitHub Release asset, mirror, or a local `file://` archive).
+    let downloadURL: URL?
+    /// Optional lowercase hex SHA-256 digest of the archive. `nil`, empty, or all zeros skips
+    /// verification; any other value must be 64 hex characters and is enforced.
+    let expectedSHA256: String?
+    /// Expected archive byte size (`0` = not enforced).
     let expectedByteSize: Int64
     let archiveFileName: String
     /// Top-level `.mlpackage` directory name inside the zip archive.
     let packageDirectoryName: String
 
-    /// Returned `true` when the digest string is a syntactically valid SHA-256 hex string.
-    var hasValidDigestFormat: Bool {
-        expectedSHA256.count == 64 && expectedSHA256.allSatisfy(\.isHexDigit)
+    /// `true` when a real, non-placeholder SHA-256 digest is pinned.
+    var hasPinnedDigest: Bool {
+        guard let digest = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+              digest.count == 64,
+              digest.allSatisfy(\.isHexDigit) else {
+            return false
+        }
+        return !digest.allSatisfy { $0 == "0" }
     }
 
-    /// CineGlass Depth Pro 2 (`depthpro2-s_w4`) research-licensed model manifest.
-    ///
-    /// The download URL/digest are configuration placeholders until the archive is hosted;
-    /// update this manifest (or pass a custom one to `ModelDownloader.install(manifest:)`)
-    /// without touching any binary checkpoint in git.
-    static let depthPro2: ModelManifest = {
-        let fallbackURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("depthpro2-s_w4.mlpackage.zip")
-        let url = URL(
-            string: "https://github.com/cineglass/models/releases/download/depthpro2-s_w4-1.0.0/depthpro2-s_w4.mlpackage.zip"
-        ) ?? fallbackURL
+    /// `true` when the digest field is empty or a syntactically valid SHA-256 hex string.
+    var hasValidDigestFormat: Bool {
+        guard let raw = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        return raw.count == 64 && raw.allSatisfy(\.isHexDigit)
+    }
+
+    // MARK: Apple Depth Pro 2 (`apple/DepthPro2-coreml`) constants
+
+    static let depthPro2ModelID = "depthpro2-s_w4"
+    static let depthPro2Version = "1.0.0"
+    /// Apple's published package (`depthpro2-s_w4.mlpackage`, 51 MB, research license `apple-amlr`).
+    static let depthPro2PackageDirectoryName = "depthpro2-s_w4.mlpackage"
+    static let depthPro2ArchiveFileName = "depthpro2-s_w4.mlpackage.zip"
+    /// Default archive mirror; users can override it in the Model Installer sheet.
+    static let depthPro2DefaultDownloadURLString =
+        "https://github.com/sudarshandr2/cineglass-ios/releases/download/depthpro2-s_w4-1.0.0/depthpro2-s_w4.mlpackage.zip"
+
+    /// CineGlass Depth Pro 2 (`depthpro2-s_w4`) research-licensed model manifest. No weights in git.
+    static let depthPro2 = ModelManifest(
+        modelID: depthPro2ModelID,
+        version: depthPro2Version,
+        downloadURL: URL(string: depthPro2DefaultDownloadURLString),
+        expectedSHA256: nil,
+        expectedByteSize: 0,
+        archiveFileName: depthPro2ArchiveFileName,
+        packageDirectoryName: depthPro2PackageDirectoryName
+    )
+
+    /// Builds a manifest from the user-editable Model Installer fields (URL download path).
+    static func depthPro2(downloadURLString: String, sha256Hex: String? = nil) throws -> ModelManifest {
+        let trimmedURL = downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(),
+              ["https", "http", "file"].contains(scheme) else {
+            throw ModelDownloaderError.invalidManifest(
+                "Enter a valid http(s) .zip archive URL (for example a GitHub Release asset or mirror)."
+            )
+        }
+        let digest = (sha256Hex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !digest.isEmpty {
+            guard digest.count == 64, digest.allSatisfy(\.isHexDigit) else {
+                throw ModelDownloaderError.invalidManifest(
+                    "SHA-256 must be 64 hexadecimal characters, or leave the field empty to skip verification."
+                )
+            }
+        }
         return ModelManifest(
-            modelID: "depthpro2-s_w4",
-            version: "1.0.0",
+            modelID: depthPro2ModelID,
+            version: depthPro2Version,
             downloadURL: url,
-            expectedSHA256: String(repeating: "0", count: 64),
-            expectedByteSize: 53_477_376,
-            archiveFileName: "depthpro2-s_w4.mlpackage.zip",
-            packageDirectoryName: "depthpro2-s_w4.mlpackage"
+            expectedSHA256: digest.isEmpty ? nil : digest,
+            expectedByteSize: 0,
+            archiveFileName: depthPro2ArchiveFileName,
+            packageDirectoryName: depthPro2PackageDirectoryName
         )
-    }()
+    }
+
+    /// Returns a copy with a different expected SHA-256 (used by tests and advanced callers).
+    func withExpectedSHA256(_ hex: String?) -> ModelManifest {
+        ModelManifest(
+            modelID: modelID,
+            version: version,
+            downloadURL: downloadURL,
+            expectedSHA256: hex,
+            expectedByteSize: expectedByteSize,
+            archiveFileName: archiveFileName,
+            packageDirectoryName: packageDirectoryName
+        )
+    }
+}
+
+/// User-editable Model Installer fields persisted next to the installed model.
+struct ModelInstallerSettings: Sendable, Codable, Equatable {
+    var downloadURLString: String
+    var sha256Hex: String
+
+    static let `default` = ModelInstallerSettings(
+        downloadURLString: ModelManifest.depthPro2DefaultDownloadURLString,
+        sha256Hex: ""
+    )
+
+    init(downloadURLString: String, sha256Hex: String) {
+        self.downloadURLString = downloadURLString
+        self.sha256Hex = sha256Hex
+    }
 }
 
 /// Observable lifecycle states for on-demand model installation.
@@ -53,6 +127,18 @@ enum ModelAssetState: Sendable, Equatable {
     case compiling
     case ready(compiledURL: URL)
     case failed(String)
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .downloading, .verifying, .compiling: true
+        case .notInstalled, .ready, .failed: false
+        }
+    }
 }
 
 /// Errors raised by `ModelDownloader` and its streaming SHA-256 verifier.
@@ -132,22 +218,127 @@ struct SHA256Verifier {
     }
 }
 
-/// Swift `actor` managing on-demand download, streaming SHA-256 verification, unzip and
-/// CoreML compilation into `Application Support/Models/DepthPro2/`.
+// MARK: - Download progress bridge (URLSessionDownloadDelegate → async/await)
+
+/// Lock-protected single-shot continuation box shared by the download delegate and the caller.
+private final class DownloadContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var pendingResult: Result<URL, Error>?
+
+    func set(_ continuation: CheckedContinuation<URL, Error>) {
+        lock.lock()
+        if let result = pendingResult {
+            pendingResult = nil
+            lock.unlock()
+            continuation.resume(with: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func resume(with result: Result<URL, Error>) {
+        lock.lock()
+        if let continuation {
+            self.continuation = nil
+            lock.unlock()
+            continuation.resume(with: result)
+        } else if pendingResult == nil {
+            pendingResult = result
+            lock.unlock()
+        } else {
+            lock.unlock()
+        }
+    }
+}
+
+/// Bridges `URLSessionDownloadDelegate` byte progress and completion into async/await.
+/// `didFinishDownloadingTo` moves the temporary archive synchronously before the system
+/// reclaims it; every terminal path reports through the single-shot `onComplete` callback.
+private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let onProgress: @Sendable (Double) -> Void
+    private let onComplete: @Sendable (Result<URL, Error>) -> Void
+    private let lock = NSLock()
+    private var finished = false
+
+    init(
+        destination: URL,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
+    ) {
+        self.destination = destination
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+        onProgress(fraction)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
+        guard (200..<300).contains(status) else {
+            finish(.failure(ModelDownloaderError.downloadFailed("HTTP \(status)")))
+            return
+        }
+        let fileManager = FileManager.default
+        do {
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            try fileManager.moveItem(at: location, to: destination)
+            finish(.success(destination))
+        } catch {
+            finish(.failure(ModelDownloaderError.fileSystemFailed(error.localizedDescription)))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(.failure(ModelDownloaderError.downloadFailed(error.localizedDescription)))
+        } else {
+            finish(.failure(ModelDownloaderError.downloadFailed("The download finished without producing an archive.")))
+        }
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        lock.unlock()
+        onComplete(result)
+    }
+}
+
+/// Swift `actor` managing on-demand download, optional streaming SHA-256 verification, unzip,
+/// local Files import (AirDrop / iCloud Drive / On My iPhone), CoreML compilation into
+/// `Application Support/Models/DepthPro2/`, and storage cleanup.
 ///
 /// Uses `async/await` + `URLSession` exclusively (zero GCD).
 actor ModelDownloader {
     static let shared = ModelDownloader()
+    static let installerSettingsFileName = "installer.json"
 
-    private let session: URLSession
     private let fileManager: FileManager
     let modelsRootDirectory: URL
     private(set) var state: ModelAssetState
     private var continuations: [UUID: AsyncStream<ModelAssetState>.Continuation] = [:]
     private var isInstalling = false
 
-    init(session: URLSession = .shared, modelsRootDirectory: URL? = nil) {
-        self.session = session
+    init(modelsRootDirectory: URL? = nil) {
         self.fileManager = FileManager.default
         let root = modelsRootDirectory ?? Self.defaultModelsRootDirectory()
         self.modelsRootDirectory = root
@@ -211,7 +402,43 @@ actor ModelDownloader {
         return state
     }
 
-    /// Downloads, verifies, extracts and compiles the model archive, streaming each state.
+    // MARK: - Installer settings (editable URL + optional SHA-256)
+
+    func loadInstallerSettings() -> ModelInstallerSettings {
+        let url = modelsRootDirectory.appendingPathComponent(Self.installerSettingsFileName)
+        guard let data = try? Data(contentsOf: url),
+              let settings = try? JSONDecoder().decode(ModelInstallerSettings.self, from: data) else {
+            return .default
+        }
+        return settings
+    }
+
+    func saveInstallerSettings(_ settings: ModelInstallerSettings) {
+        let url = modelsRootDirectory.appendingPathComponent(Self.installerSettingsFileName)
+        do {
+            try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(settings).write(to: url, options: .atomic)
+        } catch {
+            // Settings persistence is best-effort; installation still proceeds with in-memory values.
+        }
+    }
+
+    /// Saves the edited fields and downloads + verifies + compiles the archive they describe.
+    @discardableResult
+    func installFromSettings(_ settings: ModelInstallerSettings) async throws -> URL {
+        saveInstallerSettings(settings)
+        let manifest = try ModelManifest.depthPro2(
+            downloadURLString: settings.downloadURLString,
+            sha256Hex: settings.sha256Hex
+        )
+        return try await install(manifest: manifest)
+    }
+
+    // MARK: - URL download install
+
+    /// Downloads, optionally verifies, extracts and compiles the model archive, streaming each state.
     @discardableResult
     func install(manifest: ModelManifest = .depthPro2) async throws -> URL {
         if isInstalling {
@@ -229,6 +456,9 @@ actor ModelDownloader {
             guard !manifest.packageDirectoryName.isEmpty, !manifest.packageDirectoryName.contains("..") else {
                 throw ModelDownloaderError.invalidManifest("Invalid package directory name.")
             }
+            guard let downloadURL = manifest.downloadURL else {
+                throw ModelDownloaderError.invalidManifest("No download URL configured.")
+            }
             try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
             defer { try? fileManager.removeItem(at: temporaryDirectory) }
@@ -236,84 +466,57 @@ actor ModelDownloader {
             // --- Download ---------------------------------------------------------
             setState(.downloading(progress: 0.0))
             let archiveURL: URL
-            if manifest.downloadURL.isFileURL {
-                archiveURL = manifest.downloadURL
-            } else {
-                var request = URLRequest(url: manifest.downloadURL)
-                request.timeoutInterval = 300
-                let (downloadedURL, response) = try await session.download(for: request)
-                if let http = response as? HTTPURLResponse,
-                   !(200..<300).contains(http.statusCode) {
-                    throw ModelDownloaderError.downloadFailed("HTTP \(http.statusCode)")
-                }
-                let localArchive = temporaryDirectory.appendingPathComponent(manifest.archiveFileName)
-                try fileManager.moveItem(at: downloadedURL, to: localArchive)
-                archiveURL = localArchive
+            do {
+                archiveURL = try await downloadArchive(
+                    from: downloadURL,
+                    to: temporaryDirectory.appendingPathComponent(manifest.archiveFileName)
+                )
+            } catch let error as ModelDownloaderError {
+                throw error
+            } catch {
+                throw ModelDownloaderError.downloadFailed(error.localizedDescription)
             }
             setState(.downloading(progress: 1.0))
 
-            // --- Streaming SHA-256 verification -----------------------------------
-            setState(.verifying)
-            let verification: (matches: Bool, actualHex: String, byteCount: Int64)
-            do {
-                verification = try SHA256Verifier.verify(
-                    fileAt: archiveURL,
-                    expectedHex: manifest.expectedSHA256
-                )
-            } catch {
-                throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
-            }
-            guard verification.matches else {
-                throw ModelDownloaderError.checksumMismatch(
-                    expected: manifest.expectedSHA256.lowercased(),
-                    actual: verification.actualHex
-                )
-            }
-            if manifest.expectedByteSize > 0, verification.byteCount != manifest.expectedByteSize {
-                throw ModelDownloaderError.byteSizeMismatch(
-                    expected: manifest.expectedByteSize,
-                    actual: verification.byteCount
-                )
+            // --- Optional streaming SHA-256 verification ---------------------------
+            if manifest.hasPinnedDigest,
+               let expected = manifest.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                setState(.verifying)
+                let verification: (matches: Bool, actualHex: String, byteCount: Int64)
+                do {
+                    verification = try SHA256Verifier.verify(fileAt: archiveURL, expectedHex: expected)
+                } catch {
+                    throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+                }
+                guard verification.matches else {
+                    throw ModelDownloaderError.checksumMismatch(
+                        expected: expected.lowercased(),
+                        actual: verification.actualHex
+                    )
+                }
+                if manifest.expectedByteSize > 0, verification.byteCount != manifest.expectedByteSize {
+                    throw ModelDownloaderError.byteSizeMismatch(
+                        expected: manifest.expectedByteSize,
+                        actual: verification.byteCount
+                    )
+                }
             }
 
-            // --- Unzip and compile -------------------------------------------------
+            // --- Unzip and locate the `.mlpackage` bundle -------------------------
             let extractionDirectory = temporaryDirectory.appendingPathComponent("extracted", isDirectory: true)
             do {
                 try ModelZipExtractor.extract(archive: archiveURL, to: extractionDirectory)
             } catch {
                 throw ModelDownloaderError.extractionFailed(error.localizedDescription)
             }
-            let packageURL = extractionDirectory.appendingPathComponent(
-                manifest.packageDirectoryName,
-                isDirectory: true
-            )
-            guard fileManager.fileExists(atPath: packageURL.path) else {
+            guard let packageURL = locatePackage(in: extractionDirectory, manifest: manifest) else {
                 throw ModelDownloaderError.extractionFailed(
                     "Archive did not contain \(manifest.packageDirectoryName)."
                 )
             }
-            setState(.compiling)
-            let compiledTemp: URL
-            do {
-                compiledTemp = try autoreleasepool {
-                    try MLModel.compileModel(at: packageURL)
-                }
-            } catch {
-                throw ModelDownloaderError.compilationFailed(error.localizedDescription)
-            }
-            let destination = Self.compiledModelURL(in: modelsRootDirectory, manifest: manifest)
-            do {
-                if fileManager.fileExists(atPath: destination.path) {
-                    try fileManager.removeItem(at: destination)
-                }
-                do {
-                    try fileManager.moveItem(at: compiledTemp, to: destination)
-                } catch {
-                    try fileManager.copyItem(at: compiledTemp, to: destination)
-                }
-            } catch {
-                throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
-            }
+
+            // --- Compile + install -------------------------------------------------
+            let destination = try installPackage(at: packageURL, manifest: manifest)
             setState(.ready(compiledURL: destination))
             return destination
         } catch {
@@ -321,6 +524,234 @@ actor ModelDownloader {
             setState(.failed(message))
             throw error
         }
+    }
+
+    // MARK: - Local Files import (AirDrop / iCloud Drive / On My iPhone)
+
+    /// Installs a `.zip`, `.mlpackage`, or compiled `.mlmodelc` picked from the Files app,
+    /// compiling `.mlpackage` bundles with `MLModel.compileModel(at:)` and marking `.ready`.
+    @discardableResult
+    func installFromLocalFile(_ sourceURL: URL) async throws -> URL {
+        if isInstalling {
+            throw ModelDownloaderError.installInProgress
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+
+        let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let manifest = ModelManifest.depthPro2
+        let temporaryDirectory = fileManager.temporaryDirectory
+            .appendingPathComponent("CineGlassModelImport-\(UUID().uuidString)", isDirectory: true)
+        do {
+            let extensionName = sourceURL.pathExtension.lowercased()
+            guard ["zip", "mlpackage", "mlmodelc"].contains(extensionName) else {
+                throw ModelDownloaderError.invalidManifest(
+                    "Choose a Depth Pro 2 .zip archive or .mlpackage bundle."
+                )
+            }
+            guard fileManager.fileExists(atPath: sourceURL.path) else {
+                throw ModelDownloaderError.fileSystemFailed("The selected file is no longer available.")
+            }
+            try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+            defer { try? fileManager.removeItem(at: temporaryDirectory) }
+
+            setState(.verifying)
+            let packageURL: URL
+            if extensionName == "zip" {
+                let extractionDirectory = temporaryDirectory.appendingPathComponent("extracted", isDirectory: true)
+                do {
+                    try ModelZipExtractor.extract(archive: sourceURL, to: extractionDirectory)
+                } catch {
+                    throw ModelDownloaderError.extractionFailed(error.localizedDescription)
+                }
+                guard let located = locatePackage(in: extractionDirectory, manifest: manifest) else {
+                    throw ModelDownloaderError.extractionFailed(
+                        "The archive did not contain a \(manifest.packageDirectoryName) bundle."
+                    )
+                }
+                packageURL = located
+            } else if extensionName == "mlpackage" {
+                guard isModelPackage(sourceURL) else {
+                    throw ModelDownloaderError.extractionFailed(
+                        "The .mlpackage bundle is missing its Manifest.json."
+                    )
+                }
+                packageURL = sourceURL
+            } else {
+                guard isModelPackage(sourceURL) else {
+                    throw ModelDownloaderError.extractionFailed(
+                        "The .mlmodelc bundle is not a compiled CoreML model."
+                    )
+                }
+                packageURL = sourceURL
+            }
+
+            let destination = try installPackage(at: packageURL, manifest: manifest)
+            setState(.ready(compiledURL: destination))
+            return destination
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            setState(.failed(message))
+            throw error
+        }
+    }
+
+    // MARK: - Remove installed model
+
+    /// Removes the compiled `.mlmodelc` (and any staged package) and resets state to `.notInstalled`.
+    func deleteInstalledModel(for manifest: ModelManifest = .depthPro2) throws {
+        let destination = Self.compiledModelURL(in: modelsRootDirectory, manifest: manifest)
+        do {
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            let stagedPackage = modelsRootDirectory
+                .appendingPathComponent(manifest.packageDirectoryName, isDirectory: true)
+            if fileManager.fileExists(atPath: stagedPackage.path) {
+                try fileManager.removeItem(at: stagedPackage)
+            }
+            setState(.notInstalled)
+        } catch {
+            throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Installation helpers
+
+    private func downloadArchive(from url: URL, to destination: URL) async throws -> URL {
+        if url.isFileURL {
+            do {
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: destination)
+                }
+                try fileManager.copyItem(at: url, to: destination)
+                return destination
+            } catch {
+                throw ModelDownloaderError.downloadFailed(error.localizedDescription)
+            }
+        }
+        let box = DownloadContinuationBox()
+        let delegate = ModelArchiveDownloadDelegate(
+            destination: destination,
+            onProgress: { [weak self] fraction in
+                Task { [weak self] in
+                    await self?.reportDownloadProgress(fraction)
+                }
+            },
+            onComplete: { result in
+                box.resume(with: result)
+            }
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 900
+        let downloadSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let task = downloadSession.downloadTask(with: url)
+        defer { downloadSession.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.set(continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func reportDownloadProgress(_ fraction: Double) {
+        let clamped = min(max(fraction, 0), 1)
+        if case .downloading(let current) = state, clamped < 1, abs(clamped - current) < 0.004 {
+            return
+        }
+        guard case .downloading = state else { return }
+        setState(.downloading(progress: clamped))
+    }
+
+    /// Compiles a `.mlpackage` bundle (or copies a compiled `.mlmodelc`) into `modelsRootDirectory`.
+    private func installPackage(at packageURL: URL, manifest: ModelManifest) throws -> URL {
+        let destination = Self.compiledModelURL(in: modelsRootDirectory, manifest: manifest)
+        if packageURL.pathExtension.lowercased() == "mlmodelc" {
+            do {
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: destination)
+                }
+                try fileManager.copyItem(at: packageURL, to: destination)
+            } catch {
+                throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+            }
+            return destination
+        }
+        setState(.compiling)
+        let compiledTemp: URL
+        do {
+            compiledTemp = try autoreleasepool {
+                try MLModel.compileModel(at: packageURL)
+            }
+        } catch {
+            throw ModelDownloaderError.compilationFailed(error.localizedDescription)
+        }
+        do {
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            do {
+                try fileManager.moveItem(at: compiledTemp, to: destination)
+            } catch {
+                try fileManager.copyItem(at: compiledTemp, to: destination)
+            }
+        } catch {
+            throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+        }
+        return destination
+    }
+
+    /// Finds the `.mlpackage` bundle inside an extracted archive (root or up to any nesting depth),
+    /// preferring `manifest.packageDirectoryName`.
+    private func locatePackage(in root: URL, manifest: ModelManifest) -> URL? {
+        let direct = root.appendingPathComponent(manifest.packageDirectoryName, isDirectory: true)
+        if isModelPackage(direct) {
+            return direct
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        var fallback: URL?
+        for case let url as URL in enumerator {
+            guard url.pathExtension.lowercased() == "mlpackage" else { continue }
+            enumerator.skipDescendants()
+            guard isModelPackage(url) else { continue }
+            if url.lastPathComponent == manifest.packageDirectoryName {
+                return url
+            }
+            if fallback == nil {
+                fallback = url
+            }
+        }
+        return fallback
+    }
+
+    /// `true` when `url` is a CoreML package directory (`.mlpackage` with `Manifest.json`, or `.mlmodelc`).
+    private func isModelPackage(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        if url.pathExtension.lowercased() == "mlmodelc" {
+            return true
+        }
+        let manifestURL = url.appendingPathComponent("Manifest.json", isDirectory: false)
+        return fileManager.fileExists(atPath: manifestURL.path)
     }
 
     private func setState(_ newState: ModelAssetState) {

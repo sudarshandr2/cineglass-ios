@@ -61,6 +61,8 @@ cineglass-ios/
 ├── App/
 │   ├── CineGlassApp.swift
 │   ├── AppState.swift
+│   ├── DarkroomState.swift                   # Stage 7 Darkroom coordinator (debounced preview + export)
+│   ├── DarkroomTab.swift / RenderProgressState.swift
 │   ├── Info.plist
 │   └── Assets.xcassets/
 │       ├── AppIcon.appiconset/
@@ -80,10 +82,12 @@ cineglass-ios/
 │   │   └── RenderRequest.swift               # Interactive Preview vs Full Cinema Export tier
 │   ├── Depth/
 │   │   ├── DepthEstimatorProtocol.swift      # Swappable interface (DepthPro2 / AVDepthData / Mock)
-│   │   ├── DepthPro2CoreMLEstimator.swift    # Stages 1–2: Global + sequential 3x3 tiled CoreML
+│   │   ├── DepthPro2CoreMLEstimator.swift    # Stages 1–2: Apple `res_854x480` + fresh MLState per pass
+│   │   ├── DepthPro2MetricMath.swift         # Apple f_px/(W·inverse_depth), aspect-fill crop, resample
+│   │   ├── DepthModelCrop.swift / DepthModelOutput.swift
 │   │   ├── TiledDepthFusion.swift            # Stages 3–5: Huber IRLS + cosine blend + HF fusion
 │   │   ├── NativeDepthFallback.swift         # Offline AVDepthData / heuristic fallback
-│   │   └── ModelDownloader.swift             # On-demand .mlpackage download + SHA256 verify
+│   │   └── ModelDownloader.swift             # URL / local Files install, compile, optional SHA-256, delete
 │   ├── OpticalEngine/                        # 23-Stage Physically-Based Lens Pipeline
 │   │   ├── OpticalPipeline.swift             # Metal graph + MTLHeap aliasing + memory tiering
 │   │   ├── PSFBaker.swift                    # Stage 7: Dual-sign RGBA16Float 13x8 PSF atlas baker
@@ -113,12 +117,16 @@ cineglass-ios/
 │   │       ├── PrintAndViewing.metal         # Steps 11–13: 2383/3513, print fade, viewing
 │   │       └── PerceptualExport.metal        # Steps 14–15: Hunt (Oklab), dye matrix, highlight desat
 │   ├── Pipeline/
-│   │   ├── MasterRenderCoordinator.swift     # Demosaic -> Optical (23) -> Film (V2) -> Export
+│   │   ├── MasterRenderCoordinator.swift     # Demosaic -> Optical (23) -> Film (V2) -> Export (+ cached depth, preview source)
+│   │   ├── LinearPreviewSource.swift         # ≤1024 px pre-demosaiced preview pixels for interactive edits
 │   │   └── MemoryBudgetMonitor.swift         # os_proc_available_memory() tier scaling
 │   ├── Storage/
 │   │   ├── PhotoKitSaver.swift               # Save 10-bit HEIF/PNG/JPEG + LensModel/CineGlass EXIF
-│   │   ├── DarkroomSessionStore.swift        # Local RAW + depth cache for non-destructive re-edit
-│   │   └── PresetStore.swift
+│   │   ├── DarkroomSessionStore.swift        # Local RAW + depth.bin + preview + session.json, LRU cap
+│   │   ├── DarkroomSessionRecord.swift / MetricDepthCacheCodec.swift
+│   │   ├── CineGlassRecipe.swift             # Saved Darkroom look (lens, aperture, stock, overrides)
+│   │   ├── PhotoImportInspector.swift        # PhotosPicker import dimensions + EXIF focal length
+│   │   └── PresetStore.swift                 # recipes.json persistence
 │   └── UI/
 │       ├── DesignSystem/
 │       │   ├── ThemeTokens.swift             # Obsidian/Tungsten tokens, SF Mono tabular digits
@@ -133,12 +141,18 @@ cineglass-ios/
 │       │   ├── ManualScrubberPopover.swift   # Precision thumb-zone slider + long-press reset
 │       │   └── ShutterActionBar.swift        # Darkroom thumb, mechanical shutter ring, Lab toggle
 │       ├── Darkroom/
-│       │   ├── DarkroomEditorView.swift      # PhotoKit import, lens swap, retroactive tap-to-focus
-│       │   ├── FilmLabSheet.swift            # Printer lights RGB, 2383/3513, halation, grain, fade
+│       │   ├── DarkroomEditorView.swift      # Saved sessions + PhotosPicker import, lens swap, tap-to-focus
+│       │   ├── DarkroomTopBar.swift / DarkroomCanvasView.swift / DarkroomLibraryView.swift
+│       │   ├── DarkroomBottomPanel.swift / DarkroomTabBar.swift
+│       │   ├── LensEditorPanel.swift         # 6 lenses, virtual aperture, pipeline mode
+│       │   ├── FilmLabSheet.swift            # Film stocks, negative EV, printer lights RGB, contrast, halation, grain, fade
+│       │   ├── PrinterLightsEditor.swift / RecipesPanel.swift
 │       │   ├── CompareSplitView.swift        # Before/After swipe curtain
-│       │   └── RenderProgressHUD.swift       # Live stage readout ("Stage 15/23 · Gathering Bokeh")
+│       │   ├── FocusTargetReticle.swift      # Retroactive focus reticle + metric distance readout
+│       │   └── RenderProgressHUD.swift       # Live stage readout ("Stage 15/23 · …") + depth badge
 │       └── Onboarding/
-│           └── ModelDownloadSheet.swift      # First-run Depth Pro 2 download & verification UI
+│           ├── ModelDownloadSheet.swift      # Depth Pro 2 URL / Files import, verification, remove UI
+│           └── ModelInstallerModel.swift     # @Observable model installer state
 ├── Resources/
 │   ├── LensProfiles/
 │   │   ├── hc_50_f35.json                    # Hasselblad HC 50mm F3.5 II (31mm F2.2 equiv)
@@ -159,7 +173,8 @@ cineglass-ios/
     │   ├── DepthTilingMathTests.swift
     │   ├── CoCAndPSFTests.swift
     │   ├── FilmV2ColorMathTests.swift
-    │   └── LensProfileDecodingTests.swift
+    │   ├── LensProfileDecodingTests.swift
+    │   └── DarkroomSessionTests.swift          # Stage 7 session store, presets, state, Depth Pro 2 alignment
     └── PythonReference/                      # Local Windows verification suite
         ├── requirements.txt
         ├── render_psf_chart.py               # Renders 6x6 Front/Rear PSF sheets + 1/40 size strip
@@ -325,4 +340,5 @@ All 15 steps execute in floating-point linear, analytical density, and Oklab col
 | **Stage 4** | V2 Physical Film Engine in Metal (all 15 steps) + 4 Film Stock JSONs + `PhotoKitSaver` | Metal parity vs. Python reference (PSNR > 45 dB); real iPhone capture processes and saves to Photos with custom EXIF | `stage-4-film-v2` |
 | **Stage 5** | `DepthPro2CoreMLEstimator` (Stages 1–5), `ModelDownloader`, `NativeDepthFallback`, Dual-Sign `RGBA16Float` 13×8 `PSFBaker` (Stage 7), `CoCAndTileBounds` (Stages 6, 8–9) | `DepthTilingMathTests` & `CoCAndPSFTests` pass ($\sum \text{PSF} = 1.0 \pm 10^{-4}$ per RGB channel); sequential tiling within RAM cap | `stage-5-depth-psf` |
 | **Stage 6** | Full 23-Stage Optical Metal Renderer (Stages 10–23: Pull-Push, speculars, 4-layer occlusion, 448/384 radial gather, RL bokeh splat, MAP defringe, finishing, `MTLHeap`) | All `.metal` kernels compile cleanly; peak RAM < 1.8 GB on device; distinct chromatic front/rear bokeh across all 6 lenses | `stage-6-optical-23` |
-| **Stage 7** | Darkroom Re-Creation UI (`DarkroomEditorView`, `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`, `ModelDownloadSheet`) & Final Release Polish | Full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; final HIG audit passes | `stage-7-release` |
+| **Stage 7** | Functional Darkroom Re-Creation (`DarkroomSessionStore`, `PresetStore`, `DarkroomState`, `DarkroomEditorView`, `FilmLabSheet`, `CompareSplitView`, `RenderProgressHUD`), Apple `DepthPro2-coreml` runtime alignment (`res_854x480` + fresh `MLState` per pass), URL + local Files Model Installer | Full capture → Darkroom lens swap → retroactive tap-to-focus → export works offline; functional UI review gate passes | `stage-7-release` |
+| **Stage 8** | **Full UI Redesign & Native iOS 26/27 Liquid Glass Polish** — bespoke visual restyling across Viewfinder, Darkroom and Onboarding; iOS 26/27 Liquid Glass materials, morphing transitions, typography and motion craft; final HIG / accessibility (VoiceOver, Dynamic Type, Reduce Motion) audit on physical iPhone | Visual redesign ships with zero deprecated APIs, 0 P0/P1 design findings on a 4-skill audit, smooth 120 Hz feel on device, CI green and unsigned IPA sideloaded | `stage-8-ui-redesign` |

@@ -8,7 +8,7 @@ import Foundation
 /// * print contrast and saturation from the stock's `timing` block
 /// * grain enabled at the stock's sigma, halation at the stock's strength
 /// * negative / print fade toggles from the stock profile
-struct LabTimingOverrides: Sendable, Equatable {
+struct LabTimingOverrides: Sendable, Equatable, Codable {
     /// Manual negative exposure offset in stops (`-3.0 ... +3.0`). `nil` = automatic 7-class key.
     var negativeExposureEV: Float?
     /// Manual R/G/B printer lights on the `0...50` cinema scale (neutral `25/25/25`). `nil` = automatic trim.

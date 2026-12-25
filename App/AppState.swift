@@ -18,6 +18,8 @@ final class AppState {
     let camera: CameraActor
     let haptics: HapticsEngine
     let photoSaver: PhotoKitSaver
+    /// Non-destructive Darkroom session store (`Application Support/DarkroomSessions`).
+    let sessionStore: DarkroomSessionStore
 
     // MARK: Camera & control state
 
@@ -33,6 +35,8 @@ final class AppState {
     var lastCapture: CaptureSummary?
     /// Companion HEIF/JPEG bytes from the last capture (source for the thumbnail + inspector).
     var lastThumbnailData: Data?
+    /// Darkroom session persisted for the last capture; the bottom-left thumbnail opens it.
+    var lastCaptureSessionId: UUID?
     var captureError: String?
     /// Transient non-blocking PhotoKit notice (e.g. add-only Photos permission denied).
     var photoSaveNotice: String?
@@ -61,7 +65,8 @@ final class AppState {
         camera: CameraActor = CameraActor(),
         bundle: Bundle = .main,
         haptics: HapticsEngine = .shared,
-        photoSaver: PhotoKitSaver = .shared
+        photoSaver: PhotoKitSaver = .shared,
+        sessionStore: DarkroomSessionStore = .shared
     ) {
         let loadedLenses = LensProfileLoader.loadAll(from: bundle)
         let loadedFilmStocks = FilmStockLoader.loadAll(from: bundle)
@@ -88,6 +93,7 @@ final class AppState {
         self.camera = camera
         self.haptics = haptics
         self.photoSaver = photoSaver
+        self.sessionStore = sessionStore
         self.lenses = loadedLenses
         self.filmStocks = loadedFilmStocks
         self.selectedLens = initialLens
@@ -548,6 +554,7 @@ final class AppState {
         }
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
         lastThumbnailData = result.encodedData ?? payload.heifData
+        await persistCaptureSession(payload: payload, depthMap: result.depthMap)
         guard let encodedData = result.encodedData else {
             lastCapture?.photoSaveStatus = .failed
             showPhotoSaveNotice("Optical + film render finished, but export encoding failed.")
@@ -571,6 +578,31 @@ final class AppState {
         }
     }
 
+    /// Persists the capture into the non-destructive Darkroom session store (RAW DNG / companion
+    /// HEIF, cached `MetricDepthMap`, rendered preview, and active lens / film parameters) so the
+    /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` ready for retroactive
+    /// lens swapping and tap-to-focus. Best-effort: failures never affect the Photos save.
+    private func persistCaptureSession(payload: CapturedFramePayload, depthMap: MetricDepthMap?) async {
+        guard let lens = selectedLens, let stock = selectedFilmStockProfile else { return }
+        do {
+            let record = try await sessionStore.saveCaptureSession(
+                payload: payload,
+                depthMap: depthMap,
+                previewJPEGData: lastThumbnailData,
+                lensId: lens.id,
+                aperture: controlState.aperture,
+                focusPoint: nil,
+                focusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
+                filmStockId: stock.id,
+                labTimingOverrides: filmTimingOverrides(),
+                pipelineMode: .cinemaFull
+            )
+            lastCaptureSessionId = record.id
+        } catch {
+            // Session caching is best-effort; the capture is still rendered and saved to Photos.
+        }
+    }
+
     /// Runs the 15-step Film V2 Metal pipeline off-MainActor, publishes the rendered preview and
     /// summary, then saves the rendered HEIC/JPEG + custom EXIF through PhotoKit. A Film V2 or
     /// Photos failure never drops the captured preview.
@@ -578,6 +610,7 @@ final class AppState {
         guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
+            await persistCaptureSession(payload: payload, depthMap: nil)
             showPhotoSaveNotice("Film V2 Metal engine unavailable · showing RAW preview.")
             return
         }
@@ -594,6 +627,7 @@ final class AppState {
 
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
         lastThumbnailData = render.encodedData ?? payload.heifData
+        await persistCaptureSession(payload: payload, depthMap: nil)
         guard let encodedData = render.encodedData else {
             lastCapture?.photoSaveStatus = .failed
             showPhotoSaveNotice("Film V2 rendered, but export encoding failed.")

@@ -105,10 +105,32 @@ enum RawDemosaic {
         return texture
     }
 
-    /// Fallback path for HEIF / JPEG captures (and future Darkroom imports).
+    /// Fallback path for HEIF / JPEG captures and Darkroom imports (ProRAW-free photos).
+    ///
+    /// Non-identity EXIF orientations (common in Photos library HEIC / JPEG imports) are baked in
+    /// through ImageIO's full-resolution transforming thumbnail path so the linear texture is
+    /// upright and shares the orientation of the Photos preview.
     static func linearFromEncodedImage(data: Data, device: MTLDevice) throws -> MTLTexture {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw RawDemosaicError.imageDecodeFailed
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let sourceWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let sourceHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        var decoded: CGImage?
+        if orientation != 1, sourceWidth > 0, sourceHeight > 0 {
+            let uprightOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(sourceWidth, sourceHeight)
+            ]
+            decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, uprightOptions as CFDictionary)
+        }
+        if decoded == nil {
+            decoded = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image = decoded else {
             throw RawDemosaicError.imageDecodeFailed
         }
         let width = image.width

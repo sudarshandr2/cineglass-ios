@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Left action-bar button: shows a downsampled thumbnail of the last captured HEIF, or the
-/// darkroom aperture glyph when there is no capture yet. Opens the Capture Inspector sheet.
+/// darkroom aperture glyph when there is no capture yet. Opens the Stage 7 Darkroom editor.
 struct CaptureThumbnailButton: View {
     let thumbnailData: Data?
     /// Lightweight identity of the last capture (timestamp) so `.task(id:)` never compares
@@ -40,8 +40,8 @@ struct CaptureThumbnailButton: View {
         }
         .accessibilityLabel(
             summaryText == nil
-                ? "Capture inspector, no captures yet"
-                : "Last capture, open capture inspector"
+                ? "Open Darkroom, no captures yet"
+                : "Last capture, open Darkroom editor"
         )
         .accessibilityValue(summaryText ?? "")
     }

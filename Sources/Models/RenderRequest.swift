@@ -48,7 +48,7 @@ enum RenderQualityTier: String, Sendable, Codable, Equatable {
 }
 
 /// Radiometric execution mode of `MasterRenderCoordinator` (PLAN.md §4.1).
-enum PipelineMode: String, Sendable, Codable, Equatable {
+enum PipelineMode: String, Sendable, Codable, Equatable, CaseIterable {
     /// Film V2 Steps 1–5 → Optical Stages 1–23 → Film V2 Steps 6–15 (default).
     case cinemaFull
     /// Linear demosaic → Optical Stages 1–23 → sRGB export.
@@ -62,6 +62,24 @@ enum PipelineMode: String, Sendable, Codable, Equatable {
         case .cinemaFull: "Optical23+FilmV2"
         case .opticalOnly: "Optical23"
         case .filmOnly: "FilmV2"
+        }
+    }
+
+    /// Human-readable label used by the Darkroom pipeline picker and recipe rows.
+    var displayName: String {
+        switch self {
+        case .cinemaFull: "Cinema Full"
+        case .opticalOnly: "Optical Only"
+        case .filmOnly: "Film Only"
+        }
+    }
+
+    /// Compact spoken description for VoiceOver value announcements.
+    var accessibilityDescription: String {
+        switch self {
+        case .cinemaFull: "Cinema Full, optical 23 stages plus Film V2"
+        case .opticalOnly: "Optical Only, 23 stages without film"
+        case .filmOnly: "Film Only, Film V2 without optical stages"
         }
     }
 }

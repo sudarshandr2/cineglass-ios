@@ -8,7 +8,7 @@ import SwiftUI
 /// `ManualScrubberPopover` floating directly above the deck.
 struct CameraRootView: View {
     @State private var appState = AppState()
-    @State private var isInspectorPresented = false
+    @State private var isDarkroomPresented = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -39,14 +39,8 @@ struct CameraRootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             HapticsEngine.shared.handleScenePhase(isActive: newPhase == .active)
         }
-        .sheet(isPresented: $isInspectorPresented) {
-            CaptureInspectorSheet(
-                summary: appState.lastCapture,
-                thumbnailData: appState.lastThumbnailData
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(ThemeTokens.obsidian)
+        .fullScreenCover(isPresented: $isDarkroomPresented) {
+            DarkroomEditorView(initialSessionId: appState.lastCaptureSessionId)
         }
     }
 
@@ -152,7 +146,7 @@ struct CameraRootView: View {
             ParameterControlStrip(appState: appState)
 
             ShutterActionBar(appState: appState) {
-                isInspectorPresented = true
+                isDarkroomPresented = true
             }
             .padding(.horizontal, ThemeTokens.Spacing.lg)
         }

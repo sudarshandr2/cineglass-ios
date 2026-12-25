@@ -34,6 +34,8 @@ struct MasterRenderResult: @unchecked Sendable {
     let filmRender: FilmRenderOutput?
     let optical: OpticalRenderResult?
     let depthSource: DepthSource?
+    /// The metric depth map consumed by the optical stages (cacheable for non-destructive re-edits).
+    let depthMap: MetricDepthMap?
     let opticalMilliseconds: Double
     let filmMilliseconds: Double
     let totalMilliseconds: Double
@@ -83,9 +85,14 @@ final class MasterRenderCoordinator: Sendable {
     // MARK: - Public entry points
 
     /// Renders a captured frame through the requested pipeline mode.
+    ///
+    /// `cachedDepthMap` lets the Darkroom reuse a persisted `MetricDepthMap` (from a saved session
+    /// or a previous interactive render) so lens / aperture / focus / film edits never re-run
+    /// CoreML depth inference. When `nil`, the optical pipeline estimates depth itself.
     func render(
         payload: CapturedFramePayload,
         request: RenderRequest,
+        cachedDepthMap: MetricDepthMap? = nil,
         progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
     ) async throws -> MasterRenderResult {
         let clock = ContinuousClock()
@@ -109,11 +116,52 @@ final class MasterRenderCoordinator: Sendable {
         return try await renderResolved(
             inputTexture: inputTexture,
             metadata: payload.metadata,
-            depthMap: nil,
+            depthMap: cachedDepthMap,
             depthArchive: depthArchive,
             request: request,
             progress: progress,
             demosaicMilliseconds: demosaicMilliseconds
+        )
+    }
+
+    /// Demosaics `payload` once and returns a ≤ `maxLongEdge` linear RGB preview source for the
+    /// Darkroom's `.interactivePreview` render loop. The full-resolution dimensions are reported so
+    /// tap-to-focus pixel coordinates can be mapped correctly for `.fullCinemaExport`.
+    func makePreviewSource(
+        payload: CapturedFramePayload,
+        maxLongEdge: Int = 1024
+    ) async throws -> LinearPreviewSource {
+        guard let metalDevice = MTLCreateSystemDefaultDevice() else {
+            throw MasterRenderError.metalUnavailable
+        }
+        let fullTexture: MTLTexture
+        do {
+            fullTexture = try autoreleasepool {
+                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
+            }
+        } catch {
+            throw MasterRenderError.invalidInput(error.localizedDescription)
+        }
+        let sourceWidth = fullTexture.width
+        let sourceHeight = fullTexture.height
+        guard sourceWidth > 0, sourceHeight > 0 else {
+            throw MasterRenderError.invalidInput("Demosaiced preview texture has zero dimensions.")
+        }
+        let resized: (rgb: [Float], width: Int, height: Int)
+        do {
+            resized = try await opticalPipeline.readDownsampledTextureRGB(
+                fullTexture,
+                maxLongEdge: max(maxLongEdge, 1)
+            )
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        return LinearPreviewSource(
+            rgb: resized.rgb,
+            width: resized.width,
+            height: resized.height,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight
         )
     }
 
@@ -216,6 +264,7 @@ final class MasterRenderCoordinator: Sendable {
             filmRender: film,
             optical: nil,
             depthSource: nil,
+            depthMap: nil,
             opticalMilliseconds: 0,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + film.renderMilliseconds,
@@ -305,6 +354,7 @@ final class MasterRenderCoordinator: Sendable {
             filmRender: nil,
             optical: optical,
             depthSource: optical.depthSource,
+            depthMap: optical.depthMap,
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: 0,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds,
@@ -385,6 +435,7 @@ final class MasterRenderCoordinator: Sendable {
             filmRender: film,
             optical: optical,
             depthSource: optical.depthSource,
+            depthMap: optical.depthMap,
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,

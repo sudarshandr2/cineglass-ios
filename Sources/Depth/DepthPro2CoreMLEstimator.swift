@@ -2,14 +2,6 @@ import CoreML
 import CoreVideo
 import Foundation
 
-/// Local result of one CoreML depth prediction.
-private struct ModelDepthOutput: Sendable {
-    let width: Int
-    let height: Int
-    /// Row-major metric inverse depth in `1/m`.
-    let inverseDepth: [Float]
-}
-
 /// One overlapping source-image tile rectangle (pixel bounds, exclusive max).
 private struct DepthTileRegion: Sendable, Equatable {
     let x0: Int
@@ -27,29 +19,43 @@ private enum DepthInputLayout {
     case hw
 }
 
-/// CoreML Depth Pro 2 (`depthpro2-s_w4`) estimator implementing Optical Stages 1–5.
+/// CoreML Depth Pro 2 (`apple/DepthPro2-coreml`, `depthpro2-s_w4.mlpackage`) estimator implementing
+/// Optical Stages 1–5 and aligned with Apple's published runtime contract:
 ///
-/// * Stage 1 — resizes the source image to 854×480 float16 and runs a global
-///   CoreML prediction inside `autoreleasepool {}` to obtain metric inverse depth
-///   `D_global` plus pixel focal length `f_px` (EXIF primary, model FOV fallback).
-/// * Stage 2 — partitions the source into overlapping 3×3 (or 2×2 under memory
-///   pressure) tiles with 20% overlap and runs each tile strictly sequentially
-///   inside its own `autoreleasepool {}`, immediately handing the tile output to
-///   `TiledDepthFusion` and releasing CoreML feature providers before the next tile.
-/// * Stages 3–5 — Huber IRLS alignment, raised-cosine seam blending, and
-///   high-frequency contour fusion onto the global metric baseline.
+/// * **Multi-function package.** The compiled package is loaded with
+///   `MLModelConfiguration.functionName = "res_854x480"` (falling back to the package default when
+///   that function is absent) so the 854×480 `res_854x480` function runs.
+/// * **Temporal window isolation.** `w4` keeps a 4-frame temporal window inside Core ML state, so
+///   every independent pass — the global baseline and each 3×3 tile — creates a **fresh
+///   `MLState`** via `model.makeState()` and passes it to `prediction(from:using:)`. Frames from
+///   one tile or photo can never leak into another.
+/// * **Apple tensor contract.** Input `frame`: float16 `MLMultiArray` `(1, 3, 480, 854)`, RGB in
+///   `[0, 1]`, prepared with Apple's aspect-fill crop; output `inverse_depth` `(1, 480, 854)` is
+///   normalized by the focal length.
+/// * **Exact metric conversion.** `depthMeters = f_px / (W * max(inverse_depth, 1e-6))`, where
+///   `f_px` is the focal length in pixels of the model's H×W frame (EXIF 35mm-equivalent scaled by
+///   the aspect-fill crop). `MetricDepthMap` stores the consistent inverse `1.0 / depthMeters`.
+/// * **Stages 2–5.** Sequential 3×3 (or 2×2 under memory pressure) overlapping tiles with 20%
+///   overlap, each inside its own `autoreleasepool`, Huber IRLS alignment, raised-cosine seam
+///   blending, and high-frequency contour fusion onto the global metric baseline.
 ///
-/// Automatically falls back to `NativeDepthFallback` (`AVDepthData` / smooth metric
-/// plane) whenever the model has not been downloaded yet.
+/// Automatically falls back to `NativeDepthFallback` (`AVDepthData` / smooth metric plane)
+/// whenever the model has not been downloaded yet.
 actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     static let modelInputWidth = 854
     static let modelInputHeight = 480
+    /// Apple's default multi-resolution function inside `depthpro2-*_w4.mlpackage`.
+    static let modelFunctionName = "res_854x480"
     static let maximumFusionDimension = 1536
     static let tileOverlapFraction = 0.20
+    /// Minimum clamp for the normalized inverse depth (Apple model card formula).
+    static let minimumNormalizedInverseDepth: Double = 1e-6
 
-    private let model: MLModel?
+    private var model: MLModel?
     private let fallback: NativeDepthFallback
     private let modelURL: URL?
+    private var modelInputWidth: Int
+    private var modelInputHeight: Int
 
     init(
         modelURL: URL? = DepthPro2CoreMLEstimator.defaultCompiledModelURL(),
@@ -57,13 +63,15 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     ) {
         self.modelURL = modelURL
         self.fallback = fallback
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndNeuralEngine
-        configuration.allowLowPrecisionAccumulationOnGPU = true
-        if let modelURL, FileManager.default.fileExists(atPath: modelURL.path) {
-            self.model = try? MLModel(contentsOf: modelURL, configuration: configuration)
-        } else {
-            self.model = nil
+        self.model = nil
+        self.modelInputWidth = Self.modelInputWidth
+        self.modelInputHeight = Self.modelInputHeight
+        // Synchronous nonisolated init: load directly from the static helper (no actor hop).
+        if let modelURL, FileManager.default.fileExists(atPath: modelURL.path),
+           let loaded = Self.loadModel(at: modelURL) {
+            self.model = loaded.model
+            self.modelInputWidth = loaded.inputWidth
+            self.modelInputHeight = loaded.inputHeight
         }
     }
 
@@ -76,13 +84,149 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     }
 
     /// `true` when a compiled CoreML model is loaded and ready for tiled inference.
+    /// Re-checks the compiled model on disk so a model installed from the Model Installer sheet
+    /// starts working without restarting the app.
     var isModelAvailable: Bool {
-        model != nil
+        loadModelIfAvailable()
+        return model != nil
+    }
+
+    // MARK: - Model loading (Apple multi-function + stateful package)
+
+    /// Model configuration for Apple's published package: `.cpuAndGPU` (Apple's benchmark shows the
+    /// GPU path is faster than the Neural Engine for Depth Pro 2) and the `res_854x480` function.
+    nonisolated static func makeConfiguration(
+        functionName: String? = DepthPro2CoreMLEstimator.modelFunctionName
+    ) -> MLModelConfiguration {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuAndGPU
+        configuration.allowLowPrecisionAccumulationOnGPU = true
+        if let functionName, !functionName.isEmpty {
+            configuration.functionName = functionName
+        }
+        return configuration
+    }
+
+    /// Loads a compiled package, preferring Apple's `res_854x480` function and falling back to the
+    /// package's default function when that name is not present.
+    nonisolated static func loadModel(
+        at url: URL
+    ) -> (model: MLModel, inputWidth: Int, inputHeight: Int)? {
+        if let configured = try? MLModel(
+            contentsOf: url,
+            configuration: makeConfiguration(functionName: modelFunctionName)
+        ) {
+            let dimensions = resolvedInputDimensions(of: configured)
+            return (configured, dimensions.width, dimensions.height)
+        }
+        if let defaultModel = try? MLModel(
+            contentsOf: url,
+            configuration: makeConfiguration(functionName: nil)
+        ) {
+            let dimensions = resolvedInputDimensions(of: defaultModel)
+            return (defaultModel, dimensions.width, dimensions.height)
+        }
+        return nil
+    }
+
+    /// Reads `(1, 3, H, W)` shape from the loaded function's `frame` input, falling back to the
+    /// package default 854×480.
+    nonisolated static func resolvedInputDimensions(of model: MLModel) -> (width: Int, height: Int) {
+        let description = model.modelDescription
+        let input = description.inputDescriptionsByName["frame"]
+            ?? description.inputDescriptionsByName.first?.value
+        if let shape = input?.multiArrayConstraint?.shape.map({ $0.intValue }), shape.count == 4 {
+            let height = shape[2]
+            let width = shape[3]
+            if width > 0, height > 0 {
+                return (width, height)
+            }
+        }
+        if let image = input?.imageConstraint, image.pixelsWide > 0, image.pixelsHigh > 0 {
+            return (image.pixelsWide, image.pixelsHigh)
+        }
+        return (modelInputWidth, modelInputHeight)
+    }
+
+    private func loadModelIfAvailable() {
+        guard model == nil, let modelURL, FileManager.default.fileExists(atPath: modelURL.path) else {
+            return
+        }
+        guard let loaded = Self.loadModel(at: modelURL) else { return }
+        model = loaded.model
+        modelInputWidth = loaded.inputWidth
+        modelInputHeight = loaded.inputHeight
+    }
+
+    // MARK: - Apple metric conversion (delegates to pure DepthPro2MetricMath)
+
+    /// Apple Depth Pro 2 model card: `inverse_depth` is normalized by the focal length, so
+    /// `depthMeters = focalLengthPx / (W * max(normalizedInverseDepth, 1e-6))`, with `f_px` the focal
+    /// length in pixels of the model's H×W frame.
+    nonisolated static func metricDepthMeters(
+        normalizedInverseDepth: Float,
+        modelWidth: Int,
+        focalLengthPx: Double
+    ) -> Double {
+        DepthPro2MetricMath.metricDepthMeters(
+            normalizedInverseDepth: normalizedInverseDepth,
+            modelWidth: modelWidth,
+            focalLengthPx: focalLengthPx
+        )
+    }
+
+    /// Consistent inverse metric depth (`1 / depthMeters`) stored inside `MetricDepthMap`.
+    nonisolated static func inverseDepth(
+        normalizedInverseDepth: Float,
+        modelWidth: Int,
+        focalLengthPx: Double
+    ) -> Double {
+        DepthPro2MetricMath.inverseDepth(
+            normalizedInverseDepth: normalizedInverseDepth,
+            modelWidth: modelWidth,
+            focalLengthPx: focalLengthPx
+        )
+    }
+
+    /// Focal length in pixels of the model's `modelWidth × modelHeight` frame.
+    nonisolated static func modelFocalLengthPx(
+        equivalentFocalLength35mm: Double,
+        sourceWidth: Int,
+        cropWidthPx: Int,
+        modelWidth: Int
+    ) -> Double {
+        DepthPro2MetricMath.modelFocalLengthPx(
+            equivalentFocalLength35mm: equivalentFocalLength35mm,
+            sourceWidth: sourceWidth,
+            cropWidthPx: cropWidthPx,
+            modelWidth: modelWidth
+        )
+    }
+
+    /// Apple's demo preprocessing: aspect-fill scale (`max(W/w, H/h)`) with a centered crop of the
+    /// region `[x0, x1) × [y0, y1)` onto the model's H×W frame.
+    nonisolated static func aspectFillCrop(
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        modelWidth: Int = DepthPro2CoreMLEstimator.modelInputWidth,
+        modelHeight: Int = DepthPro2CoreMLEstimator.modelInputHeight
+    ) -> DepthModelCrop {
+        DepthPro2MetricMath.aspectFillCrop(
+            x0: x0,
+            y0: y0,
+            x1: x1,
+            y1: y1,
+            modelWidth: modelWidth,
+            modelHeight: modelHeight
+        )
     }
 
     // MARK: - DepthEstimatorProtocol
 
     func estimateMetricDepth(for input: DepthEstimationInput) async throws -> MetricDepthMap {
+        loadModelIfAvailable()
         guard let model else {
             return try await fallback.estimateMetricDepth(for: input)
         }
@@ -97,22 +241,39 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             exifFocalLength35mm: input.exifFocalLength35mm,
             model: model
         )
+        let modelWidth = modelInputWidth
+        let modelHeight = modelInputHeight
 
-        // --- Stage 1: global metric baseline (854×480 float16) --------------------
-        let globalRGB = Self.resizeRGB(
+        // --- Stage 1: global metric baseline (854×480 float16, fresh MLState) -------
+        let globalCrop = Self.aspectFillCrop(
+            x0: 0,
+            y0: 0,
+            x1: input.width,
+            y1: input.height,
+            modelWidth: modelWidth,
+            modelHeight: modelHeight
+        )
+        let globalHalf = Self.modelInputHalf(
             sourceRGB,
             width: input.width,
             height: input.height,
-            toWidth: Self.modelInputWidth,
-            toHeight: Self.modelInputHeight
+            crop: globalCrop,
+            modelWidth: modelWidth,
+            modelHeight: modelHeight
         )
-        let globalHalf = globalRGB.map { Float16(min(max($0, 0), 1)) }
+        let globalFocalPx = Self.modelFocalLengthPx(
+            equivalentFocalLength35mm: equivalentFocalMM,
+            sourceWidth: input.width,
+            cropWidthPx: globalCrop.width,
+            modelWidth: modelWidth
+        )
         let globalOutput: ModelDepthOutput = try autoreleasepool {
             try Self.predictDepth(
                 model: model,
                 inputRGBHalf: globalHalf,
-                inputWidth: Self.modelInputWidth,
-                inputHeight: Self.modelInputHeight
+                inputWidth: modelWidth,
+                inputHeight: modelHeight,
+                focalLengthPxModel: globalFocalPx
             )
         }
 
@@ -125,6 +286,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         let workingHeight = max(Int((Double(input.height) * workingScale).rounded()), 1)
         let globalDepthWorking = Self.resampleDepthMeters(
             output: globalOutput,
+            crop: globalCrop,
+            regionX0: 0,
+            regionY0: 0,
+            regionWidth: Double(input.width),
+            regionHeight: Double(input.height),
             targetWidth: workingWidth,
             targetHeight: workingHeight
         )
@@ -157,27 +323,37 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
 
         for region in regions {
-            let crop = Self.cropRGB(
+            // Each tile is its own independent prediction: aspect-fill crop, fresh MLState.
+            let crop = Self.aspectFillCrop(
+                x0: region.x0,
+                y0: region.y0,
+                x1: region.x1,
+                y1: region.y1,
+                modelWidth: modelWidth,
+                modelHeight: modelHeight
+            )
+            let tileHalf = Self.modelInputHalf(
                 sourceRGB,
                 width: input.width,
                 height: input.height,
-                region: region
+                crop: crop,
+                modelWidth: modelWidth,
+                modelHeight: modelHeight
             )
-            let tileRGB = Self.resizeRGB(
-                crop.rgb,
-                width: crop.width,
-                height: crop.height,
-                toWidth: Self.modelInputWidth,
-                toHeight: Self.modelInputHeight
+            let tileFocalPx = Self.modelFocalLengthPx(
+                equivalentFocalLength35mm: equivalentFocalMM,
+                sourceWidth: input.width,
+                cropWidthPx: crop.width,
+                modelWidth: modelWidth
             )
-            let tileHalf = tileRGB.map { Float16(min(max($0, 0), 1)) }
-            // One tile at a time: feature providers are released at closure exit.
+            // One tile at a time: feature providers and MLState are released at closure exit.
             let tileOutput: ModelDepthOutput = try autoreleasepool {
                 try Self.predictDepth(
                     model: model,
                     inputRGBHalf: tileHalf,
-                    inputWidth: Self.modelInputWidth,
-                    inputHeight: Self.modelInputHeight
+                    inputWidth: modelWidth,
+                    inputHeight: modelHeight,
+                    focalLengthPxModel: tileFocalPx
                 )
             }
 
@@ -203,6 +379,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
 
             var tileDepth = Self.resampleDepthMeters(
                 output: tileOutput,
+                crop: crop,
+                regionX0: Double(region.x0),
+                regionY0: Double(region.y0),
+                regionWidth: Double(region.x1 - region.x0),
+                regionHeight: Double(region.y1 - region.y0),
                 targetWidth: tileWidth,
                 targetHeight: tileHeight
             )
@@ -365,6 +546,66 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return 50.0
     }
 
+    // MARK: - Model input preparation (Apple aspect-fill + float16 NCHW)
+
+    /// Crops the aspect-fill region out of `sourceRGB` and resamples it to the model's H×W frame,
+    /// returning row-major RGB float16 values in `[0, 1]`.
+    static func modelInputHalf(
+        _ sourceRGB: [Float],
+        width: Int,
+        height: Int,
+        crop: DepthModelCrop,
+        modelWidth: Int,
+        modelHeight: Int
+    ) -> [Float16] {
+        let cropWidth = crop.width
+        let cropHeight = crop.height
+        guard width > 0, height > 0, cropWidth > 0, cropHeight > 0,
+              sourceRGB.count >= width * height * 3,
+              crop.x0 >= 0, crop.y0 >= 0, crop.x1 <= width, crop.y1 <= height else {
+            return [Float16](repeating: 0, count: max(modelWidth * modelHeight * 3, 0))
+        }
+        // Bilinear resample from the crop rect directly into the model's H×W frame.
+        var output = [Float16](repeating: 0, count: modelWidth * modelHeight * 3)
+        let scaleX = Double(cropWidth) / Double(max(modelWidth, 1))
+        let scaleY = Double(cropHeight) / Double(max(modelHeight, 1))
+        for y in 0..<modelHeight {
+            let sourceY = min(
+                max(Double(crop.y0) + (Double(y) + 0.5) * scaleY - 0.5, Double(crop.y0)),
+                Double(crop.y1 - 1)
+            )
+            let y0 = Int(floor(sourceY))
+            let y1 = min(y0 + 1, crop.y1 - 1)
+            let fy = Float(sourceY - Double(y0))
+            for x in 0..<modelWidth {
+                let sourceX = min(
+                    max(Double(crop.x0) + (Double(x) + 0.5) * scaleX - 0.5, Double(crop.x0)),
+                    Double(crop.x1 - 1)
+                )
+                let x0 = Int(floor(sourceX))
+                let x1 = min(x0 + 1, crop.x1 - 1)
+                let fx = Float(sourceX - Double(x0))
+                let i00 = (y0 * width + x0) * 3
+                let i10 = (y0 * width + x1) * 3
+                let i01 = (y1 * width + x0) * 3
+                let i11 = (y1 * width + x1) * 3
+                let outIndex = (y * modelWidth + x) * 3
+                let w00 = (1 - fx) * (1 - fy)
+                let w10 = fx * (1 - fy)
+                let w01 = (1 - fx) * fy
+                let w11 = fx * fy
+                for channel in 0..<3 {
+                    let value = sourceRGB[i00 + channel] * w00
+                        + sourceRGB[i10 + channel] * w10
+                        + sourceRGB[i01 + channel] * w01
+                        + sourceRGB[i11 + channel] * w11
+                    output[outIndex + channel] = Float16(min(max(value, 0), 1))
+                }
+            }
+        }
+        return output
+    }
+
     // MARK: - Array resampling helpers
 
     /// Bilinear RGB resize (`source` row-major RGB, returns `targetWidth*targetHeight*3`).
@@ -416,67 +657,28 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return output
     }
 
-    private static func cropRGB(
-        _ source: [Float],
-        width: Int,
-        height: Int,
-        region: DepthTileRegion
-    ) -> (rgb: [Float], width: Int, height: Int) {
-        let cropWidth = max(region.x1 - region.x0, 0)
-        let cropHeight = max(region.y1 - region.y0, 0)
-        guard cropWidth > 0, cropHeight > 0, source.count >= width * height * 3 else {
-            return ([], 0, 0)
-        }
-        var output = [Float](repeating: 0, count: cropWidth * cropHeight * 3)
-        for y in 0..<cropHeight {
-            let sourceRow = (region.y0 + y) * width
-            let outRow = y * cropWidth
-            for x in 0..<cropWidth {
-                let sourceIndex = (sourceRow + region.x0 + x) * 3
-                let outIndex = (outRow + x) * 3
-                output[outIndex] = source[sourceIndex]
-                output[outIndex + 1] = source[sourceIndex + 1]
-                output[outIndex + 2] = source[sourceIndex + 2]
-            }
-        }
-        return (output, cropWidth, cropHeight)
-    }
-
-    /// Bilinearly resamples model inverse depth and converts it to metric depth meters.
-    private static func resampleDepthMeters(
+    /// Resamples one model depth output (covering `crop`, given in absolute source pixels) onto a
+    /// `targetWidth × targetHeight` canvas that spans the source region; see `DepthPro2MetricMath`.
+    static func resampleDepthMeters(
         output: ModelDepthOutput,
+        crop: DepthModelCrop,
+        regionX0: Double,
+        regionY0: Double,
+        regionWidth: Double,
+        regionHeight: Double,
         targetWidth: Int,
         targetHeight: Int
     ) -> [Double] {
-        guard output.width > 0, output.height > 0, targetWidth > 0, targetHeight > 0 else {
-            return [Double](repeating: 3.0, count: max(targetWidth * targetHeight, 0))
-        }
-        var depth = [Double](repeating: 3.0, count: targetWidth * targetHeight)
-        let scaleX = Double(output.width) / Double(targetWidth)
-        let scaleY = Double(output.height) / Double(targetHeight)
-        for y in 0..<targetHeight {
-            let sourceY = min(max((Double(y) + 0.5) * scaleY - 0.5, 0.0), Double(output.height - 1))
-            let y0 = Int(floor(sourceY))
-            let y1 = min(y0 + 1, output.height - 1)
-            let fy = sourceY - Double(y0)
-            for x in 0..<targetWidth {
-                let sourceX = min(max((Double(x) + 0.5) * scaleX - 0.5, 0.0), Double(output.width - 1))
-                let x0 = Int(floor(sourceX))
-                let x1 = min(x0 + 1, output.width - 1)
-                let fx = sourceX - Double(x0)
-                let v00 = Double(output.inverseDepth[y0 * output.width + x0])
-                let v10 = Double(output.inverseDepth[y0 * output.width + x1])
-                let v01 = Double(output.inverseDepth[y1 * output.width + x0])
-                let v11 = Double(output.inverseDepth[y1 * output.width + x1])
-                let sampled = v00 * (1 - fx) * (1 - fy)
-                    + v10 * fx * (1 - fy)
-                    + v01 * (1 - fx) * fy
-                    + v11 * fx * fy
-                let inverse = min(max(sampled.isFinite ? sampled : 0.25, 1e-4), 20.0)
-                depth[y * targetWidth + x] = 1.0 / inverse
-            }
-        }
-        return depth
+        DepthPro2MetricMath.resampleDepthMeters(
+            output: output,
+            crop: crop,
+            regionX0: regionX0,
+            regionY0: regionY0,
+            regionWidth: regionWidth,
+            regionHeight: regionHeight,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        )
     }
 
     private static func extractRegion(
@@ -535,15 +737,21 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         model: MLModel,
         inputRGBHalf: [Float16],
         inputWidth: Int,
-        inputHeight: Int
+        inputHeight: Int,
+        focalLengthPxModel: Double
     ) throws -> ModelDepthOutput {
         let description = model.modelDescription
-        guard let inputEntry = description.inputDescriptionsByName.first else {
+        let inputName: String
+        let inputDescription: MLFeatureDescription
+        if let frame = description.inputDescriptionsByName["frame"] {
+            inputName = "frame"
+            inputDescription = frame
+        } else if let firstInput = description.inputDescriptionsByName.first {
+            inputName = firstInput.key
+            inputDescription = firstInput.value
+        } else {
             throw DepthEstimationError.inferenceFailed("Model has no input feature.")
         }
-        let inputName = inputEntry.key
-        let inputDescription = inputEntry.value
-        let rgbFloat = inputRGBHalf.map { Float($0) }
         let inputFeature: MLFeatureValue
 
         if let imageConstraint = inputDescription.imageConstraint {
@@ -553,6 +761,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let targetHeight = imageConstraint.pixelsHigh > 0
                 ? imageConstraint.pixelsHigh
                 : inputHeight
+            let rgbFloat = inputRGBHalf.map { Float($0) }
             let resized = (targetWidth == inputWidth && targetHeight == inputHeight)
                 ? rgbFloat
                 : Self.resizeRGB(
@@ -583,7 +792,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             try Self.fillMultiArray(
                 array,
                 shape: shape,
-                inputRGB: rgbFloat,
+                inputRGBHalf: inputRGBHalf,
                 inputWidth: inputWidth,
                 inputHeight: inputHeight
             )
@@ -594,35 +803,108 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
 
         let featureDictionary: [String: Any] = [inputName: inputFeature]
         let provider = try MLDictionaryFeatureProvider(dictionary: featureDictionary)
+
+        // `w4` carries a 4-frame temporal window in Core ML state. A brand-new `MLState` for every
+        // independent pass (global baseline / each tile / each photo) guarantees zero leakage.
+        let state: MLState? = model.makeState()
         let prediction: MLFeatureProvider
         do {
-            prediction = try model.prediction(from: provider)
+            if let state {
+                prediction = try model.prediction(from: provider, using: state)
+            } else {
+                prediction = try model.prediction(from: provider)
+            }
         } catch {
             throw DepthEstimationError.inferenceFailed(error.localizedDescription)
         }
 
-        guard let outputEntry = description.outputDescriptionsByName.first else {
+        let outputName: String
+        if description.outputDescriptionsByName["inverse_depth"] != nil {
+            outputName = "inverse_depth"
+        } else if let firstOutput = description.outputDescriptionsByName.first {
+            outputName = firstOutput.key
+        } else {
             throw DepthEstimationError.inferenceFailed("Model has no output feature.")
         }
-        guard let feature = prediction.featureValue(for: outputEntry.key) else {
+        guard let feature = prediction.featureValue(for: outputName) else {
             throw DepthEstimationError.inferenceFailed("Model prediction omitted output feature.")
         }
         if let array = feature.multiArrayValue {
-            return try Self.readMultiArrayDepth(array)
+            return try Self.readMultiArrayDepth(array, focalLengthPxModel: focalLengthPxModel)
         }
         if let pixelBuffer = feature.imageBufferValue {
-            return try Self.readPixelBufferDepth(pixelBuffer)
+            return try Self.readPixelBufferDepth(pixelBuffer, focalLengthPxModel: focalLengthPxModel)
         }
         throw DepthEstimationError.inferenceFailed("Unsupported output feature type.")
     }
 
-    private static func fillMultiArray(
+    private nonisolated static func fillMultiArray(
         _ array: MLMultiArray,
         shape: [Int],
-        inputRGB: [Float],
+        inputRGBHalf: [Float16],
         inputWidth: Int,
         inputHeight: Int
     ) throws {
+        // Fast path for Apple Depth Pro 2 `frame`: rank-4 NCHW (1, 3, H, W), RGB in [0, 1].
+        if shape.count == 4, shape[1] == 3, shape[2] > 0, shape[3] > 0,
+           array.dataType == .float16 || array.dataType == .float32 {
+            let targetHeight = shape[2]
+            let targetWidth = shape[3]
+            let total = targetWidth * targetHeight * 3
+            let fitted: [Float16]
+            if targetWidth == inputWidth, targetHeight == inputHeight,
+               inputRGBHalf.count >= total {
+                fitted = inputRGBHalf
+            } else {
+                let resized = self.resizeRGB(
+                    inputRGBHalf.map { Float($0) },
+                    width: inputWidth,
+                    height: inputHeight,
+                    toWidth: targetWidth,
+                    toHeight: targetHeight
+                )
+                fitted = resized.map { Float16(min(max($0, 0), 1)) }
+            }
+            guard fitted.count >= total else {
+                throw DepthEstimationError.inferenceFailed("Could not resize RGB for tensor input.")
+            }
+            let strides = array.strides.map { $0.intValue }
+            guard strides.count == 4 else {
+                throw DepthEstimationError.inferenceFailed("Unexpected multi-array strides.")
+            }
+            let channelStride = strides[1]
+            let rowStride = strides[2]
+            let columnStride = strides[3]
+            if array.dataType == .float16 {
+                let pointer = array.dataPointer.assumingMemoryBound(to: Float16.self)
+                for channel in 0..<3 {
+                    for y in 0..<targetHeight {
+                        let destinationRow = channel * channelStride + y * rowStride
+                        var source = y * targetWidth * 3 + channel
+                        for x in 0..<targetWidth {
+                            pointer[destinationRow + x * columnStride] = fitted[source]
+                            source += 3
+                        }
+                    }
+                }
+            } else {
+                let pointer = array.dataPointer.assumingMemoryBound(to: Float32.self)
+                for channel in 0..<3 {
+                    for y in 0..<targetHeight {
+                        let destinationRow = channel * channelStride + y * rowStride
+                        var source = y * targetWidth * 3 + channel
+                        for x in 0..<targetWidth {
+                            pointer[destinationRow + x * columnStride] = Float(fitted[source])
+                            source += 3
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Generic fallback for image / non-NCHW tensor inputs.
+        let inputRGB = inputRGBHalf.map { Float($0) }
         let rank = shape.count
         let layout: DepthInputLayout
         let targetWidth: Int
@@ -741,7 +1023,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
     }
 
-    private static func readMultiArrayDepth(_ array: MLMultiArray) throws -> ModelDepthOutput {
+    /// Reads `inverse_depth` `(1, H, W)` and converts every normalized sample to metric depth via
+    /// Apple's exact formula `f_px / (W * max(inverse_depth, 1e-6))`.
+    private nonisolated static func readMultiArrayDepth(
+        _ array: MLMultiArray,
+        focalLengthPxModel: Double
+    ) throws -> ModelDepthOutput {
         let shape = array.shape.map { $0.intValue }
         guard shape.count >= 2 else {
             throw DepthEstimationError.inferenceFailed("Depth output has rank < 2.")
@@ -751,7 +1038,42 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         guard width > 0, height > 0 else {
             throw DepthEstimationError.inferenceFailed("Depth output has zero dimensions.")
         }
-        var values = [Float](repeating: 0, count: width * height)
+        var depth = [Double](repeating: 0, count: width * height)
+        let strides = array.strides.map { $0.intValue }
+        if strides.count >= 2, array.dataType == .float16 {
+            let strideH = strides[strides.count - 2]
+            let strideW = strides[strides.count - 1]
+            let pointer = array.dataPointer.assumingMemoryBound(to: Float16.self)
+            for y in 0..<height {
+                let row = y * strideH
+                for x in 0..<width {
+                    let normalized = Float(pointer[row + x * strideW])
+                    depth[y * width + x] = metricDepthMeters(
+                        normalizedInverseDepth: normalized,
+                        modelWidth: width,
+                        focalLengthPx: focalLengthPxModel
+                    )
+                }
+            }
+            return ModelDepthOutput(width: width, height: height, depthMeters: depth)
+        }
+        if strides.count >= 2, array.dataType == .float32 {
+            let strideH = strides[strides.count - 2]
+            let strideW = strides[strides.count - 1]
+            let pointer = array.dataPointer.assumingMemoryBound(to: Float32.self)
+            for y in 0..<height {
+                let row = y * strideH
+                for x in 0..<width {
+                    let normalized = pointer[row + x * strideW]
+                    depth[y * width + x] = metricDepthMeters(
+                        normalizedInverseDepth: normalized,
+                        modelWidth: width,
+                        focalLengthPx: focalLengthPxModel
+                    )
+                }
+            }
+            return ModelDepthOutput(width: width, height: height, depthMeters: depth)
+        }
         let leadingZeros = [NSNumber](
             repeating: NSNumber(value: 0),
             count: max(shape.count - 2, 0)
@@ -761,15 +1083,21 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 var indices = leadingZeros
                 indices.append(NSNumber(value: y))
                 indices.append(NSNumber(value: x))
-                let raw = array[indices].doubleValue
-                let value = raw.isFinite ? Float(max(raw, 0)) : 0
-                values[y * width + x] = value
+                let raw = array[indices].floatValue
+                depth[y * width + x] = metricDepthMeters(
+                    normalizedInverseDepth: raw,
+                    modelWidth: width,
+                    focalLengthPx: focalLengthPxModel
+                )
             }
         }
-        return ModelDepthOutput(width: width, height: height, inverseDepth: values)
+        return ModelDepthOutput(width: width, height: height, depthMeters: depth)
     }
 
-    private static func readPixelBufferDepth(_ buffer: CVPixelBuffer) throws -> ModelDepthOutput {
+    private nonisolated static func readPixelBufferDepth(
+        _ buffer: CVPixelBuffer,
+        focalLengthPxModel: Double
+    ) throws -> ModelDepthOutput {
         _ = CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { _ = CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         let width = CVPixelBufferGetWidth(buffer)
@@ -779,13 +1107,16 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
         let format = CVPixelBufferGetPixelFormatType(buffer)
-        var values = [Float](repeating: 0, count: width * height)
+        var depth = [Double](repeating: 0, count: width * height)
         if format == kCVPixelFormatType_OneComponent32Float {
             for y in 0..<height {
                 let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float.self)
                 for x in 0..<width {
-                    let raw = Double(row[x])
-                    values[y * width + x] = raw.isFinite ? Float(max(raw, 0)) : 0
+                    depth[y * width + x] = metricDepthMeters(
+                        normalizedInverseDepth: row[x],
+                        modelWidth: width,
+                        focalLengthPx: focalLengthPxModel
+                    )
                 }
             }
         } else if format == kCVPixelFormatType_32BGRA {
@@ -795,7 +1126,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                     let b = Float(row[x * 4 + 0]) / 255.0
                     let g = Float(row[x * 4 + 1]) / 255.0
                     let r = Float(row[x * 4 + 2]) / 255.0
-                    values[y * width + x] = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    let normalized = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    depth[y * width + x] = metricDepthMeters(
+                        normalizedInverseDepth: normalized,
+                        modelWidth: width,
+                        focalLengthPx: focalLengthPxModel
+                    )
                 }
             }
         } else {
@@ -803,7 +1139,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 "Unsupported depth output pixel format \(format)."
             )
         }
-        return ModelDepthOutput(width: width, height: height, inverseDepth: values)
+        return ModelDepthOutput(width: width, height: height, depthMeters: depth)
     }
 
     private static func makeBGRA32PixelBuffer(

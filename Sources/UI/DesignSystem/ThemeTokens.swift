@@ -26,6 +26,13 @@ enum ThemeTokens {
     /// and 9.8:1 for Obsidian text on an Amber fill.
     static let tungstenAmber = Color(red: 245.0 / 255.0, green: 166.0 / 255.0, blue: 35.0 / 255.0)
 
+    /// Safety Coral (#FF736B) — destructive / error accents. 7.0:1 on Obsidian and 6.2:1 on
+    /// Elevated Obsidian (≥ 4.5:1 for footnote text).
+    static let danger = Color(red: 255.0 / 255.0, green: 115.0 / 255.0, blue: 107.0 / 255.0)
+
+    /// Confirmation Mint (#7BD88F) — success accents. 10.6:1 on Obsidian, 9.4:1 on Elevated Obsidian.
+    static let success = Color(red: 123.0 / 255.0, green: 216.0 / 255.0, blue: 143.0 / 255.0)
+
     // MARK: - Surfaces & hairlines
 
     /// 1 pt hairline stroke for glass surfaces (`white.opacity(0.14)`).

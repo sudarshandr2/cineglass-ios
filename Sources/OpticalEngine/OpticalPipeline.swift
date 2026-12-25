@@ -212,6 +212,8 @@ struct OpticalRenderResult: @unchecked Sendable {
     let focusDistanceMeters: Double
     let usedManualFocus: Bool
     let depthSource: DepthSource
+    /// The exact `MetricDepthMap` used by this render (cached Darkroom depth or freshly estimated).
+    let depthMap: MetricDepthMap?
     let layerCount: Int
     let backgroundSpecularCount: Int
     let foregroundSpecularCount: Int
@@ -461,10 +463,22 @@ actor OpticalPipeline {
         if let provided = request.depthMap {
             depthMap = provided
         } else {
+            // Depth Pro 2 (CoreML) needs scene pixels. When no pre-demosaiced buffer was supplied,
+            // read back a compact ≤768 px linear probe of the input so the learned estimator runs
+            // on real pixels instead of silently degrading to the plane fallback.
+            var probeRGB = request.depthRGBLinear
+            var probeWidth = sourceWidth
+            var probeHeight = sourceHeight
+            if probeRGB == nil {
+                let probe = try await makeDepthRGBProbe(from: request.linearTexture)
+                probeRGB = probe.rgb
+                probeWidth = probe.width
+                probeHeight = probe.height
+            }
             let input = DepthEstimationInput(
-                width: sourceWidth,
-                height: sourceHeight,
-                rgbLinear: request.depthRGBLinear,
+                width: probeWidth,
+                height: probeHeight,
+                rgbLinear: probeRGB,
                 exifFocalLength35mm: request.exifFocalLength35mm,
                 depthArchive: request.depthArchive
             )
@@ -1001,6 +1015,7 @@ actor OpticalPipeline {
             focusDistanceMeters: cocResult.focusDistanceMeters,
             usedManualFocus: cocResult.usedManualFocus,
             depthSource: depthMap.source,
+            depthMap: depthMap,
             layerCount: layerCount,
             backgroundSpecularCount: bgCount,
             foregroundSpecularCount: foregroundSpecularTotal,
@@ -1009,6 +1024,90 @@ actor OpticalPipeline {
             rlIterations: rlIterations,
             renderMilliseconds: renderMilliseconds
         )
+    }
+
+    // MARK: - Compact linear probes (CoreML depth input + Darkroom interactive preview)
+
+    /// Long-edge limit of the linear RGB probe handed to `DepthEstimatorProtocol` when the caller
+    /// did not supply `depthRGBLinear`.
+    static let depthProbeLongEdge = 768
+
+    /// Resamples any linear RGBA texture to `targetWidth × targetHeight` (`rgba16Float`, shared)
+    /// with the GPU optical resampler and returns RGBA floats.
+    private func resampledRGBA(
+        from texture: MTLTexture,
+        targetWidth: Int,
+        targetHeight: Int
+    ) async throws -> [Float] {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: max(targetWidth, 1),
+            height: max(targetHeight, 1),
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let resampled = device.makeTexture(descriptor: descriptor) else {
+            throw OpticalPipelineError.textureAllocationFailed
+        }
+        let commandBuffer = try makeCommandBuffer()
+        let uniforms = BlurUniforms.make(width: targetWidth, height: targetHeight, radius: 0)
+        try encode2D(commandBuffer, kernel: OpticalKernelName.opticalResample, width: targetWidth, height: targetHeight) { encoder in
+            encoder.setTexture(texture, index: 0)
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setTexture(resampled, index: 1)
+        }
+        try await commitAndWait(commandBuffer)
+        return try await readTextureRGBA(resampled)
+    }
+
+    /// Linear RGB probe of the input texture (≤ 768 px long edge) used as the CoreML Depth Pro 2
+    /// `frame` source when no pre-demosaiced depth buffer was supplied.
+    private func makeDepthRGBProbe(
+        from texture: MTLTexture
+    ) async throws -> (rgb: [Float], width: Int, height: Int) {
+        let sourceWidth = max(texture.width, 1)
+        let sourceHeight = max(texture.height, 1)
+        let scale = min(1.0, Double(Self.depthProbeLongEdge) / Double(max(sourceWidth, sourceHeight)))
+        let probeWidth = max(Int((Double(sourceWidth) * scale).rounded()), 1)
+        let probeHeight = max(Int((Double(sourceHeight) * scale).rounded()), 1)
+        let rgba = try await resampledRGBA(from: texture, targetWidth: probeWidth, targetHeight: probeHeight)
+        var rgb = [Float](repeating: 0, count: probeWidth * probeHeight * 3)
+        let count = min(probeWidth * probeHeight, rgba.count / 4)
+        for index in 0..<count {
+            rgb[index * 3] = rgba[index * 4]
+            rgb[index * 3 + 1] = rgba[index * 4 + 1]
+            rgb[index * 3 + 2] = rgba[index * 4 + 2]
+        }
+        return (rgb, probeWidth, probeHeight)
+    }
+
+    /// Darkroom interactive preview source: GPU-downsamples a demosaiced linear texture to
+    /// `maxLongEdge` (never upscales) and returns row-major linear RGB floats.
+    func readDownsampledTextureRGB(
+        _ texture: sending MTLTexture,
+        maxLongEdge: Int
+    ) async throws -> (rgb: [Float], width: Int, height: Int) {
+        let sourceWidth = max(texture.width, 1)
+        let sourceHeight = max(texture.height, 1)
+        let limit = max(maxLongEdge, 1)
+        let scale = min(1.0, Double(limit) / Double(max(sourceWidth, sourceHeight)))
+        let targetWidth = max(Int((Double(sourceWidth) * scale).rounded()), 1)
+        let targetHeight = max(Int((Double(sourceHeight) * scale).rounded()), 1)
+        let rgba: [Float]
+        if targetWidth == sourceWidth, targetHeight == sourceHeight {
+            rgba = try await readTextureRGBA(texture)
+        } else {
+            rgba = try await resampledRGBA(from: texture, targetWidth: targetWidth, targetHeight: targetHeight)
+        }
+        var rgb = [Float](repeating: 0, count: targetWidth * targetHeight * 3)
+        let count = min(targetWidth * targetHeight, rgba.count / 4)
+        for index in 0..<count {
+            rgb[index * 3] = rgba[index * 4]
+            rgb[index * 3 + 1] = rgba[index * 4 + 1]
+            rgb[index * 3 + 2] = rgba[index * 4 + 2]
+        }
+        return (rgb, targetWidth, targetHeight)
     }
 
     // MARK: - Depth bridge
