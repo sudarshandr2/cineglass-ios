@@ -187,8 +187,8 @@ struct ViewfinderFOVTransformTests {
         displayRGB.reserveCapacity(width * height * 3)
         for y in 0..<height {
             for x in 0..<width {
-                let u = Float(x + 0.5) / Float(width)
-                let v = Float(y + 0.5) / Float(height)
+                let u = (Float(x) + 0.5) / Float(width)
+                let v = (Float(y) + 0.5) / Float(height)
                 displayRGB.append(min(max(0.08 + 0.82 * u, 0), 1))
                 displayRGB.append(min(max(0.10 + 0.68 * v, 0), 1))
                 displayRGB.append(min(max(0.16 + 0.45 * (1 - u), 0), 1))
