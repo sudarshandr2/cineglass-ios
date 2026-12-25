@@ -37,8 +37,11 @@ struct RenderPipelineSanityTests {
         let patchWidth = 16
         let patchHeight = 18
         for (color, x0, y0) in patches {
-            for y in y0..<min(y0 + patchHeight, height) {
-                for x in x0..<min(x0 + patchWidth, width) {
+            let xEnd = min(x0 + patchWidth, width)
+            let yEnd = min(y0 + patchHeight, height)
+            guard x0 >= 0, y0 >= 0, x0 < xEnd, y0 < yEnd else { continue }
+            for y in y0..<yEnd {
+                for x in x0..<xEnd {
                     let offset = (y * width + x) * 3
                     rgb[offset] = color.x
                     rgb[offset + 1] = color.y
@@ -554,12 +557,12 @@ struct RenderPipelineSanityTests {
         }
         #expect(PhotoKitSaver.makeDeepSRGBImage(fromRGB: rgb, width: width, height: height) != nil)
 
-        // Realistic 64×48 sRGB chart → HEIC/JPEG encode with custom EXIF → decode. The decoded
+        // Realistic 96×64 sRGB chart → HEIC/JPEG encode with custom EXIF → decode. The decoded
         // pixels must match the input chart (a mis-encoded deep bitmap or byte-order mismatch
         // would show up as large color errors / blown-out patches).
-        let chartW = 64
-        let chartH = 48
-        let chart = Self.makeChartRGB(width: chartW, height: chartH)
+        let chartW = Self.chartWidth
+        let chartH = Self.chartHeight
+        let chart = Self.makeChartRGB()
         let metadata = Self.chartMetadata()
         let tag = FilmExifTag(
             lensId: metadata.lensID,
