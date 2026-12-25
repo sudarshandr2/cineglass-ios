@@ -240,7 +240,6 @@ struct RenderPipelineSanityTests {
         // Background pixel (top-left) was sRGB 0.45 → exact inverse EOTF ≈ 0.170 linear (near 0.18).
         let backgroundLinear = linearRGB[0]
         #expect(abs(Double(backgroundLinear) - Double(RawDemosaic.srgbEOTF(0.45))) < 2e-3, "background linear \(backgroundLinear)")
-        print("DIAG backgroundLinear=\(backgroundLinear) srgbEOTF=\(RawDemosaic.srgbEOTF(0.45)) linearRGB[0..<6]=\(Array(linearRGB.prefix(6)))")
         #expect(backgroundLinear > 0.12 && backgroundLinear < 0.25, "mid-gray must land near 0.18 linear, got \(backgroundLinear)")
 
         // Optical Only (flat 4 m depth in focus at 4 m, HC 80 at f/16, no glare / distortion).

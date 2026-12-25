@@ -232,9 +232,9 @@ struct DepthPro2TierTests {
         #expect(await downloader.currentState() == .notInstalled)
         #expect(await downloader.recommendedTier() == .b)
         #expect(await downloader.installedTiers().isEmpty)
-        #expect(await downloader.compiledModelURL(for: .s).lastPathComponent == "depthpro2-s_w4.mlmodelc")
-        #expect(await downloader.compiledModelURL(for: .b).lastPathComponent == "depthpro2-b_w4.mlmodelc")
-        #expect(await downloader.compiledModelURL(for: .l).lastPathComponent == "depthpro2-l_w4.mlmodelc")
+        #expect(downloader.compiledModelURL(for: .s).lastPathComponent == "depthpro2-s_w4.mlmodelc")
+        #expect(downloader.compiledModelURL(for: .b).lastPathComponent == "depthpro2-b_w4.mlmodelc")
+        #expect(downloader.compiledModelURL(for: .l).lastPathComponent == "depthpro2-l_w4.mlmodelc")
 
         // Selecting L persists the choice and reports not-installed for that tier.
         #expect(await downloader.selectTier(.l) == .notInstalled)
