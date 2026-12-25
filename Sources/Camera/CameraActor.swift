@@ -5,26 +5,30 @@ import Foundation
 
 /// Dedicated non-`MainActor` serial actor that exclusively owns the AVFoundation capture stack.
 ///
-/// Stage 9A.1 — **Resilient startup on physical iPhones (iPhone 17 Pro Max / iOS 27)**:
+/// Stage 9A.2 — **Baseline-first startup on physical iPhones (iPhone 17 Pro Max / iOS 27)**:
+/// * **Explicit authorization first.** `AVCaptureDevice.authorizationStatus(for: .video)` /
+///   `requestAccess(for: .video)` is resolved BEFORE any `AVCaptureSession` mutation.
+/// * **Clean baseline, then verified start.** The default Main Wide camera
+///   (`.builtInWideAngleCamera`) + `AVCapturePhotoOutput` are attached on the safe `.photo`
+///   preset inside one `beginConfiguration()` / `defer commitConfiguration()` pair;
+///   `startRunning()` is verified with `session.isRunning == true` and published immediately so
+///   `"PREPARING OPTICS"` clears within a few hundred milliseconds.
+/// * **Rollback-safe upgrades after start.** `applyStartupUpgrades()` later switches to the
+///   highest-quality 48MP-class format inside `.inputPriority`, enables Apple ProRAW +
+///   exact-member `maxPhotoDimensions`, native depth delivery, and attaches the ~6 fps
+///   histogram video-data tap on the already-running session; any rejected combination rolls
+///   back to the running baseline without tearing down the live preview.
 /// * **Dedicated camera session queue.** Every blocking `AVCaptureSession` mutation
 ///   (`beginConfiguration()`, `commitConfiguration()`, `startRunning()`, `stopRunning()`) runs on
 ///   `CameraSessionQueue` (`com.cineglass.camera.session`) bridged through checked continuations,
 ///   so Swift's cooperative pool and the MainActor are never starved while the camera starts or
-///   stops. Settings, Darkroom, Model Installer, and lens controls stay responsive.
-/// * **`.inputPriority` before `activeFormat`.** The session preset is set to `.inputPriority`
-///   before any physical `device.activeFormat` assignment (assigning a 48MP Pro format while
-///   `sessionPreset == .photo` can fail `startRunning()`).
-/// * **Safe ProRAW / dimension clamping.** `photoOutput.isAppleProRAWSupported` is only consulted
-///   after the device input + photo output are attached and a compatible format is committed;
-///   `photoOutput.maxPhotoDimensions` is clamped to an exact member of
-///   `device.activeFormat.supportedMaxPhotoDimensions`; `device.videoZoomFactor` is strictly
-///   clamped to `1.0...min(videoMaxZoomFactor, 15.0)`.
-/// * **Automatic safe fallback.** If an aggressive configuration or `startRunning()` still fails,
-///   the actor rolls back inside `beginConfiguration()` / `commitConfiguration()` to
-///   `sessionPreset = .photo` + the default Main Wide camera (`.builtInWideAngleCamera`) without
-///   the video-data tap and starts the session instead of surfacing `"Camera Unavailable"`.
-/// * **Guarded lifecycle.** `isStarting` prevents duplicate concurrent starts; background/foreground
-///   stop and restart reuse the already-configured session.
+///   stops.
+/// * **Automatic safe fallback.** If `startRunning()` still fails, the actor rolls back inside a
+///   guaranteed `beginConfiguration()` / `defer commitConfiguration()` pair to `sessionPreset =
+///   .photo` + the default Main Wide camera, detaches the video-data tap, disables ProRAW/depth,
+///   and retries once.
+/// * **Guarded lifecycle.** `isStarting` rejects duplicate concurrent startups; background and
+///   foreground stop/restart reuse the already-configured session.
 actor CameraActor {
     /// Thread-safe box holding the actor-owned session for the preview layer.
     nonisolated let preview: PreviewSessionBox
@@ -65,41 +69,100 @@ actor CameraActor {
 
     // MARK: - Lifecycle
 
-    /// Requests camera authorization, configures the session once on the default Main 24mm
-    /// physical lens, and starts it immediately. Call as early as possible at app launch to hit
-    /// the < 400 ms first-frame budget. If startup fails, automatically rolls back to the safe
-    /// `.photo` + built-in wide configuration and retries.
+    /// Requests camera authorization, attaches the default Main Wide camera
+    /// (`.builtInWideAngleCamera`) + `AVCapturePhotoOutput` on a clean `.photo` baseline session,
+    /// calls `startRunning()`, verifies `session.isRunning == true`, and returns immediately so
+    /// the viewfinder leaves `"PREPARING OPTICS"` within a few hundred milliseconds.
+    ///
+    /// Stage 9A.2: aggressive upgrades (48MP-class format, ProRAW / `maxPhotoDimensions`, native
+    /// depth delivery, and the low-resolution live-histogram video-data tap) are applied
+    /// afterwards by `applyStartupUpgrades()` on the already-running session, each inside its
+    /// own `beginConfiguration()` / `defer commitConfiguration()` block with rollback, so a
+    /// rejected format or a persisted `APPLE MAX` + `48MP` preference can never stall startup
+    /// or tear down the live preview.
     func prepareAndStart() async throws {
         if isRunning { return }
-        if isStarting { return }
+        guard !isStarting else {
+            throw CameraError.configurationFailed("Camera startup is already in progress.")
+        }
         isStarting = true
         defer { isStarting = false }
 
+        // Hardware presence is checked before authorization so the Simulator fails fast with
+        // `.cameraUnavailable` instead of prompting for camera permission it cannot use.
         let discovered = HardwareLensCatalog.discoverBackPhysicalDevices()
-        // Check hardware presence first so the Simulator fails fast with `.cameraUnavailable`
-        // instead of prompting for camera permission it cannot use.
-        guard let initialDevice = discovered.first(where: { HardwareLensCatalog.kind(for: $0) == .wide }) ?? discovered.first else {
+        guard let baselineDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            ?? discovered.first(where: { HardwareLensCatalog.kind(for: $0) == .wide })
+            ?? discovered.first else {
             throw CameraError.cameraUnavailable
         }
-        do {
-            if !isConfigured {
-                try await ensureAuthorization()
-                try await configureSession(initialDevice: initialDevice, discovered: discovered)
-            }
-            guard let device else { throw CameraError.cameraUnavailable }
-            try await startRunningOnSessionQueue()
-            isRunning = true
-            await applyCurrentStateToHardware(on: device)
-        } catch let error as CameraError {
-            switch error {
-            case .permissionDenied, .cameraUnavailable, .captureFailed, .unsupportedManualControl:
-                throw error
-            case .configurationFailed:
-                try await recoverAfterFailedStart(discovered: discovered)
-            }
-        } catch {
-            try await recoverAfterFailedStart(discovered: discovered)
+
+        // Explicitly check / request camera authorization BEFORE touching the AVCaptureSession.
+        try await ensureAuthorization()
+
+        if !isConfigured {
+            try await configureBaselineSession(baselineDevice: baselineDevice, discovered: discovered)
         }
+        guard device != nil else { throw CameraError.cameraUnavailable }
+
+        do {
+            try await startRunningOnSessionQueue()
+        } catch {
+            // One clean recovery pass: re-attach the safe `.photo` + Main Wide baseline and retry.
+            try await recoverAfterFailedStart(discovered: discovered)
+            return
+        }
+        isRunning = true
+    }
+
+    /// Applies the aggressive post-start upgrades on the already-running baseline session:
+    /// highest-quality (48MP-class) photo format inside `.inputPriority`, Apple ProRAW +
+    /// exact-member `maxPhotoDimensions`, native depth delivery, and the low-resolution live
+    /// histogram video-data tap. Every step is compatibility-checked and rolls back cleanly; a
+    /// rejected upgrade NEVER stops or tears down the live preview. Non-throwing by design.
+    func applyStartupUpgrades() async {
+        guard isRunning, isConfigured, let activeDevice = device else { return }
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let histogramTap = self.histogramTap
+        let rotation = videoRotationAngle
+        let deviceBox = QueueConfinedBox(activeDevice)
+
+        _ = try? await sessionQueue.run {
+            let session = sessionBox.value
+            let pipeline = pipelineBox.value
+            let target = deviceBox.value
+
+            // 1. Highest-quality photo format + `.inputPriority` inside one guaranteed config block.
+            _ = Self.upgradeActiveFormat(on: target, session: session)
+
+            // 2. ProRAW + exact-member maxPhotoDimensions only after the format has been
+            //    committed (supportedMaxPhotoDimensions of the active format is authoritative).
+            if let clamped = Self.clampedPhotoDimensions(of: target) {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+            }
+            pipeline.updateVideoRotationAngle(rotation)
+
+            // 3. Probe RAW / depth capabilities and enable native depth delivery when supported.
+            let caps = pipeline.refreshCapabilities()
+            if caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                pipeline.setOutputDepthDeliveryEnabled(true)
+                _ = pipeline.refreshCapabilities()
+            }
+            _ = pipeline.refreshCapabilities()
+
+            // 4. Attach the ~6 fps live histogram video-data tap when the session accepts it.
+            histogramTap.configure(with: session)
+        }
+
+        _ = pipeline.refreshCapabilities()
+        updateActiveDescriptorCapabilities()
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
+        await applyCurrentStateToHardware(on: activeDevice)
     }
 
     /// Automatic safe fallback: `.photo` preset + default Main Wide (`.builtInWideAngleCamera`).
@@ -108,12 +171,9 @@ actor CameraActor {
             try await recoverWithSafeSession(discovered: discovered)
             try await startRunningOnSessionQueue()
             isRunning = true
-            if let device {
-                await applyCurrentStateToHardware(on: device)
-            }
         } catch {
             isRunning = false
-            throw CameraError.configurationFailed("The capture session failed to start.")
+            throw (error as? CameraError) ?? CameraError.configurationFailed(error.localizedDescription)
         }
     }
 
@@ -128,7 +188,9 @@ actor CameraActor {
             return session.isRunning
         }
         guard running else {
-            throw CameraError.configurationFailed("The capture session failed to start.")
+            throw CameraError.configurationFailed(
+                "AVCaptureSession.startRunning() returned with the session not running."
+            )
         }
     }
 
@@ -247,9 +309,12 @@ actor CameraActor {
             let session = sessionBox.value
             let pipeline = pipelineBox.value
             session.beginConfiguration()
+            defer { session.commitConfiguration() }
             _ = pipeline.setAppleProRAWEnabled(enabled)
-            session.commitConfiguration()
-            _ = pipeline.refreshCapabilities()
+            return true
+        }
+        _ = try? await sessionQueue.run {
+            _ = pipelineBox.value.refreshCapabilities()
             return true
         }
         updateActiveDescriptorCapabilities()
@@ -528,61 +593,55 @@ actor CameraActor {
         let input: QueueConfinedBox<AVCaptureDeviceInput>
     }
 
-    private func configureSession(initialDevice: AVCaptureDevice, discovered: [AVCaptureDevice]) async throws {
+    /// Clean, minimal baseline session on the camera session queue: `AVCaptureDeviceInput` for
+    /// the default Main Wide camera + `AVCapturePhotoOutput` on the safe `.photo` preset, all
+    /// inside ONE guaranteed `beginConfiguration()` / `defer commitConfiguration()` pair.
+    ///
+    /// No ProRAW, no high-res format override and no video-data tap yet: those upgrades happen
+    /// after `startRunning()` has been verified so `"PREPARING OPTICS"` clears immediately.
+    private func configureBaselineSession(
+        baselineDevice: AVCaptureDevice,
+        discovered: [AVCaptureDevice]
+    ) async throws {
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
-        let histogramTap = self.histogramTap
         let rotation = videoRotationAngle
-        let initialBox = QueueConfinedBox(initialDevice)
+        let baselineBox = QueueConfinedBox(baselineDevice)
 
         let result: ConfiguredSessionResult
         do {
             result = try await sessionQueue.run {
                 let session = sessionBox.value
                 let pipeline = pipelineBox.value
-                let target = initialBox.value
+                let target = baselineBox.value
                 let input: AVCaptureDeviceInput
                 do {
                     input = try AVCaptureDeviceInput(device: target)
                 } catch {
-                    throw CameraError.configurationFailed("Unable to open the back camera input.")
+                    throw CameraError.configurationFailed(
+                        "Unable to open the Main Wide camera input: \(error.localizedDescription)"
+                    )
                 }
 
                 session.beginConfiguration()
-                // Stage 9A.1: `.inputPriority` BEFORE any `device.activeFormat` assignment —
-                // assigning a 48MP Pro format while `sessionPreset == .photo` can fail startup.
-                if session.canSetSessionPreset(.inputPriority) {
-                    session.sessionPreset = .inputPriority
+                defer { session.commitConfiguration() }
+                if session.canSetSessionPreset(.photo) {
+                    session.sessionPreset = .photo
                 }
                 guard session.canAddInput(input) else {
-                    session.commitConfiguration()
-                    throw CameraError.configurationFailed("The capture session rejected the camera input.")
+                    throw CameraError.configurationFailed("The capture session rejected the Main Wide camera input.")
                 }
                 session.addInput(input)
                 do {
                     try pipeline.attach(to: session)
                 } catch {
-                    session.commitConfiguration()
-                    throw error
-                }
-                Self.applyBestPhotoFormat(on: target)
-                // Clamp maxPhotoDimensions strictly to an exact member of the active format.
-                if let clamped = Self.clampedPhotoDimensions(of: target) {
-                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                    // Roll back the input inside the same configuration block before the
+                    // deferred commit, so a retry starts from a clean session.
+                    session.removeInput(input)
+                    throw (error as? CameraError)
+                        ?? CameraError.configurationFailed(error.localizedDescription)
                 }
                 pipeline.updateVideoRotationAngle(rotation)
-                histogramTap.configure(with: session)
-                session.commitConfiguration()
-
-                // Probe RAW / depth capabilities after the commit, then enable depth delivery
-                // inside its own configuration block when the hardware reports support.
-                let caps = pipeline.refreshCapabilities()
-                if caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled {
-                    session.beginConfiguration()
-                    pipeline.setOutputDepthDeliveryEnabled(true)
-                    session.commitConfiguration()
-                    _ = pipeline.refreshCapabilities()
-                }
                 return ConfiguredSessionResult(input: QueueConfinedBox(input))
             }
         } catch let error as CameraError {
@@ -591,27 +650,11 @@ actor CameraActor {
             throw CameraError.configurationFailed(error.localizedDescription)
         }
 
-        device = initialDevice
+        device = baselineDevice
         deviceInput = result.input.value
-        activePhysicalLensID = initialDevice.uniqueID
+        activePhysicalLensID = baselineDevice.uniqueID
         didUseSafeFallback = false
-
-        // Build the physical catalog after the active format is known.
-        var map: [String: AVCaptureDevice] = [:]
-        var descriptors: [PhysicalLensDescriptor] = []
-        for candidate in discovered {
-            map[candidate.uniqueID] = candidate
-            descriptors.append(HardwareLensCatalog.inspect(candidate))
-        }
-        if map[initialDevice.uniqueID] == nil {
-            map[initialDevice.uniqueID] = initialDevice
-            descriptors.append(HardwareLensCatalog.inspect(initialDevice))
-        }
-        devicesByID = map
-        catalog = descriptors
-        sortCatalog()
-        updateActiveDescriptorCapabilities()
-        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: initialDevice)
+        buildCatalog(discovered: discovered, activeDevice: baselineDevice)
         isConfigured = true
     }
 
@@ -639,10 +682,13 @@ actor CameraActor {
                 do {
                     input = try AVCaptureDeviceInput(device: target)
                 } catch {
-                    throw CameraError.configurationFailed("Unable to open the default Main Wide camera.")
+                    throw CameraError.configurationFailed(
+                        "Unable to open the default Main Wide camera: \(error.localizedDescription)"
+                    )
                 }
 
                 session.beginConfiguration()
+                defer { session.commitConfiguration() }
                 // Safe rollback preset: `.photo` lets AVFoundation pick a compatible format.
                 if session.canSetSessionPreset(.photo) {
                     session.sessionPreset = .photo
@@ -652,28 +698,24 @@ actor CameraActor {
                 for existing in session.inputs {
                     session.removeInput(existing)
                 }
-                if !session.outputs.contains(pipeline.photoOutput),
-                   session.canAddOutput(pipeline.photoOutput) {
-                    session.addOutput(pipeline.photoOutput)
+                session.outputs.forEach { output in
+                    if output !== pipeline.photoOutput {
+                        session.removeOutput(output)
+                    }
+                }
+                if !session.outputs.contains(pipeline.photoOutput) {
+                    do {
+                        try pipeline.attach(to: session)
+                    } catch {
+                        throw CameraError.configurationFailed("The safe photo output was rejected by the capture session.")
+                    }
                 }
                 pipeline.prepareForSafeFallback()
                 guard session.canAddInput(input) else {
-                    session.commitConfiguration()
-                    throw CameraError.configurationFailed("The fallback wide camera was rejected by the capture session.")
+                    throw CameraError.configurationFailed("The fallback Main Wide camera was rejected by the capture session.")
                 }
                 session.addInput(input)
                 pipeline.updateVideoRotationAngle(rotation)
-                session.commitConfiguration()
-
-                // Post-commit: the `.photo` preset has now chosen the device's compatible format.
-                // Check ProRAW support only now (after input + output + commit) and clamp
-                // maxPhotoDimensions to an exact member of the active format.
-                if let clamped = Self.clampedPhotoDimensions(of: target) {
-                    session.beginConfiguration()
-                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
-                    session.commitConfiguration()
-                }
-                _ = pipeline.refreshCapabilities()
                 return ConfiguredSessionResult(input: QueueConfinedBox(input))
             }
         } catch let error as CameraError {
@@ -686,39 +728,84 @@ actor CameraActor {
         deviceInput = result.input.value
         activePhysicalLensID = fallbackDevice.uniqueID
         didUseSafeFallback = true
+        buildCatalog(discovered: discovered, activeDevice: fallbackDevice)
+        isConfigured = true
+    }
 
+    /// Derives `devicesByID`, `catalog`, `geometry` and photo-output capabilities for the
+    /// active physical lens after a baseline configuration / safe recovery commit.
+    private func buildCatalog(discovered: [AVCaptureDevice], activeDevice: AVCaptureDevice) {
         var map: [String: AVCaptureDevice] = [:]
         var descriptors: [PhysicalLensDescriptor] = []
         for candidate in discovered {
             map[candidate.uniqueID] = candidate
             descriptors.append(HardwareLensCatalog.inspect(candidate))
         }
-        if map[fallbackDevice.uniqueID] == nil {
-            map[fallbackDevice.uniqueID] = fallbackDevice
-            descriptors.append(HardwareLensCatalog.inspect(fallbackDevice))
+        if map[activeDevice.uniqueID] == nil {
+            map[activeDevice.uniqueID] = activeDevice
+            descriptors.append(HardwareLensCatalog.inspect(activeDevice))
         }
         devicesByID = map
         catalog = descriptors
         sortCatalog()
         updateActiveDescriptorCapabilities()
-        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: fallbackDevice)
-        isConfigured = true
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
     }
 
-    /// Chooses the highest photo-quality format (48MP-capable on modern Pro iPhones) from the
-    /// device's format list when it offers more resolution than the preset-selected format.
-    /// Called with `sessionPreset == .inputPriority` so the format assignment is legal.
-    private static func applyBestPhotoFormat(on target: AVCaptureDevice) {
+    /// Highest photo-quality format that offers more pixels than the device's active format
+    /// (48MP-capable on modern Pro iPhones), or `nil` when the active format is already best.
+    private static func bestPhotoFormat(for target: AVCaptureDevice) -> AVCaptureDevice.Format? {
         let currentDim = largestPhotoDimension(of: target.activeFormat)
         let candidates = target.formats.filter(\.isHighestPhotoQualitySupported)
         guard let best = candidates.max(by: {
             largestPhotoDimension(of: $0).pixelCount < largestPhotoDimension(of: $1).pixelCount
-        }) else { return }
+        }) else { return nil }
         let bestDim = largestPhotoDimension(of: best)
-        guard bestDim.isValid else { return }
+        guard bestDim.isValid else { return nil }
         let isBetter = bestDim.pixelCount > currentDim.pixelCount
             || (!target.activeFormat.isHighestPhotoQualitySupported && bestDim.pixelCount >= currentDim.pixelCount)
-        guard isBetter, best != target.activeFormat else { return }
+        guard isBetter, best != target.activeFormat else { return nil }
+        return best
+    }
+
+    /// Upgrades the active device to the highest-quality format inside a `.inputPriority`
+    /// configuration block on an already-running session. On any rejection it restores the
+    /// previous format + preset and returns `false`; the live preview stays untouched.
+    private static func upgradeActiveFormat(
+        on target: AVCaptureDevice,
+        session: AVCaptureSession
+    ) -> Bool {
+        guard let best = bestPhotoFormat(for: target) else { return false }
+        let previousFormat = target.activeFormat
+        let previousPreset = session.sessionPreset
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        if session.canSetSessionPreset(.inputPriority) {
+            session.sessionPreset = .inputPriority
+        }
+        do {
+            try target.lockForConfiguration()
+            target.activeFormat = best
+            target.unlockForConfiguration()
+            return true
+        } catch {
+            // Roll back cleanly: keep the running baseline format and preset.
+            if (try? target.lockForConfiguration()) != nil {
+                target.activeFormat = previousFormat
+                target.unlockForConfiguration()
+            }
+            if session.canSetSessionPreset(previousPreset) {
+                session.sessionPreset = previousPreset
+            }
+            return false
+        }
+    }
+
+    /// Chooses the highest photo-quality format (48MP-capable on modern Pro iPhones) from the
+    /// device's format list when it offers more resolution than the current format.
+    /// Called with `sessionPreset == .inputPriority` so the format assignment is legal.
+    private static func applyBestPhotoFormat(on target: AVCaptureDevice) {
+        guard let best = bestPhotoFormat(for: target) else { return }
         do {
             try target.lockForConfiguration()
             target.activeFormat = best
@@ -786,6 +873,7 @@ actor CameraActor {
                 }
 
                 session.beginConfiguration()
+                defer { session.commitConfiguration() }
                 // `.inputPriority` before assigning the new physical lens's activeFormat.
                 if session.canSetSessionPreset(.inputPriority) {
                     session.sessionPreset = .inputPriority
@@ -794,10 +882,9 @@ actor CameraActor {
                     session.removeInput(previousInput)
                 }
                 guard session.canAddInput(newInput) else {
-                    if let previousInput, session.canAddInput(previousInput) {
+                    if let previousInput, !session.inputs.contains(previousInput), session.canAddInput(previousInput) {
                         session.addInput(previousInput)
                     }
-                    session.commitConfiguration()
                     throw CameraError.configurationFailed(
                         "The capture session rejected the \(HardwareLensCatalog.kind(for: newDevice).displayName) camera input."
                     )
@@ -808,15 +895,6 @@ actor CameraActor {
                     pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
                 }
                 pipeline.updateVideoRotationAngle(rotation)
-                session.commitConfiguration()
-
-                let caps = pipeline.refreshCapabilities()
-                if caps.isDepthDataDeliverySupported != pipeline.isOutputDepthDeliveryEnabled {
-                    session.beginConfiguration()
-                    pipeline.setOutputDepthDeliveryEnabled(caps.isDepthDataDeliverySupported)
-                    session.commitConfiguration()
-                    _ = pipeline.refreshCapabilities()
-                }
                 let inspected = HardwareLensCatalog.inspect(newDevice)
                 return DeviceActivationResult(
                     input: QueueConfinedBox(newInput),
@@ -833,6 +911,23 @@ actor CameraActor {
         deviceInput = result.input.value
         activePhysicalLensID = target.uniqueID
         pipeline.updateVideoRotationAngle(videoRotationAngle)
+
+        // Post-commit: probe RAW / depth capabilities for the new input + format and toggle
+        // native depth delivery inside its own guaranteed configuration block.
+        let depthSessionBox = self.sessionBox
+        let depthPipelineBox = QueueConfinedBox(pipeline)
+        _ = try? await sessionQueue.run {
+            let session = depthSessionBox.value
+            let pipeline = depthPipelineBox.value
+            let caps = pipeline.refreshCapabilities()
+            if caps.isDepthDataDeliverySupported != pipeline.isOutputDepthDeliveryEnabled {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                pipeline.setOutputDepthDeliveryEnabled(caps.isDepthDataDeliverySupported)
+            }
+            _ = pipeline.refreshCapabilities()
+            return true
+        }
 
         // Re-inspect the now-active lens (its active format is authoritative for resolutions) and
         // refresh RAW / depth capabilities for the new physical input.

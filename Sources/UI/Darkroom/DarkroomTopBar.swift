@@ -3,6 +3,10 @@ import SwiftUI
 /// Floating refractive-glass Darkroom top controls: Close (`×`), session title capsule, Compare
 /// Split toggle, Depth Pro 2 model chip (amber dot until installed), and the amber Export CTA.
 /// Every control is at least 44 × 44 pt and floats directly over the large photo canvas.
+///
+/// Stage 9A.2: the top-left session capsule carries concise, non-truncating two-line telemetry
+/// (Line 1 `Q 28 · f/1.7`, Line 2 `500T 3513 · Full` / `Optical` / `Film`) so it never clips to
+/// `"Cinema Fu…"` / `"Optical O…"` on 393 pt or 430 pt iPhones.
 struct DarkroomTopBar: View {
     let darkroom: DarkroomState
     let onClose: () -> Void
@@ -78,13 +82,13 @@ struct DarkroomTopBar: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.opticalWhite)
                 .lineLimit(1)
-                .minimumScaleFactor(0.66)
+                .minimumScaleFactor(0.72)
             if !dynamicTypeSize.isAccessibilitySize {
                 Text(subtitleText)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
                     .foregroundStyle(ThemeTokens.tungstenAmber)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.66)
+                    .minimumScaleFactor(0.72)
             }
         }
         .padding(.horizontal, 12)
@@ -95,19 +99,29 @@ struct DarkroomTopBar: View {
         .accessibilityValue("\(titleText). \(subtitleText)")
     }
 
+    /// Line 1: lens • virtual aperture (e.g. `Q 28 · f/1.7`).
     private var titleText: String {
         if darkroom.hasActiveSession, let lens = darkroom.selectedLens {
-            return lens.engravingLabel
+            let aperture = ParameterScale.formatAperture(darkroom.aperture)
+            return "\(lens.dialName) · \(aperture)"
         }
         return "Darkroom"
     }
 
+    /// Line 2: film stock badge • compact pipeline mode (e.g. `500T 3513 · Full`).
     private var subtitleText: String {
         guard darkroom.hasActiveSession else { return "Re-creation studio" }
-        let aperture = ParameterScale.formatAperture(darkroom.aperture)
         let stock = darkroom.selectedFilmStock?.shortBadge ?? "Film V2"
-        let mode = darkroom.pipelineMode.displayName
-        return "\(aperture) · \(stock) · \(mode)"
+        return "\(stock) · \(compactPipelineMode)"
+    }
+
+    /// Concise pipeline label that always fits the session pill on 393 pt and 430 pt iPhones.
+    private var compactPipelineMode: String {
+        switch darkroom.pipelineMode {
+        case .cinemaFull: "Full"
+        case .opticalOnly: "Optical"
+        case .filmOnly: "Film"
+        }
     }
 
     // MARK: - Export CTA

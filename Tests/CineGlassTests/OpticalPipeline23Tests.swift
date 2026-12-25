@@ -1264,6 +1264,422 @@ struct OpticalPipeline23Tests {
         #expect(filmOnly.width == smallWidth2 && filmOnly.height == smallHeight2)
     }
 
+    // MARK: - 8. Stage 9A.2 backlit doorway far-focus regression
+
+    private struct BacklitDoorwayScene {
+        let width: Int
+        let height: Int
+        let rgb: [Float]
+        let depth: MetricDepthMap
+        let controlDepth: MetricDepthMap
+        let foregroundMask: [Bool]
+        let backgroundMask: [Bool]
+        let distanceToForeground: [Float]
+        let windowCenterX: ClosedRange<Int>
+        let windowCenterY: ClosedRange<Int>
+        let sourceForegroundMaxRedMinusGreen: Double
+    }
+
+    /// Synthetic portrait backlit doorway: bright sunlit window at 7.0 m framed by dark wooden
+    /// doorframe columns/bottom strip at 0.9 m, plus a dark walnut furniture island at 1.3 m.
+    private static func backlitDoorwayScene(
+        width: Int = 384,
+        height: Int = 512
+    ) -> BacklitDoorwayScene {
+        let window = (r: 0.85, g: 0.85, b: 0.80)
+        let wood = (r: 0.12, g: 0.08, b: 0.05)
+        let furnitureWood = (r: 0.22, g: 0.10, b: 0.05)
+        let aaWidth = 1.5
+        let w = Double(width)
+        let h = Double(height)
+        let leftEdge = 0.12 * w
+        let rightEdge = 0.88 * w
+        let bottomEdge = 0.80 * h
+        let furnitureX0 = 0.63 * w
+        let furnitureX1 = 0.82 * w
+        let furnitureY0 = 0.56 * h
+        let furnitureY1 = 0.77 * h
+
+        func coverage(x: Double, y: Double, x0: Double, x1: Double, y0: Double, y1: Double) -> Double {
+            let distance = min(min(x - x0, x1 - x), min(y - y0, y1 - y))
+            return min(max(distance / aaWidth + 0.5, 0.0), 1.0)
+        }
+
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        var inverse = [Float](repeating: 0, count: width * height)
+        var foreground = [Bool](repeating: false, count: width * height)
+        var background = [Bool](repeating: false, count: width * height)
+        var sourceMaxRedMinusGreen = 0.0
+        for y in 0..<height {
+            for x in 0..<width {
+                let px = Double(x) + 0.5
+                let py = Double(y) + 0.5
+                let leftFrame = coverage(x: px, y: py, x0: -aaWidth * 2, x1: leftEdge, y0: -aaWidth * 2, y1: h + aaWidth * 2)
+                let rightFrame = coverage(x: px, y: py, x0: rightEdge, x1: w + aaWidth * 2, y0: -aaWidth * 2, y1: h + aaWidth * 2)
+                let bottomFrame = coverage(x: px, y: py, x0: -aaWidth * 2, x1: w + aaWidth * 2, y0: bottomEdge, y1: h + aaWidth * 2)
+                let frame = max(leftFrame, max(rightFrame, bottomFrame))
+                let furniture = coverage(x: px, y: py, x0: furnitureX0, x1: furnitureX1, y0: furnitureY0, y1: furnitureY1)
+                let r = (window.r * (1 - frame) + wood.r * frame) * (1 - furniture) + furnitureWood.r * furniture
+                let g = (window.g * (1 - frame) + wood.g * frame) * (1 - furniture) + furnitureWood.g * furniture
+                let b = (window.b * (1 - frame) + wood.b * frame) * (1 - furniture) + furnitureWood.b * furniture
+                let index = y * width + x
+                rgb[index * 3] = Float(r)
+                rgb[index * 3 + 1] = Float(g)
+                rgb[index * 3 + 2] = Float(b)
+                let depthMeters = (7.0 * (1 - frame) + 0.9 * frame) * (1 - furniture) + 1.3 * furniture
+                inverse[index] = Float(1.0 / max(depthMeters, 0.1))
+                let isForeground = frame > 0.5 || furniture > 0.5
+                foreground[index] = isForeground
+                background[index] = frame < 0.01 && furniture < 0.01
+                if isForeground {
+                    sourceMaxRedMinusGreen = max(sourceMaxRedMinusGreen, r - g)
+                }
+            }
+        }
+
+        // Chamfer 3-4 distance transform: every pixel -> nearest foreground pixel (pixels).
+        let diagonal: Float = 1.41421356
+        var distance = [Float](repeating: 1_000_000, count: width * height)
+        for index in 0..<(width * height) where foreground[index] {
+            distance[index] = 0
+        }
+        for y in 0..<height {
+            for x in 0..<width {
+                let index = y * width + x
+                var d = distance[index]
+                if x > 0 { d = min(d, distance[index - 1] + 1) }
+                if y > 0 {
+                    d = min(d, distance[index - width] + 1)
+                    if x > 0 { d = min(d, distance[index - width - 1] + diagonal) }
+                    if x + 1 < width { d = min(d, distance[index - width + 1] + diagonal) }
+                }
+                distance[index] = d
+            }
+        }
+        for y in stride(from: height - 1, through: 0, by: -1) {
+            for x in stride(from: width - 1, through: 0, by: -1) {
+                let index = y * width + x
+                var d = distance[index]
+                if x + 1 < width { d = min(d, distance[index + 1] + 1) }
+                if y + 1 < height {
+                    d = min(d, distance[index + width] + 1)
+                    if x + 1 < width { d = min(d, distance[index + width + 1] + diagonal) }
+                    if x > 0 { d = min(d, distance[index + width - 1] + diagonal) }
+                }
+                distance[index] = d
+            }
+        }
+
+        let depthMap = MetricDepthMap(
+            width: width,
+            height: height,
+            inverseDepth: inverse,
+            focalLengthPx: (28.0 / 36.0) * w,
+            source: .avDepthData
+        )
+        let controlDepth = MetricDepthMap(
+            width: width,
+            height: height,
+            inverseDepth: [Float](repeating: Float(1.0 / 7.0), count: width * height),
+            focalLengthPx: (28.0 / 36.0) * w,
+            source: .avDepthData
+        )
+        return BacklitDoorwayScene(
+            width: width,
+            height: height,
+            rgb: rgb,
+            depth: depthMap,
+            controlDepth: controlDepth,
+            foregroundMask: foreground,
+            backgroundMask: background,
+            distanceToForeground: distance,
+            windowCenterX: Int(0.28 * w)...Int(0.60 * w),
+            windowCenterY: Int(0.25 * h)...Int(0.50 * h),
+            sourceForegroundMaxRedMinusGreen: sourceMaxRedMinusGreen
+        )
+    }
+
+    @Test("Stage 9A.2 backlit doorway far-focus: Q 28 and HC 80 stay free of neon red/magenta synthesis and giant oval halos")
+    func backlitDoorwayFarFocusRegression() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let pipeline = try Self.makeOpticalPipeline()
+        let lenses = [try Self.requireLens("leica_q_28_f17"), try Self.requireLens("hc_80_f28")]
+        let stock = try #require(FilmStockLoader.loadAll(from: .main).first)
+        let coordinator = try MasterRenderCoordinator(opticalPipeline: pipeline)
+        let scene = Self.backlitDoorwayScene(width: 384, height: 512)
+        let width = scene.width
+        let height = scene.height
+        let pixelCount = width * height
+        let shortEdge = Double(min(width, height))
+        let spreadLimit = 0.06 * shortEdge
+
+        func luma(_ rgba: [Float], _ index: Int) -> Double {
+            let base = index * 4
+            return Double(rgba[base]) * 0.2126 + Double(rgba[base + 1]) * 0.7152 + Double(rgba[base + 2]) * 0.0722
+        }
+
+        for lens in lenses {
+            for mode in [PipelineMode.opticalOnly, .cinemaFull] {
+                let tag = "\(lens.id) \(mode.displayName)"
+                let request = RenderRequest(
+                    mode: mode,
+                    stock: stock,
+                    lens: lens,
+                    manualFocusDistanceMeters: 6.0,
+                    qualityTier: .interactivePreview,
+                    applyGlare: true,
+                    applyDistortion: true
+                )
+                let control = try await coordinator.renderLinear(
+                    linearRGB: scene.rgb,
+                    width: width,
+                    height: height,
+                    depthMap: scene.controlDepth,
+                    metadata: nil,
+                    request: request
+                )
+                let master = try await coordinator.renderLinear(
+                    linearRGB: scene.rgb,
+                    width: width,
+                    height: height,
+                    depthMap: scene.depth,
+                    metadata: nil,
+                    request: request
+                )
+                let optical = try #require(master.optical)
+                let controlOptical = try #require(control.optical)
+                #expect(optical.width == width && optical.height == height)
+                #expect(optical.layerCount >= 1, "\(tag): far focus must exercise foreground layers")
+                #expect(controlOptical.layerCount == 0, "\(tag): depth control must have no foreground layers")
+
+                let opticalRGBA = try await pipeline.readTextureRGBA(optical.linearTexture)
+                let controlRGBA = try await pipeline.readTextureRGBA(controlOptical.linearTexture)
+                let finalRGBA = try await pipeline.readTextureRGBA(master.linearOutTexture)
+                let displayRGBA = try await pipeline.readTextureRGBA(master.displayTexture)
+                #expect(opticalRGBA.count == pixelCount * 4)
+                #expect(controlRGBA.count == pixelCount * 4)
+                #expect(finalRGBA.count == pixelCount * 4)
+                #expect(displayRGBA.count == pixelCount * 4)
+
+                // 1. Zero NaN / Inf anywhere in the optical, final linear, or display outputs.
+                #expect(opticalRGBA.allSatisfy(\.isFinite), "\(tag): optical linear contains NaN/Inf")
+                #expect(finalRGBA.allSatisfy(\.isFinite), "\(tag): final linear contains NaN/Inf")
+                #expect(displayRGBA.allSatisfy(\.isFinite), "\(tag): display contains NaN/Inf")
+                #expect(finalRGBA.allSatisfy { $0 >= -1e-3 }, "\(tag): final linear went negative")
+                #expect(displayRGBA.allSatisfy { $0 >= -1e-3 && $0 <= 1.0 + 1e-3 }, "\(tag): display outside [0, 1]")
+
+                // 2. No neon red / magenta synthesis on the optical stage output.
+                let isOpticalOnly = mode == .opticalOnly
+                let redMinusGreenLimit = isOpticalOnly
+                    ? scene.sourceForegroundMaxRedMinusGreen + 0.06
+                    : 0.24
+                var maxForegroundRedMinusGreen = -Double.greatestFiniteMagnitude
+                var magentaCount = 0
+                var redCollapseCount = 0
+                var displayMagentaCount = 0
+                var globalLumaSum = 0.0
+                var maxOpticalLuma = 0.0
+                var transitionMaxLuma = 0.0
+                var opticalLuma = [Double](repeating: 0, count: pixelCount)
+                for index in 0..<pixelCount {
+                    let base = index * 4
+                    let r = Double(opticalRGBA[base])
+                    let g = Double(opticalRGBA[base + 1])
+                    let b = Double(opticalRGBA[base + 2])
+                    let value = luma(opticalRGBA, index)
+                    opticalLuma[index] = value
+                    globalLumaSum += value
+                    maxOpticalLuma = max(maxOpticalLuma, value)
+                    if scene.foregroundMask[index] {
+                        maxForegroundRedMinusGreen = max(maxForegroundRedMinusGreen, r - g)
+                    } else if !scene.backgroundMask[index] {
+                        transitionMaxLuma = max(transitionMaxLuma, value)
+                    }
+                    if r > 0.45 && b > 0.35 && g < 0.15 { magentaCount += 1 }
+                    if r > 0.35 && g < 0.02 && b < 0.02 { redCollapseCount += 1 }
+                    let displayR = Double(displayRGBA[base])
+                    let displayG = Double(displayRGBA[base + 1])
+                    let displayB = Double(displayRGBA[base + 2])
+                    if displayR > 0.65 && displayB > 0.55 && displayG < 0.22 { displayMagentaCount += 1 }
+                }
+                #expect(
+                    maxForegroundRedMinusGreen <= redMinusGreenLimit,
+                    "\(tag): foreground red-minus-green chroma exploded to \(maxForegroundRedMinusGreen) (limit \(redMinusGreenLimit))"
+                )
+                #expect(magentaCount == 0, "\(tag): synthesized neon magenta pixels: \(magentaCount)")
+                #expect(redCollapseCount == 0, "\(tag): synthesized pure-red channel-collapse pixels: \(redCollapseCount)")
+                #expect(displayMagentaCount == 0, "\(tag): neon magenta pixels in final display: \(displayMagentaCount)")
+
+                // 3. No giant bright oval halo: brightness bounds + <= 6% foreground spread + isotropy.
+                var windowLumaSum = 0.0
+                var windowLumaCount = 0
+                for y in scene.windowCenterY {
+                    for x in scene.windowCenterX {
+                        windowLumaSum += opticalLuma[y * width + x]
+                        windowLumaCount += 1
+                    }
+                }
+                let windowCenterMean = windowLumaSum / Double(max(windowLumaCount, 1))
+                let globalMean = globalLumaSum / Double(pixelCount)
+                let windowRange: ClosedRange<Double> = isOpticalOnly ? 0.55...1.0 : 0.30...0.80
+                let globalRange: ClosedRange<Double> = isOpticalOnly ? 0.30...0.70 : 0.08...0.45
+                let lumaCeiling: Double = isOpticalOnly ? 1.0 : 1.05
+                #expect(windowRange.contains(windowCenterMean), "\(tag): window centre mean luma \(windowCenterMean) outside \(windowRange)")
+                #expect(globalRange.contains(globalMean), "\(tag): global mean luma \(globalMean) outside \(globalRange)")
+                #expect(maxOpticalLuma <= lumaCeiling, "\(tag): optical max luma \(maxOpticalLuma) exceeds physical ceiling")
+                #expect(transitionMaxLuma <= lumaCeiling, "\(tag): doorframe transition max luma \(transitionMaxLuma) exceeds physical ceiling")
+
+                var maxSpread = 0.0
+                var horizontalEdgeSpread = 0.0
+                var verticalEdgeSpread = 0.0
+                var influencedBackgroundPixels = 0
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let index = y * width + x
+                        guard scene.backgroundMask[index] else { continue }
+                        let delta = abs(opticalLuma[index] - luma(controlRGBA, index))
+                        guard delta > 0.012 else { continue }
+                        influencedBackgroundPixels += 1
+                        let spread = Double(scene.distanceToForeground[index])
+                        maxSpread = max(maxSpread, spread)
+                        // Gradient direction of the distance field = direction toward nearest foreground.
+                        let xLeft = max(x - 1, 0)
+                        let xRight = min(x + 1, width - 1)
+                        let yUp = max(y - 1, 0)
+                        let yDown = min(y + 1, height - 1)
+                        let gradX = abs(Double(scene.distanceToForeground[y * width + xRight] - scene.distanceToForeground[y * width + xLeft]))
+                        let gradY = abs(Double(scene.distanceToForeground[yDown * width + x] - scene.distanceToForeground[yUp * width + x]))
+                        if gradX > 1.8 * gradY {
+                            horizontalEdgeSpread = max(horizontalEdgeSpread, spread)
+                        } else if gradY > 1.8 * gradX {
+                            verticalEdgeSpread = max(verticalEdgeSpread, spread)
+                        }
+                    }
+                }
+                #expect(influencedBackgroundPixels > 100, "\(tag): foreground blur influence was not detected in the window")
+                #expect(maxSpread <= spreadLimit, "\(tag): foreground spread radius \(maxSpread) px exceeds 6% of short edge (\(spreadLimit))")
+                #expect(horizontalEdgeSpread > 0 && verticalEdgeSpread > 0, "\(tag): missing X/Y foreground spread probes")
+                #expect(horizontalEdgeSpread <= spreadLimit && verticalEdgeSpread <= spreadLimit,
+                        "\(tag): X/Y foreground spread \(horizontalEdgeSpread)/\(verticalEdgeSpread) exceeds 6% limit")
+                let largerSpread = max(horizontalEdgeSpread, verticalEdgeSpread)
+                #expect(
+                    abs(horizontalEdgeSpread - verticalEdgeSpread) <= max(2.5, 0.2 * largerSpread),
+                    "\(tag): anisotropic X/Y foreground spread \(horizontalEdgeSpread) vs \(verticalEdgeSpread) (3:4 oval stretch)"
+                )
+            }
+        }
+    }
+
+    @Test("Stage 9A.2 MAP defringe keeps backlit band colors inside the source/prior hull and preserves pure foreground interior")
+    func mapDefringeBacklitColorBounds() async throws {
+        let pipeline = try Self.makeOpticalPipeline()
+        let width = 64
+        let height = 64
+        let centerX = Double(width) / 2.0
+        let centerY = Double(height) / 2.0
+        let maskRadius = 16.0
+        let bg = (r: 0.85, g: 0.85, b: 0.80)
+        let wood = (r: 0.12, g: 0.08, b: 0.05)
+        // Warm rim-lit wood at the silhouette band (backlit doorway edge): no blue excess.
+        let rimLit = (r: 0.55, g: 0.14, b: 0.06)
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        var background = [Float](repeating: 0, count: width * height * 3)
+        var mask = [Float](repeating: 0, count: width * height)
+        var definiteCore = [Bool](repeating: false, count: width * height)
+        var bandInterior = [Bool](repeating: false, count: width * height)
+        var source = [Float](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            for x in 0..<width {
+                let index = y * width + x
+                let dx = Double(x) + 0.5 - centerX
+                let dy = Double(y) + 0.5 - centerY
+                let radius = (dx * dx + dy * dy).squareRoot()
+                background[index * 3] = Float(bg.r)
+                background[index * 3 + 1] = Float(bg.g)
+                background[index * 3 + 2] = Float(bg.b)
+                let inside = radius <= maskRadius
+                mask[index] = inside ? 1 : 0
+                // Safe wood-grain core (Chebyshev distance to the silhouette >= 4) and a
+                // 1.5 px inner rim strip that is guaranteed to sit inside the MAP band.
+                definiteCore[index] = radius <= maskRadius - 5.0
+                let isRimStrip = inside && radius > maskRadius - 1.5
+                bandInterior[index] = isRimStrip
+                // Wood-grain texture in the foreground so fHat differs from any single interior pixel.
+                let grain = 0.72 + 0.56 * (((x / 3 + y / 3) % 2 == 0) ? 1.0 : 0.0)
+                let color: (r: Double, g: Double, b: Double)
+                if isRimStrip {
+                    color = rimLit
+                } else if inside {
+                    color = (wood.r * grain, wood.g * grain, wood.b * grain)
+                } else {
+                    color = bg
+                }
+                rgb[index * 3] = Float(color.r)
+                rgb[index * 3 + 1] = Float(color.g)
+                rgb[index * 3 + 2] = Float(color.b)
+                source[index * 3] = Float(color.r)
+                source[index * 3 + 1] = Float(color.g)
+                source[index * 3 + 2] = Float(color.b)
+            }
+        }
+        let result = try await pipeline.debugMapDefringe(
+            rgb: rgb,
+            background: background,
+            mask: mask,
+            width: width,
+            height: height,
+            bandRadius: 3,
+            lambdaReg: 0.05
+        )
+        #expect(result.foreground.count == width * height * 3)
+        #expect(result.alpha.count == width * height)
+        #expect(result.foreground.allSatisfy(\.isFinite))
+        #expect(result.alpha.allSatisfy { $0.isFinite && $0 >= -1e-4 && $0 <= 1.0 + 1e-4 })
+
+        var coreCount = 0
+        var bandCount = 0
+        var redCollapseCount = 0
+        var maxCoreDeviation = 0.0
+        var minBandGreen = Double.greatestFiniteMagnitude
+        var minBandBlue = Double.greatestFiniteMagnitude
+        var maxBandRed = 0.0
+        var maxAlphaError = 0.0
+        for index in 0..<(width * height) {
+            let base = index * 3
+            let r = Double(result.foreground[base])
+            let g = Double(result.foreground[base + 1])
+            let b = Double(result.foreground[base + 2])
+            if definiteCore[index] {
+                coreCount += 1
+                for channel in 0..<3 {
+                    let reference = Double(source[base + channel])
+                    maxCoreDeviation = max(maxCoreDeviation, abs(Double(result.foreground[base + channel]) - reference))
+                }
+            }
+            if bandInterior[index], result.alpha[index] > 0.05, result.alpha[index] < 0.95 {
+                bandCount += 1
+                // Projection of the warm rim color onto (F_hat - B) is deterministic (~0.78).
+                maxAlphaError = max(maxAlphaError, abs(Double(result.alpha[index]) - 0.7823))
+                minBandGreen = min(minBandGreen, g)
+                minBandBlue = min(minBandBlue, b)
+                maxBandRed = max(maxBandRed, r)
+                if r > 0.3 && g < 0.02 && b < 0.02 { redCollapseCount += 1 }
+            }
+        }
+        #expect(coreCount > 200)
+        #expect(bandCount > 60)
+        // Pure foreground interior keeps the exact source linear color (no 0.65/0.35 prior blend).
+        #expect(maxCoreDeviation < 5e-4, "definite foreground interior drifted from source: \(maxCoreDeviation)")
+        #expect(redCollapseCount == 0, "MAP defringe collapsed G/B to zero while R stayed bright: \(redCollapseCount) pixels")
+        #expect(maxAlphaError < 0.03, "band alpha projection drifted: \(maxAlphaError)")
+        // Color-bounded unmixing: channels never collapse below the 0.85 * min(obs, F_hat) hull.
+        #expect(minBandGreen >= 0.055, "band green collapsed below the color hull: \(minBandGreen)")
+        #expect(minBandBlue >= 0.032, "band blue collapsed below the color hull: \(minBandBlue)")
+        #expect(maxBandRed <= 1.15 * max(rimLit.r, 0.12 * 1.28) + 1e-3, "band red exploded above the color hull: \(maxBandRed)")
+    }
+
     private static func makeLinearTexture(rgb: [Float], width: Int, height: Int) throws -> MTLTexture {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw CocoaError(.featureUnsupported)

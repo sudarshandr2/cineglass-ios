@@ -2,17 +2,23 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Root CineGlass viewfinder (Stage 9A.1 — Framed Optical Viewfinder + Stability Hotfix).
+/// Root CineGlass viewfinder (Stage 9A.2 — Framed Optical Viewfinder + Real-Device Fixes).
 ///
-/// * **Portrait:** a three-zone vertical instrument chassis on Matte Obsidian — only the
-///   `#09090B` background uses `.ignoresSafeArea()`. Zone 1 is the two-row top deck (strictly
-///   below the status bar / Dynamic Island safe area); Zone 2 is the bordered optical viewfinder
-///   window (`RoundedRectangle(cornerRadius: 20)` clipped to the active aspect ratio with a 1 pt
-///   `white.opacity(0.16)` border) containing the live preview, frame-guide brackets, tap-to-focus
-///   reticle and auto-zoom toast; Zone 3 is the three-row bottom instrument deck above the home
+/// * **Portrait:** a three-zone vertical instrument chassis on Matte Obsidian. The root
+///   `GeometryReader` ignores the safe area so `proxy.size` is the full physical screen and
+///   `safeArea.top / bottom` are applied exactly ONCE by `ViewfinderLayoutMetrics` (no double
+///   top dead space). Zone 1 is one sleek 46 pt primary row + one 30 pt micro-pill strip
+///   (84 pt total, 8 pt below the Dynamic Island); Zone 2 is the bordered optical viewfinder
+///   window (`RoundedRectangle(cornerRadius: 20)`, 1 pt `white.opacity(0.16)` border) clipped
+///   to the active aspect ratio and widened to 12 pt side margins with the transient toast slot
+///   16 pt inside its top edge; Zone 3 is the trimmed bottom instrument deck above the home
 ///   indicator.
 /// * **Landscape:** edge-to-edge preview under the right rail + bottom bar; floating panels stay
 ///   inside the leading/trailing safe-area content region.
+/// * **Camera startup:** while `isCameraStarting` the warmup view shows; on physical iPhones a
+///   failed / stopped session always shows `CameraUnavailableView` with the real error and a
+///   tappable **Retry Camera** button (the Simulator placeholder is compiled only for the
+///   Simulator SDK).
 /// * **Stability hooks:** background stops the capture session and unloads Depth Pro 2 from RAM;
 ///   foreground performs a guarded restart; memory warnings unload the resident model immediately.
 struct CameraRootView: View {
@@ -66,6 +72,9 @@ struct CameraRootView: View {
                 refreshWindowSafeInsets()
             }
         }
+        // Full-screen geometry: the Matte Obsidian canvas + layout metrics both receive the
+        // physical screen size and apply the window safe-area insets exactly once.
+        .ignoresSafeArea()
         .background(ThemeTokens.obsidian.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task {
@@ -119,13 +128,18 @@ struct CameraRootView: View {
                 reticle: appState.focusReticle
             )
 
-            if appState.activePanel == nil, let toast = appState.autoZoomToast {
+            // Transient auto-zoom confirmation sits 16 pt INSIDE the top-centre of the clipped
+            // viewfinder window (never straddling the border or slicing the corner brackets).
+            // Status notices take priority in the same slot.
+            if appState.activePanel == nil,
+               appState.statusNoticeMessage == nil,
+               let toast = appState.autoZoomToast {
                 AutoZoomToastView(toast: toast)
-                    .padding(.horizontal, 8)
-                    .frame(width: max(frame.width - 16, 0))
-                    .position(x: frame.width / 2, y: min(34, max(frame.height / 2, 22)))
-                    .transition(.opacity)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    .frame(width: frame.width, alignment: .top)
                     .allowsHitTesting(false)
+                    .transition(.opacity)
             }
         }
         .frame(width: frame.width, height: frame.height, alignment: .topLeading)
@@ -183,7 +197,18 @@ struct CameraRootView: View {
         } else if appState.isCameraStarting {
             ViewfinderWarmupView()
                 .frame(width: size.width, height: size.height)
-        } else if let cameraError = appState.cameraError, cameraError != .cameraUnavailable {
+        } else {
+            cameraUnavailableOrSimulatorSurface(size: size)
+        }
+    }
+
+    /// Real iPhones never claim to be a Simulator: any failed / stopped camera surfaces the
+    /// exact real error plus a tappable Retry Camera button. The Simulator placeholder only
+    /// exists in Simulator builds and only when no back camera is present.
+    @ViewBuilder
+    private func cameraUnavailableOrSimulatorSurface(size: CGSize) -> some View {
+        #if targetEnvironment(simulator)
+        if let cameraError = appState.cameraError, cameraError != .cameraUnavailable {
             CameraUnavailableView(
                 error: cameraError,
                 onRetry: { appState.retryCamera() }
@@ -192,6 +217,13 @@ struct CameraRootView: View {
         } else {
             SimulatorViewfinderView(appState: appState, size: size)
         }
+        #else
+        CameraUnavailableView(
+            error: appState.cameraError ?? .cameraUnavailable,
+            onRetry: { appState.retryCamera() }
+        )
+        .frame(width: size.width, height: size.height)
+        #endif
     }
 
     /// Tap-outside dismissal layer for any floating glass panel. Sits above the preview and below

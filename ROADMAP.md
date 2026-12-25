@@ -455,6 +455,55 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 
 ---
 
+## Stage 9A.2 — Targeted Real-Device Fix: Camera Startup Stall, Foreground Bokeh Artifacts, Portrait Viewfinder Spacing & Darkroom Panel Clipping
+
+**Tag:** `stage-9a2-real-device-fixes` — **Status:** 🟡 In progress (code + local Windows validation complete; awaiting `macos-15` CI green + IPA download)
+
+> Strict stage fence: only the 4 confirmed iPhone 17 Pro Max real-device bugs. Depth Pro 2 (verified 313–351 ms on GPU) is untouched. No Stage 9B (21 film stocks / `MTKView` live preview).
+
+### 1. `"PREPARING OPTICS"` infinite stall & wrong `"Simulator"` banner on real hardware
+
+- [x] Root cause: `AppState.isCameraStarting` initialised to `true`, while `start()` / `retryCamera()` both began with `guard !isCameraStarting else { return }` → neither ever started `CameraActor`; the warmup view stayed up forever and `capture()` fell into the unconditional `"Simulator · no physical camera to capture from."` string.
+- [x] `AppState.swift`: separate `@ObservationIgnored isStartInFlight` in-flight gate; `start()`, `retryCamera()`, `enterBackground` / `enterForeground` and `stop()` manage the published `isCameraStarting` warmup state independently; `runCameraStart()` / `resumeCameraAfterBackground()` clear both in `defer` on every exit path (typed `CameraError` preserved, raw AVFoundation errors wrapped as `.configurationFailed(localizedDescription)`).
+- [x] Two-phase startup: baseline `prepareAndStart()` returns as soon as the session is verified running (`isCameraAvailable = true` / `isCameraStarting = false` immediately clear `"PREPARING OPTICS"`); non-throwing `applyStartupUpgrades()` then applies the 48MP format, ProRAW / `maxPhotoDimensions`, native depth delivery and `LiveHistogramTap` on the live session with rollback.
+- [x] `CameraActor.swift`: explicit `ensureAuthorization()` BEFORE touching `AVCaptureSession`; clean `.photo` + `.builtInWideAngleCamera` + `AVCapturePhotoOutput` baseline (`configureBaselineSession`, single `beginConfiguration()` / `defer commitConfiguration()`); `upgradeActiveFormat` inside `.inputPriority` with previous-format/preset rollback; `activatePhysicalDevice`, `recoverWithSafeSession`, `setAppleProRAWEnabledOnSession` all use guaranteed deferred commits; post-commit depth refresh; real `AVCaptureSession.startRunning()` failure text preserved.
+- [x] `CameraError.swift` + `AppState.realDeviceCameraFailureMessage()`: physical iPhones never mention a Simulator — report permission denied, stopped capture session, nil active camera device, or the actual AVFoundation / configuration reason. `capture()` only emits `"Simulator · no physical camera to capture from."` under `#if targetEnvironment(simulator)`.
+- [x] `CameraRootView.swift`: on device any non-running camera shows `CameraUnavailableView` with the real error + tappable **Retry Camera** (the Simulator placeholder compiles only for Simulator builds). `CameraUnavailableView` now offers **Retry Camera** for permission-denied too (alongside Open Settings).
+- [x] `StatusNoticeToastView.swift` + `ViewfinderHUD.swift`: capture-failure notice carries a tappable **Retry Camera** action; the toast is tap-through when no retry action exists.
+- [x] `PreviewLayerView.swift` + `PreviewViewRepresentable.swift`: `bind(session:)` binds `previewLayer.session` unconditionally on creation and every SwiftUI update, re-asserted on `didMoveToWindow` / `layoutSubviews`.
+
+### 2. Foreground bokeh artifacts at far focus (`CoC < 0`): giant white oval ring + neon red/magenta blotches
+
+- [x] Root cause A (device-only corruption): `OpticalTextureArena` aliased every Stage 10–13 transient at the end of Stage group A — including `bgWithSpec` / `bgGather`, the **live background composite** consumed by every foreground layer and Stages 21–23. On device heap reuse, Stage 17/19 intermediates overwrote that composite (only visible when foreground layers exist → far focus).
+- [x] Root cause B: `MAPDefringe.metal` solve used raw `C_obs − (1−α)B` with un-bounded `(α·cMinus + λ·F_hat)/(α² + λ)` and a `0.65/0.35` interior blend; channels driven negative clamped to 0 while others stayed bright → neon red / magenta synthesis, and pure interior colours were altered.
+- [x] `OpticalPipeline.swift`: background gather is persistent when it is the composite base (`bgCount == 0`), `splatBokeh` gains `persistentOutput: true` for the background splat, and the live composite is no longer in the end-of-group-A alias list.
+- [x] `MAPDefringe.metal`: Tikhonov-regularized solve strictly inside the `0.05 < alpha < 0.95` transition band, per-channel colour-hull clamp `[0.85·min(C_obs, F_hat), 1.15·max(C_obs, F_hat)]`; definite interior pixels return exact `C_obs`; near-pure band (`alpha >= 0.95`) passes `C_obs` through; `alpha <= 0.05` → zero coverage.
+- [x] `CoCAndTileEngine.swift` + `OpticalPipeline.swift`: resolution-scaled default CoC ceiling = `0.12 × min(workingWidth, workingHeight)` (blur radius ≤ 6% of the short edge; 46 px on a 768×1024 preview); pipeline re-clamps `maxCoCPx`, foreground layer magnitudes and `maxSplatRadius` to `0.06 × short edge`. `PSFGather.metal` and `BokehSplatRL.metal` offsets audited in square pixels (`ox/oy`, `dx/dy ÷ rad`) — never normalized-UV radius.
+- [x] `SpecularExtract.metal`: Stage 18 foreground speculars require a pure-foreground 3×3 interior (all neighbours `coc < -cocGate` and in the active layer) → backlit window light leaking across an imprecise depth/layer mask can never be splatted as a giant foreground highlight.
+- [x] `PSFGather.metal`: Stage 19 premultiplied RGBA gather + per-column/per-channel energy-normalized weight table verified convex/bounded; Porter-Duff `over` composite unchanged.
+
+### 3. Portrait viewfinder spacing & visual balance
+
+- [x] Double top safe-area fixed: `CameraRootView` root `GeometryReader` now `.ignoresSafeArea()` so `proxy.size` is the full physical screen and `ViewfinderLayoutMetrics` applies `safeArea.top/bottom` exactly once (top bar sits 8 pt below the Dynamic Island, not ~65 pt).
+- [x] `ViewfinderLayoutMetrics.swift`: 12 pt horizontal side margins; Row A 46 pt + 8 pt gap + Row B 30 pt micro-pill strip = 84 pt top chrome (≤ 92 pt AX); bottom deck trimmed to 44 + 38 + 80 + 6/6 = 174 pt → on 430×932 `4:3` fills 100% and `3:2` fills 89.0% of available width (440×956: 100% / 90.7%); `toastRect` floats 16 pt inside the viewfinder top-centre; landscape rail shutter auto-fits tightly (no AX overlap).
+- [x] `ViewfinderTopBar.swift` + `LiveHistogramPill.swift`: Row B mode / resolution menus are slim 30 pt matte-glass micro-pills with hairline borders and amber text only (no glowing orange fill), plus a compact horizontal histogram sparkline.
+- [x] `CameraRootView.swift` + `ViewfinderHUD.swift`: status / auto-zoom toasts float 16 pt inside the top of the viewfinder window (never straddling the border or slicing the top corner brackets); flip-camera focal capsule + Cinema Glass pill share one 44 pt height.
+- [x] `ViewfinderLayoutBoundsTests.swift`: top gap asserted within 4…16 pt below `safeArea.top` on every portrait fixture; new test asserts `4:3` / `3:2` viewfinders fill ≥ 88% of available content width on 430×932 and 440×956; toast slot inside the viewfinder inset; 30 pt micro-pill heights; focal / Cinema Glass equal heights.
+
+### 4. Darkroom bottom panel clipping & top-left truncation
+
+- [x] `DarkroomBottomPanel.swift`: Lens / Film Lab / Recipes panels inside `ScrollView(.vertical, showsIndicators: false)` with 20 pt bottom scroll padding, `.scrollBounceBehavior(.basedOnSize)` and a subtle 18 pt bottom fade; `DarkroomEditorView.swift` dock fraction 0.31 → 0.37 (AX 0.44), cap 296 → 336 pt.
+- [x] `DarkroomTopBar.swift`: top-left session pill now shows concise two-line telemetry — Line 1 `Q 28 · f/1.7`, Line 2 `500T 3513 · Full` / `Optical` / `Film` (never clips `"Cinema Fu…"` / `"Optical O…"`).
+
+### 5. Tests & local Windows validation
+
+- [x] `Tests/CineGlassTests/OpticalPipeline23Tests.swift`: new `backlitDoorwayFarFocusRegression` (384×512 sunlit window 7.0 m / doorframe 0.9 m / furniture 1.3 m; Q 28 + HC 80; Optical Only + Cinema Full; focus 6.0 m: zero NaN/Inf, no neon magenta/red synthesis, bounded foreground R−G, physical brightness bounds, foreground spread ≤ 6% short edge, isotropic H/V spread) and focused `mapDefringeBacklitColorBounds` test (exact interior `C_obs`, no G/B channel collapse on warm backlit band, colour-hull bounds).
+- [x] `swiftc -parse` clean on **200 Swift files**; declarative `project.yml` / workflow / `Info.plist` / asset JSON parse OK.
+- [x] Windows Swift 6.4 checks: camera stack + `CameraActor` strict-concurrency typecheck against AVFoundation stubs (0 errors, 0 warnings in changed files); layout logic harness `STAGE9A2_LAYOUT checks=1536 failures=0` (all fixture bounds, 430×932 / 440×956 4:3 + 3:2 fill ≥ 88%, AX, landscape, degenerate); focused MAP-defringe old-vs-new numeric simulation confirms the old formula collapsed G/B to 0 (164 px) while the new bounds hold (G ≥ 0.068, B ≥ 0.0425).
+- [x] Python golden reference untouched: `python -m pytest Tests/PythonReference -q` → **32 passed**.
+- [ ] **`macos-15` CI green** (all tests incl. new regression tests, 0 Swift warnings, 0 Metal warnings) + unsigned IPA downloaded to `build/ipa-stage9a2/CineGlass-unsigned.ipa`
+- [ ] iPhone 17 Pro Max sideload verification (camera starts < 500 ms with `APPLE MAX` + `48MP`, far-focus foreground bokeh clean, portrait spacing, Darkroom Film Lab scroll + top pill)
+
 ## Stage 9B — Metal Live Preview (`MTKView`) + 21 Film Stock JSONs (not started)
 
 **Tag:** `stage-9b-metal-preview-film-stocks` · **Status:** ⬜ Not started

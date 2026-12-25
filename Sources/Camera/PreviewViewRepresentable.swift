@@ -34,10 +34,9 @@ struct PreviewViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewLayerView {
         let view = PreviewLayerView()
-        if let previewLayer = view.previewLayer {
-            previewLayer.videoGravity = .resizeAspectFill
-            previewLayer.session = session
-        }
+        // Bind the actor-owned session unconditionally on creation (PreviewLayerView also
+        // re-asserts it on window attach and every layout pass).
+        view.bind(session: session)
         view.updatePreferredRotationAngle(videoRotationAngle)
         view.onRotationAngleResolved = onVideoRotationAngleChanged
         let tapRecognizer = UITapGestureRecognizer(
@@ -55,11 +54,9 @@ struct PreviewViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewLayerView, context: Context) {
         context.coordinator.parent = self
-        if let previewLayer = uiView.previewLayer {
-            if previewLayer.session !== session {
-                previewLayer.session = session
-            }
-        }
+        // Unconditional re-bind each SwiftUI update: whenever the session is running/active,
+        // the preview layer is bound to it (never left showing "PREPARING OPTICS").
+        uiView.bind(session: session)
         uiView.onRotationAngleResolved = onVideoRotationAngleChanged
         uiView.updatePreferredRotationAngle(videoRotationAngle)
     }

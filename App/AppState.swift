@@ -80,6 +80,10 @@ final class AppState {
     var activePhysicalLensID: String?
 
     @ObservationIgnored private var hasStarted = false
+    /// True only while an actual camera start / resume task is in flight. Separate from the
+    /// published `isCameraStarting` UI state (which also covers the brief pre-first-attempt
+    /// warmup frame), so `start()` and Retry Camera can never be blocked by the initial value.
+    @ObservationIgnored private var isStartInFlight = false
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var histogramTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomDismissTask: Task<Void, Never>?
@@ -153,19 +157,22 @@ final class AppState {
         guard !hasStarted else { return }
         hasStarted = true
         startDepthRuntimeStream()
-        guard !isCameraStarting else { return }
+        guard !isStartInFlight else { return }
+        isStartInFlight = true
         isCameraStarting = true
         await runCameraStart()
     }
 
-    /// User-initiated retry from the "Retry Camera" button below "Camera Unavailable".
-    /// Guarded so rapid taps never start two concurrent capture-session startups.
+    /// User-initiated retry from the "Retry Camera" button below "Camera Unavailable" or inside
+    /// the capture failure notice. Guarded so rapid taps never start two concurrent startups.
     func retryCamera() {
-        guard !isCameraStarting else { return }
+        guard !isStartInFlight else { return }
         hasStarted = true
+        isStartInFlight = true
         isCameraStarting = true
         isCameraAvailable = false
         cameraError = nil
+        captureError = nil
         let pendingStop = cameraStopTask
         Task { [weak self] in
             _ = await pendingStop?.value
@@ -173,15 +180,26 @@ final class AppState {
         }
     }
 
-    /// Shared startup body for first launch and Retry Camera. `isCameraStarting` is set by the
-    /// caller and cleared here on every exit path.
+    /// Shared startup body for first launch and Retry Camera. `isStartInFlight` /
+    /// `isCameraStarting` are cleared on every exit path (including cancellation).
+    ///
+    /// Two-phase startup: `prepareAndStart()` returns as soon as the clean baseline session is
+    /// verified running, so the HUD immediately leaves `"PREPARING OPTICS"` and shows the live
+    /// preview; `applyStartupUpgrades()` then applies 48MP / ProRAW / depth / histogram upgrades
+    /// on the running session with rollback, never blocking or tearing down the preview.
     private func runCameraStart() async {
-        defer { isCameraStarting = false }
+        defer {
+            isStartInFlight = false
+            isCameraStarting = false
+        }
         isCameraAvailable = false
         do {
             try await camera.prepareAndStart()
             isCameraAvailable = true
+            isCameraStarting = false
             cameraError = nil
+            captureError = nil
+            await camera.applyStartupUpgrades()
             await refreshCameraHardwareSnapshot()
             if physicalLenses.isEmpty {
                 installReferencePhysicalLenses()
@@ -201,11 +219,19 @@ final class AppState {
             startLiveHistogram()
         } catch {
             isCameraAvailable = false
-            cameraError = (error as? CameraError) ?? .cameraUnavailable
+            cameraError = Self.typedCameraError(error)
             installReferencePhysicalLenses()
             telemetry = simulatedTelemetry()
             liveHistogramBins = LiveHistogramMath.placeholderBins()
         }
+    }
+
+    /// Preserves the exact failure: typed `CameraError` values pass through, anything else
+    /// (e.g. a raw AVFoundation error) keeps its localized message instead of being flattened
+    /// into a generic "camera unavailable".
+    private static func typedCameraError(_ error: Error) -> CameraError {
+        if let typed = error as? CameraError { return typed }
+        return .configurationFailed(error.localizedDescription)
     }
 
     /// `scenePhase == .background`: stop the capture session cleanly on the camera session queue
@@ -234,7 +260,8 @@ final class AppState {
     func enterForeground() {
         guard isCameraSuspended else { return }
         isCameraSuspended = false
-        guard hasStarted, !isCameraStarting else { return }
+        guard hasStarted, !isStartInFlight else { return }
+        isStartInFlight = true
         isCameraStarting = true
         let pendingStop = cameraStopTask
         Task { [weak self] in
@@ -244,11 +271,16 @@ final class AppState {
     }
 
     private func resumeCameraAfterBackground() async {
-        defer { isCameraStarting = false }
+        defer {
+            isStartInFlight = false
+            isCameraStarting = false
+        }
         do {
             try await camera.prepareAndStart()
             isCameraAvailable = true
+            isCameraStarting = false
             cameraError = nil
+            await camera.applyStartupUpgrades()
             await refreshCameraHardwareSnapshot()
             await camera.setVideoRotationAngle(videoRotationAngle)
             await camera.setFlashMode(flashMode)
@@ -257,7 +289,7 @@ final class AppState {
             startLiveHistogram()
         } catch {
             isCameraAvailable = false
-            cameraError = (error as? CameraError) ?? .cameraUnavailable
+            cameraError = Self.typedCameraError(error)
         }
     }
 
@@ -303,6 +335,8 @@ final class AppState {
         depthRuntimeTask = nil
         isCameraSuspended = false
         hasStarted = false
+        isStartInFlight = false
+        isCameraStarting = false
         await camera.stop()
         isCameraAvailable = false
         telemetry = simulatedTelemetry()
@@ -1383,11 +1417,17 @@ final class AppState {
         photoSaveNotice = nil
         photoSaveNoticeTask?.cancel()
         guard isCameraAvailable else {
+            #if targetEnvironment(simulator)
             if let cameraError, cameraError != .cameraUnavailable {
                 captureError = cameraError.errorDescription ?? "The camera is unavailable."
             } else {
                 captureError = "Simulator · no physical camera to capture from."
             }
+            #else
+            // Physical iPhones NEVER claim to be a Simulator: surface the exact real failure
+            // (permission, stopped session, missing active device, or AVFoundation message).
+            captureError = realDeviceCameraFailureMessage()
+            #endif
             return
         }
         isCapturing = true
@@ -1414,6 +1454,29 @@ final class AppState {
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
             }
+        }
+    }
+
+    /// Exact, actionable capture failure for physical iPhones. NEVER mentions a Simulator:
+    /// reports permission denial, a stopped capture session, a nil active physical device, or
+    /// the real AVFoundation / configuration message, paired with the HUD's Retry Camera button.
+    func realDeviceCameraFailureMessage() -> String {
+        guard let cameraError else {
+            return "Camera session not running · tap Retry Camera to restart the capture session."
+        }
+        switch cameraError {
+        case .permissionDenied:
+            return "Camera permission denied · enable Camera in Settings, then tap Retry Camera."
+        case .cameraUnavailable:
+            return activePhysicalLens == nil
+                ? "No active camera device · tap Retry Camera to reconnect the back camera."
+                : "Camera session not running · tap Retry Camera to restart the capture session."
+        case let .configurationFailed(reason):
+            return "Camera session not running · \(reason) Tap Retry Camera."
+        case let .captureFailed(reason):
+            return "Photo capture failed · \(reason)"
+        case let .unsupportedManualControl(control):
+            return "This camera does not support manual \(control)."
         }
     }
 

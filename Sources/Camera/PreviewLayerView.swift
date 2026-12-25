@@ -25,6 +25,24 @@ final class PreviewLayerView: UIView {
     var onRotationAngleResolved: (@MainActor (CGFloat) -> Void)?
 
     private var lastReportedAngle: CGFloat = 90
+    /// Actor-owned capture session bound by `PreviewViewRepresentable` on creation and on every
+    /// SwiftUI update. Re-asserted on window attach / layout so the preview layer can never be
+    /// left detached while the session is already running.
+    private var boundSession: AVCaptureSession?
+
+    /// Binds the preview layer to the camera actor's session and immediately applies geometry
+    /// + rotation. Safe to call repeatedly; a session change re-attaches the layer.
+    func bind(session: AVCaptureSession) {
+        boundSession = session
+        guard let previewLayer else { return }
+        if previewLayer.session !== session {
+            previewLayer.session = session
+        }
+        if previewLayer.videoGravity != .resizeAspectFill {
+            previewLayer.videoGravity = .resizeAspectFill
+        }
+        applyLayerGeometryAndRotation()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -58,6 +76,9 @@ final class PreviewLayerView: UIView {
     /// `CATransaction` so rotation never flashes a half-black frame.
     func applyLayerGeometryAndRotation() {
         guard let previewLayer else { return }
+        if let boundSession, previewLayer.session !== boundSession {
+            previewLayer.session = boundSession
+        }
         let angle = resolvedRotationAngle()
         let normalized = CameraVideoRotation.normalizedAngle(angle)
         CATransaction.begin()

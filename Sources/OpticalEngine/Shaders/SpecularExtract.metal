@@ -130,6 +130,27 @@ kernel void specularDetectKernel(
         }
     }
 
+    // Stage 9A.2 foreground purity gate: a foreground specular point may only come from
+    // PURE foreground interior. Any pixel whose 3x3 neighbourhood touches a CoC or layer
+    // discontinuity is rejected, so bright backlit background/window light leaking across
+    // an imprecise depth or layer mask can never be detected as a foreground highlight and
+    // splatted with the foreground PSF at a giant radius.
+    if (u.image.w != 0u) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            int sy = clamp(y + dy, 0, h - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                int sx = clamp(x + dx, 0, w - 1);
+                uint2 neighbor = uint2(uint(sx), uint(sy));
+                if (!(cocTexture.read(neighbor).r < -cocGate)) {
+                    return;
+                }
+                if (u.extra.x > 0.5f && layerTexture.read(neighbor).r != u.kernelParams.w) {
+                    return;
+                }
+            }
+        }
+    }
+
     float luma = lumaTexture.read(gid).r;
     float absThreshold = u.thresholds.x;
     float relThreshold = u.thresholds.y;

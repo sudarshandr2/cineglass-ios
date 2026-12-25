@@ -9,7 +9,9 @@ import SwiftUI
 /// three-row bottom instrument deck. Landscape: single top row + right vertical rail + bottom bar.
 ///
 /// Portrait auto-zoom toast is rendered inside the clipped viewfinder window by `CameraRootView`;
-/// this HUD keeps the transient status-notice toast and all floating glass panels bounded to
+/// this HUD keeps the transient status-notice toast (floating 16 pt inside the top-centre of the
+/// viewfinder window, never straddling its border or the corner brackets, with a tappable Retry
+/// Camera action when the camera is unavailable) and all floating glass panels bounded to
 /// `panelRegion`, which strictly respects leading/trailing safe-area insets (Dynamic Island clear).
 struct ViewfinderHUD: View {
     let layout: ViewfinderLayoutMetrics
@@ -53,9 +55,13 @@ struct ViewfinderHUD: View {
     // MARK: - Floating status notice / landscape auto-zoom toast
 
     private var toastStack: some View {
-        VStack(spacing: ThemeTokens.Spacing.sm) {
-            if let notice = appState.statusNoticeMessage {
-                StatusNoticeToastView(message: notice)
+        let notice = appState.statusNoticeMessage
+        let canRetry = notice != nil && !appState.isCameraAvailable
+        let retryAction: (() -> Void)? = canRetry ? { appState.retryCamera() } : nil
+        let origin = layout.toastRect
+        return VStack(spacing: ThemeTokens.Spacing.sm) {
+            if let notice {
+                StatusNoticeToastView(message: notice, onRetry: retryAction)
                     .transition(toastTransition)
             }
             // Portrait renders the auto-zoom toast inside the clipped optical viewfinder window.
@@ -66,7 +72,7 @@ struct ViewfinderHUD: View {
                     .transition(toastTransition)
             }
         }
-        .frame(width: layout.contentRect.width)
+        .frame(width: origin.width)
         .fixedSize(horizontal: false, vertical: true)
         .animation(
             reduceMotion ? Animation.easeOut(duration: 0.2) : Animation.spring(duration: 0.32, bounce: 0.10),
@@ -76,8 +82,10 @@ struct ViewfinderHUD: View {
             reduceMotion ? Animation.easeOut(duration: 0.2) : Animation.spring(duration: 0.32, bounce: 0.06),
             value: appState.statusNoticeMessage
         )
-        .allowsHitTesting(false)
-        .offset(x: layout.contentRect.minX, y: layout.toastTopY)
+        // Only interactive when the Retry Camera button is actually present; plain notices stay
+        // tap-through so they never block the viewfinder underneath.
+        .allowsHitTesting(canRetry)
+        .offset(x: origin.minX, y: origin.minY)
     }
 
     private var toastTransition: AnyTransition {

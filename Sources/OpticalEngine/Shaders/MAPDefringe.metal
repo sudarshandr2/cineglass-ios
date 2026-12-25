@@ -11,9 +11,17 @@
 //      (sigma = statsSigma) over definite pixels; far pixels fall back to the
 //      global foreground mean.
 //   3. band = dilated mask minus eroded mask; alpha projects (C_obs - B) onto
-//      (F_hat - B), clamped to [0, 1] (definite = 1).
-//   4. MAP solve F* = (alpha (C - (1 - alpha) B) + lambda F_hat) /
-//      (alpha^2 + lambda); definite foreground blends 0.65 F_hat + 0.35 C_obs.
+//      (F_hat - B), clamped to [0, 1]. Defringe is applied ONLY inside the narrow
+//      silhouette transition band with 0.05 < alpha < 0.95.
+//   4. Regularized, color-bounded MAP solve inside that band:
+//      F* = (alpha (C - (1 - alpha) B) + lambda F_hat) / (alpha^2 + lambda),
+//      hard-clamped per channel to the color hull spanned by the observation and
+//      the pure-foreground prior [0.85 min(C, F_hat), 1.15 max(C, F_hat)].
+//      The bound makes it impossible for MAP defringe to synthesize out-of-gamut
+//      neon red / magenta (negative channels clamped to 0 while others stay > 0)
+//      from a bright backlit background. Pure-foreground interior pixels ALWAYS
+//      keep their exact observed scene-linear color C_obs untouched, and
+//      near-pure band pixels (alpha >= 0.95) also pass C_obs through unchanged.
 //
 // Kernel list:
 //   mapDefringeMorphKernel        — Chebyshev dilation/erosion, flags, packed (C*def, def).
@@ -219,23 +227,42 @@ kernel void mapDefringeSolveKernel(
     float3 diff = fHat - bg;
     float denom = dot(diff, diff) + 1e-8f;
     float alphaRaw = clamp(dot(obs - bg, diff) / denom, 0.0f, 1.0f);
-    float alpha = definite ? 1.0f : (band ? alphaRaw : 0.0f);
 
-    float lambda = max(u.params.x, 0.0f);
-    float3 cMinus = obs - (1.0f - alpha) * bg;
-    float3 fMap = max((alpha * cMinus + lambda * fHat) / (alpha * alpha + lambda), float3(0.0f));
-    float definiteGain = clamp(u.params.w, 0.0f, 1.0f);
+    // Regularized, color-bounded MAP unmixing (Stage 17 fix):
+    //  * Definite foreground interior keeps the exact source linear color C_obs.
+    //  * Only the narrow silhouette transition band (0.05 < alpha < 0.95) is unmixed.
+    //  * The Tikhonov solve is weighted toward the pure-foreground prior F_hat and
+    //    hard-clamped per channel to the color hull of the observation and the prior
+    //    (15% headroom). A bright backlit background can therefore never push a channel
+    //    far negative (clamped to 0 while R/B spike, inventing neon magenta / red that
+    //    does not exist in the source image).
     float3 fgOut = fHat;
-    if (band) {
-        fgOut = fMap;
-    }
+    float alphaOut = 0.0f;
     if (definite) {
-        fgOut = definiteGain * fHat + (1.0f - definiteGain) * obs;
+        fgOut = obs;
+        alphaOut = 1.0f;
+    } else if (band) {
+        alphaOut = alphaRaw;
+        if (alphaRaw >= 0.95f) {
+            // Nearly pure foreground: pass the observed linear color through untouched.
+            fgOut = obs;
+        } else if (alphaRaw <= 0.05f) {
+            // Pure background transition: zero coverage, keep the foreground prior color.
+            fgOut = fHat;
+            alphaOut = 0.0f;
+        } else {
+            float lambda = max(u.params.x, 1e-4f);
+            float3 cMinus = obs - (1.0f - alphaRaw) * bg;
+            float3 fMap = (alphaRaw * cMinus + lambda * fHat) / (alphaRaw * alphaRaw + lambda);
+            float3 lo = max(min(obs, fHat) * 0.85f, float3(0.0f));
+            float3 hi = max(max(obs, fHat) * 1.15f, float3(0.0f));
+            fgOut = clamp(fMap, lo, hi);
+            if (!isfinite(fgOut.x) || !isfinite(fgOut.y) || !isfinite(fgOut.z)) {
+                fgOut = clamp(fHat, lo, hi);
+            }
+        }
     }
-    if (!isfinite(fgOut.x) || !isfinite(fgOut.y) || !isfinite(fgOut.z)) {
-        fgOut = fHat;
-    }
-    outputTexture.write(float4(max(fgOut, float3(0.0f)), clamp(alpha, 0.0f, 1.0f)), gid);
+    outputTexture.write(float4(max(fgOut, float3(0.0f)), clamp(alphaOut, 0.0f, 1.0f)), gid);
 }
 
 kernel void mapDefringePremulKernel(

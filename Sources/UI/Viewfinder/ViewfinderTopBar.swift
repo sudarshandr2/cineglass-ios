@@ -1,14 +1,15 @@
 import SwiftUI
 
-/// Top instrument deck for the Stage 9A.1 viewfinder.
+/// Top instrument deck for the Stage 9A.2 viewfinder.
 ///
-/// * **Portrait (two compact rows strictly below the status bar / Dynamic Island):**
-///   - Row A: Settings/Model gear (amber dot when Depth Pro 2 isn't installed), Flash toggle,
-///     compact Film Stock canister pill (`500T · 2383`), Aspect Ratio pill (`4:3` / `3:2`).
-///   - Row B: Mode menu (`NATIVE FILM` / `PROCESS 0` / `PRORAW MAX` / `APPLE MAX`), dynamic
-///     Resolution menu (`12MP` / `24MP` / `48MP`), tiny live Histogram sparkline.
-/// * **Landscape:** the original single glass row (settings, flash, histogram, film stock, aspect
-///   + lens caption). Every control is positioned from `ViewfinderLayoutMetrics`.
+/// * **Portrait (sleek 84 pt deck starting 8 pt below the status bar / Dynamic Island):**
+///   - Row A (46 pt): Settings/Model gear (amber dot when Depth Pro 2 isn't installed), Flash
+///     toggle, compact Film Stock canister pill, Aspect Ratio pill.
+///   - Row B (30 pt ultra-compact matte-glass micro-pill strip): Mode menu (`NATIVE FILM` /
+///     `PROCESS 0` / `PRORAW MAX` / `APPLE MAX`), dynamic Resolution menu (`12MP` / `24MP` /
+///     `48MP`), and a compact horizontal live-histogram sparkline. Micro-pills never glow amber:
+///     active state is a hairline rim + amber text so focus stays on the optical viewfinder.
+/// * **Landscape:** the single glass row (settings, flash, histogram, film stock, aspect + lens).
 struct ViewfinderTopBar: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -216,23 +217,34 @@ struct ViewfinderTopBar: View {
         systemImage: String,
         highlighted: Bool
     ) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             Image(systemName: systemImage)
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.80))
                 .accessibilityHidden(true)
             Text(title)
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
                 .lineLimit(1)
-                .minimumScaleFactor(0.62)
-            Spacer(minLength: 2)
+                .minimumScaleFactor(0.66)
+            Spacer(minLength: 1)
             Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .heavy))
+                .font(.system(size: 7, weight: .heavy))
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
                 .accessibilityHidden(true)
         }
-        .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .cineGlassPill(isActive: highlighted, tone: .control)
+        // Slim matte-glass micro-pill: crisp hairline border, never a glowing orange fill.
+        .cineGlassPill(isActive: false, tone: .control, hasShadow: false)
+        .overlay {
+            Capsule()
+                .strokeBorder(
+                    highlighted ? ThemeTokens.tungstenAmber.opacity(0.55) : Color.white.opacity(0.16),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+        }
         .contentShape(Capsule())
     }
 }

@@ -18,30 +18,47 @@ import Foundation
 /// **Landscape** keeps the edge-to-edge preview with the right vertical rail + bottom bar; its
 /// floating panel region strictly respects the leading/trailing safe areas so panels never sit
 /// underneath the Dynamic Island.
+///
+/// Stage 9A.2 real-device tuning:
+/// * Portrait top chrome = one 46 pt primary row + one 30 pt micro-pill strip with 8 pt gaps
+///   (84 pt total, starting exactly 8 pt below `safeArea.top` - the root GeometryReader owns the
+///   full screen so the safe area is applied once, never doubled).
+/// * 12 pt horizontal side margins; trimmed bottom deck (44 + 38 + 80 + 6/6 spacing = 174 pt) so
+///   the optical viewfinder fills the full content width for 4:3 and >= 88% of it for 3:2 on
+///   430×932 and larger iPhones.
+/// * `toastRect` floats transient notices 16 pt INSIDE the top-centre of the viewfinder window.
 struct ViewfinderLayoutMetrics: Sendable, Equatable {
     // MARK: - Shared constants
 
-    /// Strict horizontal safe padding from the safe-area edge on every screen.
-    static let horizontalPadding: CGFloat = 16
-    /// 6 pt top breathing room below the status bar / Dynamic Island safe area.
-    static let topBarTopInset: CGFloat = 6
+    /// Horizontal safe padding from the safe-area edge (12 pt margins).
+    static let horizontalPadding: CGFloat = 12
+    /// 8 pt top breathing room below the status bar / Dynamic Island safe area.
+    static let topBarTopInset: CGFloat = 8
     static let bottomInset: CGFloat = 4
     /// At least 12 pt between the portrait bottom deck and the bottom safe area.
     static let portraitBottomBreathing: CGFloat = 12
-    static let topBarHeight: CGFloat = 44
+    /// Portrait Row A height (46 pt circular targets + primary pills).
+    static let topBarHeight: CGFloat = 46
     static let topBarHeightAccessibility: CGFloat = 50
-    static let topButtonSize: CGFloat = 44
-    static let topButtonSizeAccessibility: CGFloat = 44
-    static let portraitTopRowSpacing: CGFloat = 6
-    static let portraitResolutionRowHeight: CGFloat = 44
-    static let portraitResolutionRowHeightAccessibility: CGFloat = 46
+    static let topButtonSize: CGFloat = 46
+    static let topButtonSizeAccessibility: CGFloat = 46
+    static let portraitTopRowSpacing: CGFloat = 8
+    /// Portrait Row B ultra-compact micro-pill strip (Mode / Resolution / histogram sparkline).
+    static let portraitResolutionRowHeight: CGFloat = 30
+    static let portraitResolutionRowHeightAccessibility: CGFloat = 34
     static let portraitDeckButtonSize: CGFloat = 48
     static let portraitDeckButtonSizeAccessibility: CGFloat = 52
     static let portraitCinemaGlassWidth: CGFloat = 76
     static let portraitCinemaGlassWidthAccessibility: CGFloat = 84
     static let viewfinderCornerRadius: CGFloat = 20
     static let viewfinderBorderWidth: CGFloat = 1
-    static let viewfinderGap: CGFloat = 10
+    static let viewfinderGap: CGFloat = 8
+    /// Inset of the floating status-toast slot inside the top-centre of the viewfinder window.
+    static let toastInset: CGFloat = 16
+    /// Portrait bottom deck row heights: compact focal row, slim telemetry row, 80 pt shutter row.
+    static let portraitFocalRowHeight: CGFloat = 44
+    static let portraitExposureRowHeight: CGFloat = 38
+    static let portraitActionRowHeight: CGFloat = 80
     static let shutterVisualDiameter: CGFloat = 72
     static let shutterTouchSize: CGFloat = 80
     static let shutterTouchSizeAccessibility: CGFloat = 84
@@ -49,7 +66,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let landscapeBottomBarHeightAccessibility: CGFloat = 48
     static let landscapeButtonSize: CGFloat = 44
     static let landscapeRailWidth: CGFloat = 80
-    static let rowSpacing: CGFloat = 8
+    static let rowSpacing: CGFloat = 6
     static let topPortraitSpacing: CGFloat = 6
     static let topLandscapeSpacing: CGFloat = 8
     static let railMaxSpacing: CGFloat = 8
@@ -278,9 +295,9 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
 
         if !isLandscape {
             let deckBottom = height - clampedSafe.bottom - Self.portraitBottomBreathing
-            let focalHeight: CGFloat = isAccessibilitySize ? 52 : 48
-            let exposureHeight: CGFloat = isAccessibilitySize ? 52 : 46
-            let actionHeight: CGFloat = isAccessibilitySize ? 84 : 80
+            let focalHeight: CGFloat = isAccessibilitySize ? 48 : Self.portraitFocalRowHeight
+            let exposureHeight: CGFloat = isAccessibilitySize ? 42 : Self.portraitExposureRowHeight
+            let actionHeight: CGFloat = isAccessibilitySize ? 84 : Self.portraitActionRowHeight
             let totalHeight = focalHeight + Self.rowSpacing + exposureHeight + Self.rowSpacing + actionHeight
             let deckTop = max(deckBottom - totalHeight, 0)
             pDeck = CGRect(x: left, y: deckTop, width: contentWidth, height: totalHeight)
@@ -393,14 +410,14 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             let railHeight = max(railBottom - railTop, 0)
             rail = CGRect(x: railX, y: railTop, width: railWidth, height: railHeight)
             let centerX = railX + railWidth / 2
-            let shutterTouch: CGFloat = Self.shutterTouchSize
+            // Shrink the rail shutter only as far as needed (never below 72 pt) so all five
+            // rail controls always fit inside the rail column without overlapping.
+            let availableForShutter = railHeight - button * 4
+            let shutterTouch: CGFloat = min(Self.shutterTouchSize, max(72, availableForShutter))
             let itemHeights = button * 4 + shutterTouch
-            let railSpacing: CGFloat
-            if railHeight >= itemHeights {
-                railSpacing = min(Self.railMaxSpacing, (railHeight - itemHeights) / 4)
-            } else {
-                railSpacing = (railHeight - itemHeights) / 4
-            }
+            let railSpacing: CGFloat = railHeight >= itemHeights
+                ? min(Self.railMaxSpacing, (railHeight - itemHeights) / 4)
+                : 0
             let stackHeight = itemHeights + railSpacing * 4
             var y = railTop + max((railHeight - stackHeight) / 2, 0)
             rReel = CGRect(x: centerX - button / 2, y: y, width: button, height: button)
@@ -530,6 +547,27 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     /// Vertical anchor for the auto-zoom / status toast stack, just below the top deck.
     var toastTopY: CGFloat {
         topBarRect.maxY + Self.panelGap
+    }
+
+    /// Screen-space origin + width of the transient status-toast stack. Portrait floats it
+    /// 16 pt INSIDE the top-centre of the optical viewfinder window so warnings never straddle
+    /// the viewfinder border or slice through the top corner brackets. Landscape keeps it just
+    /// below the single top bar inside the content region.
+    var toastRect: CGRect {
+        if orientation == .portrait, viewfinderRect.width > 64, viewfinderRect.height > 64 {
+            return CGRect(
+                x: viewfinderRect.minX + Self.toastInset,
+                y: viewfinderRect.minY + Self.toastInset,
+                width: max(viewfinderRect.width - Self.toastInset * 2, 0),
+                height: 0
+            )
+        }
+        return CGRect(
+            x: contentRect.minX,
+            y: topBarRect.maxY + Self.panelGap,
+            width: contentRect.width,
+            height: 0
+        )
     }
 
     /// The frame of the 72 pt visual shutter circle centered inside its 80 pt touch target.

@@ -37,8 +37,11 @@ struct DarkroomEditorView: View {
 
             GeometryReader { proxy in
                 let availableHeight = max(proxy.size.height, 0)
-                let dockFraction: CGFloat = dynamicTypeSize.isAccessibilitySize ? 0.38 : 0.31
-                let dockHeight = min(dynamicTypeSize.isAccessibilitySize ? 320 : 296, max(204, availableHeight * dockFraction))
+                // Stage 9A.2: slightly rebalanced canvas-to-dock ratio + taller cap so the
+                // scrolling Film Lab / Lens / Recipes panels have comfortable thumb reach and
+                // NEGATIVE EXPOSURE is never hard-cut at the dock edge.
+                let dockFraction: CGFloat = dynamicTypeSize.isAccessibilitySize ? 0.44 : 0.37
+                let dockHeight = min(dynamicTypeSize.isAccessibilitySize ? 360 : 336, max(208, availableHeight * dockFraction))
 
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {

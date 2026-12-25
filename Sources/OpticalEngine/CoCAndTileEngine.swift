@@ -242,8 +242,15 @@ actor CoCAndTileEngine {
             throw CoCAndTileError.invalidInput("Invalid aperture for lens \(lens.id).")
         }
         let physicalAperture = request.aperture ?? lens.physicalMinAperture
+        // Stage 9A.2: resolution-scaled physical CoC clamp. `width`/`height` are the ACTIVE
+        // working texture (e.g. 768x1024 interactive preview, never an unscaled sensor width).
+        // Default ceiling = 12% of the short edge as a diameter, so the blur radius (CoC / 2)
+        // can never exceed 6% of the frame's short edge. Explicit request overrides stay
+        // honoured for diagnostics; the production pipeline re-applies the same physical cap.
+        let shortEdge = Double(min(width, height))
+        let defaultMaxCoCPx = min(max(shortEdge * 0.12, 2.0), 256.0)
         let maxCoCPx = max(
-            request.maxCoCPx ?? max(32.0, min(Double(width) * 0.12, 256.0)),
+            request.maxCoCPx ?? defaultMaxCoCPx,
             1.0
         )
         let tapX = request.focusTapX ?? (width / 2)

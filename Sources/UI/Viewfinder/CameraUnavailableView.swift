@@ -29,7 +29,7 @@ struct CameraUnavailableView: View {
                     .font(.headline)
                     .foregroundStyle(ThemeTokens.opticalWhite)
 
-                if !isPermissionDenied, let onRetry {
+                if let onRetry {
                     Button(action: onRetry) {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise")
@@ -46,7 +46,7 @@ struct CameraUnavailableView: View {
                     }
                     .buttonStyle(CineGlassPressStyle())
                     .accessibilityLabel("Retry Camera")
-                    .accessibilityHint("Restarts the capture session, automatically falling back to the safe photo preset and Main Wide camera.")
+                    .accessibilityHint("Re-checks camera permission and restarts the capture session, automatically falling back to the safe photo preset and Main Wide camera.")
                 }
 
                 Text(error.errorDescription ?? "The camera could not be started.")

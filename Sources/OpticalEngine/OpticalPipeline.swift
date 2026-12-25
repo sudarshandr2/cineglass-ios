@@ -573,7 +573,13 @@ actor OpticalPipeline {
         guard cocResult.width == width, cocResult.height == height else {
             throw OpticalPipelineError.invalidInput("CoC engine output dimensions changed unexpectedly.")
         }
-        let maxCoCPx = Float(cocResult.maxCoCPx)
+        // Stage 9A.2: physical working-resolution CoC ceiling shared by every downstream
+        // consumer (tile bounds, background gather, foreground layers, RL/splat). The CoC
+        // diameter can never exceed 12% of the short edge, which caps every gather/splat
+        // radius at 6% of the short edge - foreground blur can never span the whole frame.
+        let shortEdge = min(width, height)
+        let physicalMaxCoCPx = max(Float(shortEdge) * 0.12, 2.0)
+        let maxCoCPx = min(Float(cocResult.maxCoCPx), physicalMaxCoCPx)
         let tileBoundsBuffer = try buffers.make(length: max(cocResult.dilatedTileBounds.count, 1) * MemoryLayout<TileBoundsRecord>.stride)
         cocResult.dilatedTileBounds.withUnsafeBytes { raw in
             if let base = raw.baseAddress, !cocResult.dilatedTileBounds.isEmpty {
@@ -589,7 +595,10 @@ actor OpticalPipeline {
         let foregroundSamples = request.foregroundSamples
             ?? (qualityTier.isInteractive ? qualityTier.foregroundGatherSamples : min(qualityTier.fullForegroundSamples, budgetSamples.foreground))
         let rlIterations = request.rlIterations ?? qualityTier.rlIterations
-        let maxSplatRadius = 0.18 * Float(max(width, height))
+        let maxSplatRadius = min(
+            0.18 * Float(max(width, height)),
+            max(Float(shortEdge) * 0.06, 1.0)
+        )
 
         // =====================================================================
         // Stage group A: Stages 10-13 (inpainting, speculars, mip bases)
@@ -680,7 +689,10 @@ actor OpticalPipeline {
             persistentLevels: true,
             buffers: buffers
         )
-        // Group A transients are no longer referenced: alias their heap memory.
+        // Group A transients are no longer referenced: alias their heap memory. The live
+        // background composite base (bgWithSpec, or bgGather when no background speculars were
+        // splatted) was allocated persistent above, so it is NOT in `transient` and Stage 17-20
+        // intermediates can never reuse or corrupt its heap storage.
         if !transient.isEmpty {
             arena.makeAliasable(transient)
             transient.removeAll()
@@ -734,7 +746,9 @@ actor OpticalPipeline {
             transient: &transient,
             shared: false,
             buffers: buffers,
-            persistentOutput: false
+            // The background base is the live composite whenever no background specular
+            // splat replaces it; keep it alive across the foreground layers.
+            persistentOutput: bgCount == 0
         )
 
         emit(progress, 16, "Richardson-Lucy Specular Refinement & Bokeh Splat")
@@ -765,7 +779,12 @@ actor OpticalPipeline {
                 arena: arena,
                 transient: &transient,
                 shared: false,
-                buffers: buffers
+                buffers: buffers,
+                // Stage 9A.2 arena fix: this texture is the live background composite
+                // consumed by every foreground layer + Stages 21-23. It must NEVER be made
+                // aliasable at the end of Stage group A (previously it was, so the heap
+                // reused its storage for Stage 17/19 intermediates and corrupted the frame).
+                persistentOutput: true
             )
         } else {
             bgWithSpec = bgGather
@@ -784,7 +803,7 @@ actor OpticalPipeline {
         }
         for layer in 0..<layerCount {
             let centerSigned = partition.centersCoc[layer]
-            let centerMagnitude = max(-centerSigned, 0.0)
+            let centerMagnitude = min(max(-centerSigned, 0.0), Double(maxCoCPx))
 
             emit(progress, 17, "MAP Defringing Foreground Layer L\(layer)")
             let fgCleanAlpha = try await runMapDefringe(
@@ -2969,7 +2988,8 @@ private extension OpticalPipeline {
         arena: OpticalTextureArena?,
         transient: inout [MTLTexture],
         shared: Bool,
-        buffers: OpticalBufferCache
+        buffers: OpticalBufferCache,
+        persistentOutput: Bool = false
     ) async throws -> MTLTexture {
         if count <= 0 {
             return canvas
@@ -3019,7 +3039,8 @@ private extension OpticalPipeline {
             pixelFormat: .rgba16Float,
             arena: arena,
             transient: &transient,
-            shared: shared
+            shared: shared,
+            persistent: persistentOutput
         )
         let commandBuffer = try makeCommandBuffer()
         try encodeThreadgroups(

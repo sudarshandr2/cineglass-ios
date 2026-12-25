@@ -369,6 +369,8 @@ kernel void psfGatherKernel(
         }
         return;
     }
+    // `diameter` is the signed-CoC magnitude in square pixels (clamped by Stage 8/9A.2 to
+    // <= 12% of the short edge); `radiusPx` is therefore a square-pixel radius <= 6%.
     float radiusPx = min(0.5f * diameter, 0.5f * max(u.coc.x, 0.0f));
     if (tileRadiusCap < 3.4e37f) {
         radiusPx = min(radiusPx, max(tileRadiusCap, 1e-3f));
@@ -437,6 +439,12 @@ kernel void psfGatherKernel(
     int wInt = int(width);
     int hInt = int(height);
 
+    // Stage 19 RGBA foreground gather: `mipSample` is premultiplied (rgb = F * alpha)
+    // and `wch` is the per-column, per-channel energy-normalized PSF weight table
+    // (sum over samples = 1), so `accRGBA` is a convex, energy-conserving combination
+    // of the premultiplied mips. Alpha uses the R weights (also normalized to 1), and
+    // the accumulator can never amplify past the source or invent a hollow bright rim
+    // when the foreground silhouette hugs the frame border.
     for (uint s = 0; s < samples; ++s) {
         float k = float(s) + 0.5f;
         float rr = sqrt(k / float(samples));
@@ -447,6 +455,11 @@ kernel void psfGatherKernel(
         float4 w1 = weightTable[c1 * int(samples) + int(s)];
         float3 wch = mix(w0.xyz, w1.xyz, wc);
 
+        // Stage 9A.2 isotropic pixel-space tap offsets: (v, u) are unitless PSF
+        // disk coordinates and radiusPx is a square pixel radius, so ox/oy are
+        // square-pixel offsets on both axes. Offsets are NEVER applied in
+        // normalized [0, 1] texture space (which would stretch circles into
+        // 3:4 portrait ovals); the final read converts pixels -> mip texels.
         float ox = (v * tx + uCoord * ex) * radiusPx;
         float oy = (v * ty + uCoord * ey) * radiusPx;
         float fullX = float(gid.x) + ox;

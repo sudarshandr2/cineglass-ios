@@ -73,9 +73,10 @@ struct ViewfinderLayoutBoundsTests {
     ) {
         let eps: CGFloat = 0.001
         let tolerance: CGFloat = 0.01
+        let padding = ViewfinderLayoutMetrics.horizontalPadding
         #expect(rect.width > 0 && rect.height > 0, "\(label) must have a positive size")
-        #expect(rect.minX >= safeArea.leading + 16 - eps, "\(label) breaches leading 16 pt padding: \(rect.minX)")
-        #expect(rect.maxX <= screen.width - safeArea.trailing - 16 + eps, "\(label) breaches trailing 16 pt padding: \(rect.maxX)")
+        #expect(rect.minX >= safeArea.leading + padding - eps, "\(label) breaches leading \(padding) pt padding: \(rect.minX)")
+        #expect(rect.maxX <= screen.width - safeArea.trailing - padding + eps, "\(label) breaches trailing \(padding) pt padding: \(rect.maxX)")
         #expect(rect.minY >= safeArea.top - eps, "\(label) breaches top safe area: \(rect.minY)")
         #expect(rect.maxY <= screen.height - safeArea.bottom + eps, "\(label) breaches bottom safe area: \(rect.maxY)")
         #expect(rect.minX >= -tolerance && rect.minY >= -tolerance, "\(label) has a negative origin")
@@ -95,14 +96,19 @@ struct ViewfinderLayoutBoundsTests {
         for fixture in Self.portraitScreens {
             let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
             #expect(layout.orientation == .portrait, "\(fixture) orientation")
-            #expect(layout.topBarRect.minX == fixture.safeArea.leading + 16)
-            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - 16)
+            #expect(layout.topBarRect.minX == fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding)
+            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - ViewfinderLayoutMetrics.horizontalPadding)
 
-            // Zone 1: top deck sits strictly below the status bar / Dynamic Island safe area.
+            // Zone 1: top deck sits strictly below the status bar / Dynamic Island safe area,
+            // with the safe area applied exactly ONCE (the top gap must stay in 4...16 pt;
+            // a double safe-area bug previously pushed the bar ~65 pt down).
             #expect(layout.topBarRect.minY >= fixture.safeArea.top - 0.001, "\(fixture) top deck breaches safe area")
+            let topGap = layout.topBarRect.minY - fixture.safeArea.top
+            #expect(topGap >= 4 && topGap <= 16, "\(fixture) top deck starts \(topGap) pt below the safe area (expected 4...16 pt, no double safe-area inset)")
             #expect(layout.topBarRect.minY >= fixture.safeArea.top + 5.9, "\(fixture) top deck must keep 6 pt clearance below the Dynamic Island")
             #expect(layout.settingsButton.minY >= fixture.safeArea.top + 5.9)
             #expect(layout.modeMenuPill.minY >= layout.topBarRect.minY)
+            #expect(layout.topBarRect.height <= 92, "\(fixture) top chrome must stay compact (<= 92 pt), got \(layout.topBarRect.height)")
 
             let frames = layout.elementFrames
             for id in Self.portraitControlIDs {
@@ -121,16 +127,25 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
 
             // Row B sits strictly below Row A: Mode · Resolution · tiny live Histogram.
-            #expect(layout.modeMenuPill.minY >= layout.flashButton.maxY + 5.9, "\(fixture) Row B must clear Row A")
-            #expect(layout.resolutionMenuPill.minY >= layout.flashButton.maxY + 5.9)
+            #expect(layout.modeMenuPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1, "\(fixture) Row B must clear Row A")
+            #expect(layout.resolutionMenuPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1)
             Self.assertNoOverlap(layout.modeMenuPill, layout.resolutionMenuPill, "\(fixture) mode/resolution")
             Self.assertNoOverlap(layout.resolutionMenuPill, layout.histogramPill, "\(fixture) resolution/histogram")
             #expect(layout.histogramPill.width >= 30, "\(fixture) histogram sparkline must stay visible")
             #expect(layout.filmStockPill.width >= 88, "\(fixture) film stock pill too narrow: \(layout.filmStockPill.width)")
-            #expect(layout.modeMenuPill.width >= 44 && layout.modeMenuPill.height >= 44)
-            #expect(layout.resolutionMenuPill.width >= 44 && layout.resolutionMenuPill.height >= 44)
+            #expect(layout.modeMenuPill.width >= 44 && layout.modeMenuPill.height >= ViewfinderLayoutMetrics.portraitResolutionRowHeight - 0.01)
+            #expect(layout.resolutionMenuPill.width >= 44 && layout.resolutionMenuPill.height >= ViewfinderLayoutMetrics.portraitResolutionRowHeight - 0.01)
+            #expect(layout.modeMenuPill.height <= 30.01 && layout.resolutionMenuPill.height <= 30.01, "\(fixture) Row B must be a slim 30 pt micro-pill strip")
             #expect(layout.settingsButton.width >= 44 && layout.settingsButton.height >= 44)
             #expect(layout.flashButton.width >= 44 && layout.flashButton.height >= 44)
+
+            // Transient warning banners float 16 pt INSIDE the viewfinder top-centre; they never
+            // straddle the viewfinder border or slice through the top corner brackets.
+            let toast = layout.toastRect
+            #expect(toast.minX >= layout.viewfinderRect.minX + ViewfinderLayoutMetrics.toastInset - 0.001, "\(fixture) toast breaches viewfinder inset")
+            #expect(toast.maxX <= layout.viewfinderRect.maxX - ViewfinderLayoutMetrics.toastInset + 0.001, "\(fixture) toast breaches viewfinder inset")
+            #expect(toast.minY >= layout.viewfinderRect.minY + ViewfinderLayoutMetrics.toastInset - 0.001, "\(fixture) toast must sit inside the viewfinder")
+            #expect(toast.minY > layout.topBarRect.maxY, "\(fixture) toast must clear the top deck")
 
             // Zone 2: bordered optical viewfinder strictly separated from top deck and bottom deck.
             let viewfinder = layout.viewfinderRect
@@ -153,10 +168,11 @@ struct ViewfinderLayoutBoundsTests {
             #expect(layout.focalCapsule.height >= 44)
             #expect(layout.focalCapsule.width >= 4 * 44, "\(fixture) focal strip too narrow: \(layout.focalCapsule.width)")
             #expect(layout.cinemaGlassPill.width >= 64 && layout.cinemaGlassPill.height >= 44)
-            #expect(layout.rawBadge.minY >= layout.focalCapsule.maxY + 7.9, "\(fixture) exposure row must clear focal row")
+            #expect(layout.focalCapsule.height == layout.cinemaGlassPill.height, "\(fixture) focal strip and Cinema Glass pill must share one compact height")
+            #expect(layout.rawBadge.minY >= layout.focalCapsule.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) exposure row must clear focal row")
             Self.assertNoOverlap(layout.rawBadge, layout.telemetryCapsule, "\(fixture) raw/telemetry")
             Self.assertNoOverlap(layout.telemetryCapsule, layout.focusModeButton, "\(fixture) telemetry/focusMode")
-            #expect(layout.shutterButton.minY >= layout.rawBadge.maxY + 7.9, "\(fixture) shutter row must clear exposure row")
+            #expect(layout.shutterButton.minY >= layout.rawBadge.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) shutter row must clear exposure row")
             #expect(layout.shutterButton.width >= 72 && layout.shutterButton.height >= 72)
             #expect(layout.thumbnailButton.width >= 44 && layout.thumbnailButton.height >= 44)
             #expect(layout.opticsButton.width >= 44 && layout.gridButton.width >= 44 && layout.reelButton.width >= 44)
@@ -228,8 +244,8 @@ struct ViewfinderLayoutBoundsTests {
         for fixture in Self.landscapeScreens {
             let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
             #expect(layout.orientation == .landscape, "\(fixture) orientation")
-            #expect(layout.topBarRect.minX == fixture.safeArea.leading + 16, "\(fixture) leading Dynamic Island clearance")
-            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - 16)
+            #expect(layout.topBarRect.minX == fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding, "\(fixture) leading Dynamic Island clearance")
+            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - ViewfinderLayoutMetrics.horizontalPadding)
 
             let frames = layout.elementFrames
             for id in Self.landscapeControlIDs {
@@ -277,9 +293,9 @@ struct ViewfinderLayoutBoundsTests {
 
             // Panel region is bounded to the leading side above the bottom bar and strictly clears
             // both leading (Dynamic Island) and trailing safe-area insets + 16 pt padding.
-            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + 16 - 0.001,
+            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding - 0.001,
                     "\(fixture) panel region must clear the left Dynamic Island inset")
-            #expect(layout.panelRegion.maxX <= fixture.size.width - fixture.safeArea.trailing - 16 + 0.001)
+            #expect(layout.panelRegion.maxX <= fixture.size.width - fixture.safeArea.trailing - ViewfinderLayoutMetrics.horizontalPadding + 0.001)
             #expect(layout.panelRegion.maxX <= layout.landscapeRailRect.minX)
             #expect(layout.panelRegion.maxY <= layout.landscapeBottomBarRect.minY)
             #expect(layout.panelRegion.width >= 300 && layout.panelRegion.width <= 420)
@@ -303,7 +319,47 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertNoOverlap(layout.railWBPill, layout.railShutterButton, "\(fixture) AX rail WB/shutter")
             Self.assertNoOverlap(layout.railShutterButton, layout.railLensButton, "\(fixture) AX rail shutter/lens")
             Self.assertNoOverlap(layout.landscapeTelemetryCapsule, layout.landscapeFocalCapsule, "\(fixture) AX telemetry/focal")
-            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + 16 - 0.001)
+            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding - 0.001)
+        }
+    }
+
+    @Test("Portrait 4:3 and 3:2 viewfinders fill >= 88% of available content width on 430x932 and larger iPhones")
+    func portraitWideViewfinderFillsAvailableWidth() {
+        let fixtures = [
+            ScreenFixture(
+                name: "iPhone 17 Pro Max 430x932",
+                size: CGSize(width: 430, height: 932),
+                safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+            ),
+            ScreenFixture(
+                name: "iPhone 17 Pro Max 440x956",
+                size: CGSize(width: 440, height: 956),
+                safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+            )
+        ]
+        for fixture in fixtures {
+            for ratio in [4.0 / 3.0, 3.0 / 2.0] {
+                let layout = ViewfinderLayoutMetrics(
+                    screenSize: fixture.size,
+                    safeArea: fixture.safeArea,
+                    viewfinderAspectRatio: ratio
+                )
+                let availableWidth = layout.contentRect.width
+                let fill = layout.viewfinderRect.width / max(availableWidth, 1)
+                #expect(fill >= 0.88, "\(fixture) \(ratio): viewfinder fills only \(fill * 100)% of available width (\(layout.viewfinderRect))")
+                #expect(abs(layout.viewfinderRect.midX - fixture.size.width / 2) < 1.0, "\(fixture) \(ratio): viewfinder must stay centered")
+                #expect(!layout.viewfinderRect.intersects(layout.topBarRect), "\(fixture) \(ratio): viewfinder touches top deck")
+                #expect(!layout.viewfinderRect.intersects(layout.portraitDeckRect), "\(fixture) \(ratio): viewfinder touches bottom deck")
+                #expect(layout.viewfinderRect.minX >= fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding - 0.001, "\(fixture) \(ratio): left margin below 12 pt")
+                #expect(layout.viewfinderRect.maxX <= fixture.size.width - fixture.safeArea.trailing - ViewfinderLayoutMetrics.horizontalPadding + 0.001, "\(fixture) \(ratio): right margin below 12 pt")
+            }
+            // Single safe-area application: top deck starts 4...16 pt below the safe area.
+            let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
+            let topGap = layout.topBarRect.minY - fixture.safeArea.top
+            #expect(topGap >= 4 && topGap <= 16, "\(fixture) top safe-area gap \(topGap) pt outside 4...16 pt (double inset bug)")
+            #expect(layout.contentRect.minY == fixture.safeArea.top)
+            #expect(layout.contentRect.minX == fixture.safeArea.leading + ViewfinderLayoutMetrics.horizontalPadding)
+            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom - 12 + 0.01)
         }
     }
 

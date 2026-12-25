@@ -547,6 +547,9 @@ kernel void bokehSplatAccumulateKernel(
             continue;
         }
         BokehBasis basis = bokehRadialBasis(x0, y0, w, h);
+        // Stage 9A.2: isotropic pixel-space splat radius. Both `u` and `v` divide
+        // pixel offsets (dx, dy) by the same pixel radius, so the bokeh ball stays
+        // circular on any texture aspect ratio.
         float dx = float(gid.x) - x0;
         float dy = float(gid.y) - y0;
         float uu = (dx * basis.ex + dy * basis.ey) / rad;
