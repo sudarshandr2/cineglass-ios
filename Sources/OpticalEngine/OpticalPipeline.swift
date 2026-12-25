@@ -803,7 +803,8 @@ actor OpticalPipeline {
         }
         for layer in 0..<layerCount {
             let centerSigned = partition.centersCoc[layer]
-            let centerMagnitude = min(max(-centerSigned, 0.0), Double(maxCoCPx))
+            // `centersCoc` is already Float; clamp the layer blur magnitude to the physical cap.
+            let centerMagnitude = min(max(-centerSigned, 0.0), maxCoCPx)
 
             emit(progress, 17, "MAP Defringing Foreground Layer L\(layer)")
             let fgCleanAlpha = try await runMapDefringe(
