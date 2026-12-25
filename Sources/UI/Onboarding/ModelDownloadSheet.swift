@@ -119,56 +119,92 @@ struct ModelDownloadSheet: View {
         let isSelected = installer.selectedTier == tier
         let isInstalled = installer.installedTiers.contains(tier)
         let isRecommended = installer.recommendedTier == tier
+        let label = tierButtonLabel(
+            tier: tier,
+            isSelected: isSelected,
+            isInstalled: isInstalled,
+            isRecommended: isRecommended
+        )
         return Button {
             Task { await installer.selectTier(tier) }
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 3) {
-                    Text(tier.shortName)
-                        .font(ThemeTokens.monoDigits(.footnote, weight: .heavy))
-                    if isInstalled {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption2.weight(.bold))
-                            .accessibilityHidden(true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                Text(tier.packageSizeLabel)
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text(isRecommended ? "RECOMMENDED" : tier.displayName)
-                    .font(ThemeTokens.monoDigits(.system(size: 9, weight: .bold)))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .opacity(0.86)
-            }
-            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-            .background(
-                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16),
-                        lineWidth: 1
-                    )
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            label
         }
         .buttonStyle(CineGlassPressStyle())
         .disabled(installer.isBusy)
-        .opacity(installer.isBusy ? 0.6 : 1)
-        .accessibilityLabel("Depth Pro 2 \(tier.displayName), \(tier.packageSizeLabel)")
-        .accessibilityValue(
-            "\(isSelected ? "Selected" : "Not selected")\(isInstalled ? ", installed" : ", not installed")\(isRecommended ? ", recommended for this device" : "")"
-        )
+        .opacity(installer.isBusy ? 0.6 : 1.0)
+        .accessibilityLabel(tierAccessibilityLabel(tier))
+        .accessibilityValue(tierAccessibilityValue(tier, isSelected: isSelected, isInstalled: isInstalled, isRecommended: isRecommended))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-        .accessibilityHint("\(tier.summary) Runs at \(installer.resolutionLabel(for: tier)).")
+        .accessibilityHint(tierAccessibilityHint(tier))
+    }
+
+    private func tierButtonLabel(
+        tier: DepthPro2ModelTier,
+        isSelected: Bool,
+        isInstalled: Bool,
+        isRecommended: Bool
+    ) -> some View {
+        let fill: AnyShapeStyle = isSelected
+            ? AnyShapeStyle(ThemeTokens.tungstenAmber)
+            : AnyShapeStyle(Color.white.opacity(0.07))
+        let border: Color = isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16)
+        let foreground: Color = isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite
+        let badgeText: String = isRecommended ? "RECOMMENDED" : tier.displayName
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 3) {
+                Text(tier.shortName)
+                    .font(ThemeTokens.monoDigits(.footnote, weight: .heavy))
+                if isInstalled {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2.weight(.bold))
+                        .accessibilityHidden(true)
+                }
+                Spacer(minLength: 0)
+            }
+            Text(tier.packageSizeLabel)
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(badgeText)
+                .font(ThemeTokens.monoDigits(.system(size: 9, weight: .bold)))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .opacity(0.86)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+        .background(fill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(border, lineWidth: 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func tierAccessibilityLabel(_ tier: DepthPro2ModelTier) -> String {
+        "Depth Pro 2 \(tier.displayName), \(tier.packageSizeLabel)"
+    }
+
+    private func tierAccessibilityValue(
+        _ tier: DepthPro2ModelTier,
+        isSelected: Bool,
+        isInstalled: Bool,
+        isRecommended: Bool
+    ) -> String {
+        var parts: [String] = []
+        parts.append(isSelected ? "Selected" : "Not selected")
+        parts.append(isInstalled ? "installed" : "not installed")
+        if isRecommended {
+            parts.append("recommended for this device")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func tierAccessibilityHint(_ tier: DepthPro2ModelTier) -> String {
+        "\(tier.summary) Runs at \(installer.resolutionLabel(for: tier))."
     }
 
     // MARK: - Header
