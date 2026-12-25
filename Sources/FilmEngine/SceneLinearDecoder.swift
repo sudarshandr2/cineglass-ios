@@ -181,16 +181,17 @@ actor SceneLinearDecoder {
         maxLongEdge: CGFloat?,
         isProxy: Bool
     ) async throws -> DecodedLinearNegative {
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
-            throw SceneLinearDecodeError.commandBufferFailed
-        }
-
         // Configure and schedule the Core Image render inside an autoreleasepool so CIRAWFilter,
         // CIImage, CIContext and any full-resolution intermediate buffers release immediately
         // once the GPU commands are encoded (never piling up across Darkroom / export passes).
-        // Keep the Core Image render task alive until the command buffer completes, even though
-        // the autoreleasepool drains the surrounding ObjC temporaries once encoding is scheduled.
-        let scheduled: (texture: MTLTexture, fullSize: CGSize, scale: Float, task: CIRenderTask) = try autoreleasepool {
+        // Keep the command buffer + render task alive until after the completion wait.
+        let scheduled: (
+            texture: MTLTexture,
+            fullSize: CGSize,
+            scale: Float,
+            task: CIRenderTask,
+            commandBuffer: MTLCommandBuffer
+        ) = try autoreleasepool {
             let rawFilter = try makeRawFilter(source: source)
             // Canonical neutral recipe: zero ISP look / tone-map / NR / sharpening controls,
             // safely guarded per selector (newer CIRAWFilterImpl may omit SDK-declared setters).
@@ -238,13 +239,17 @@ actor SceneLinearDecoder {
             guard let texture = device.makeTexture(descriptor: textureDescriptor) else {
                 throw SceneLinearDecodeError.textureAllocationFailed
             }
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+                throw SceneLinearDecodeError.commandBufferFailed
+            }
             let destination = CIRenderDestination(mtlTexture: texture, commandBuffer: commandBuffer)
             destination.colorSpace = workingSpace.cgColorSpace
             destination.isFlipped = true
             let renderTask = try ciContext.startTask(toRender: outputImage, from: extent, to: destination, at: .zero)
-            return (texture, fullSize, scale, renderTask)
+            return (texture, fullSize, scale, renderTask, commandBuffer)
         }
 
+        let commandBuffer = scheduled.commandBuffer
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             commandBuffer.addCompletedHandler { _ in
                 continuation.resume()

@@ -112,7 +112,7 @@ enum RawDemosaic {
     ) throws -> (texture: MTLTexture, health: LinearExposureHealth) {
         // Render inside an autoreleasepool so CIRAWFilter / CIImage / CIContext ObjC temporaries
         // (and their full-resolution intermediate buffers) release before the Metal upload.
-        let rendered: (bits: [UInt16], width: Int, height: Int) = try autoreleasepool {
+        var rendered: (bits: [UInt16], width: Int, height: Int) = try autoreleasepool {
             guard let filter = CIRAWFilter(imageData: data) else {
                 throw RawDemosaicError.rawFilterUnavailable
             }
