@@ -70,6 +70,30 @@ struct FilmRenderOutput: @unchecked Sendable {
     }
 }
 
+/// Immutable session state captured by `FilmPipeline.prepareLinearExposure`
+/// (Film V2 Steps 1–5) and consumed by `finishFromLinearExposure` (Steps 6–15).
+struct FilmSessionContext: Sendable {
+    let stock: FilmStockProfile
+    let metadata: CaptureMetadata?
+    let overrides: LabTimingOverrides
+    let width: Int
+    let height: Int
+    let analysis: LightAnalysisResult
+    let resolved: LabTimingEngine.Resolved
+    /// Value embedded in the PhotoKit EXIF `UserComment` `"pipeline"` field.
+    let pipelineTag: String
+    let analysisMilliseconds: Double
+    let prepareMilliseconds: Double
+    let priorMilliseconds: Double
+    let exposureColorMilliseconds: Double
+}
+
+/// Scene-linear exposure texture + context returned by `prepareLinearExposure`.
+struct FilmLinearExposure: @unchecked Sendable {
+    let linearTexture: MTLTexture
+    let context: FilmSessionContext
+}
+
 /// Non-`MainActor` Metal actor owning the Film V2 15-step physical film pipeline.
 ///
 /// All GPU resources (`MTLDevice`, `MTLCommandQueue`, compiled `MTLComputePipelineState`s,
@@ -125,19 +149,22 @@ actor FilmPipeline {
 
     /// Runs the 15-step Film V2 pipeline on a pre-demosaiced linear sRGB texture.
     ///
-    /// Used by unit tests and the Stage 6 optical handoff. When `metadata` is non-nil the
-    /// display result is also encoded as 10-bit HEIF (JPEG fallback) with custom EXIF.
+    /// Used by unit tests and callers that already hold scene-linear light. When `metadata`
+    /// is non-nil the display result is also encoded as 10-bit HEIF (JPEG fallback) with
+    /// custom EXIF.
     func render(
         linearTexture: MTLTexture,
         stock: FilmStockProfile,
         metadata: CaptureMetadata? = nil,
-        overrides: LabTimingOverrides = LabTimingOverrides()
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        pipelineTag: String = "FilmV2"
     ) async throws -> FilmRenderOutput {
         try await renderCore(
             inputTexture: linearTexture,
             stock: stock,
             metadata: metadata,
             overrides: overrides,
+            pipelineTag: pipelineTag,
             priorMilliseconds: 0
         )
     }
@@ -146,7 +173,8 @@ actor FilmPipeline {
     func render(
         payload: CapturedFramePayload,
         stock: FilmStockProfile,
-        overrides: LabTimingOverrides = LabTimingOverrides()
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        pipelineTag: String = "FilmV2"
     ) async throws -> FilmRenderOutput {
         let clock = ContinuousClock()
         let start = clock.now
@@ -160,28 +188,125 @@ actor FilmPipeline {
             stock: stock,
             metadata: payload.metadata,
             overrides: overrides,
+            pipelineTag: pipelineTag,
             priorMilliseconds: demosaicMilliseconds
         )
     }
 
-    // MARK: Core 15-step pipeline
+    // MARK: Split radiometric entry points (Stage 6)
+
+    /// Film V2 Steps 1–5 (RAW demosaic → Light Analysis → Lab Timing → CAT16 +
+    /// clip neutralization → Virtual Exposure + clip extension) returning the
+    /// scene-linear exposure texture and a `FilmSessionContext`.
+    func prepareLinearExposure(
+        payload: CapturedFramePayload,
+        stock: FilmStockProfile,
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        pipelineTag: String = "Optical23+FilmV2"
+    ) async throws -> FilmLinearExposure {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let metalDevice = device
+        let linearTexture: MTLTexture = try autoreleasepool {
+            try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
+        }
+        let demosaicMilliseconds = milliseconds(from: start, to: clock.now)
+        do {
+            return try await preparePhase(
+                inputTexture: linearTexture,
+                stock: stock,
+                metadata: payload.metadata,
+                overrides: overrides,
+                pipelineTag: pipelineTag,
+                priorMilliseconds: demosaicMilliseconds
+            )
+        } catch {
+            texturePool.drain()
+            throw error
+        }
+    }
+
+    /// Steps 2–5 on an already demosaiced linear texture (used by the synthetic
+    /// linear path of `MasterRenderCoordinator` and unit tests).
+    func prepareLinearExposure(
+        linearTexture: MTLTexture,
+        stock: FilmStockProfile,
+        metadata: CaptureMetadata? = nil,
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        pipelineTag: String = "FilmV2",
+        priorMilliseconds: Double = 0
+    ) async throws -> FilmLinearExposure {
+        do {
+            return try await preparePhase(
+                inputTexture: linearTexture,
+                stock: stock,
+                metadata: metadata,
+                overrides: overrides,
+                pipelineTag: pipelineTag,
+                priorMilliseconds: priorMilliseconds
+            )
+        } catch {
+            texturePool.drain()
+            throw error
+        }
+    }
+
+    /// Film V2 Steps 6–15 (Halation → Negative/DIR/Grain/Fade → 2383/3513
+    /// Print/Fade → Viewing → Oklab Hunt → Dye Matrix + Export) on the
+    /// scene-linear texture produced by the optical engine.
+    func finishFromLinearExposure(
+        linearTexture: MTLTexture,
+        context: FilmSessionContext
+    ) async throws -> FilmRenderOutput {
+        defer { texturePool.drain() }
+        return try await finishPhase(
+            linearTexture: linearTexture,
+            context: context,
+            recycleInput: false
+        )
+    }
+
+    // MARK: Split phase implementations
 
     private func renderCore(
         inputTexture: MTLTexture,
         stock: FilmStockProfile,
         metadata: CaptureMetadata?,
         overrides: LabTimingOverrides,
+        pipelineTag: String,
         priorMilliseconds: Double
     ) async throws -> FilmRenderOutput {
+        defer { texturePool.drain() }
+        let prepared = try await preparePhase(
+            inputTexture: inputTexture,
+            stock: stock,
+            metadata: metadata,
+            overrides: overrides,
+            pipelineTag: pipelineTag,
+            priorMilliseconds: priorMilliseconds
+        )
+        return try await finishPhase(
+            linearTexture: prepared.linearTexture,
+            context: prepared.context,
+            recycleInput: true
+        )
+    }
+
+    private func preparePhase(
+        inputTexture: MTLTexture,
+        stock: FilmStockProfile,
+        metadata: CaptureMetadata?,
+        overrides: LabTimingOverrides,
+        pipelineTag: String,
+        priorMilliseconds: Double
+    ) async throws -> FilmLinearExposure {
         let clock = ContinuousClock()
-        let totalStart = clock.now
+        let start = clock.now
         let width = inputTexture.width
         let height = inputTexture.height
         guard width > 0, height > 0 else {
             throw FilmPipelineError.invalidInput("Input texture has zero dimensions.")
         }
-        let pixelCount = width * height
-        defer { texturePool.drain() }
 
         // --- Step 2: Light Analysis ------------------------------------------------
         let analysisStart = clock.now
@@ -239,7 +364,47 @@ actor FilmPipeline {
         try await commitAndWait(exposureCommandBuffer)
         texturePool.recycle(adapted)
         texturePool.recycle(neutralized)
-        var current = exposed
+        let exposureColorMilliseconds = milliseconds(from: colorStart, to: clock.now)
+        let prepareMilliseconds = milliseconds(from: start, to: clock.now)
+        let context = FilmSessionContext(
+            stock: stock,
+            metadata: metadata,
+            overrides: overrides,
+            width: width,
+            height: height,
+            analysis: analysis,
+            resolved: resolved,
+            pipelineTag: pipelineTag,
+            analysisMilliseconds: analysisMilliseconds,
+            prepareMilliseconds: prepareMilliseconds,
+            priorMilliseconds: priorMilliseconds,
+            exposureColorMilliseconds: exposureColorMilliseconds
+        )
+        return FilmLinearExposure(linearTexture: exposed, context: context)
+    }
+
+    private func finishPhase(
+        linearTexture: MTLTexture,
+        context: FilmSessionContext,
+        recycleInput: Bool
+    ) async throws -> FilmRenderOutput {
+        let clock = ContinuousClock()
+        let finishStart = clock.now
+        let colorStart = clock.now
+        let stock = context.stock
+        let resolved = context.resolved
+        let metadata = context.metadata
+        let analysis = context.analysis
+        // The optical engine may render an interactive preview at a smaller working
+        // resolution than the capture context; finish at the texture's resolution.
+        let width = linearTexture.width
+        let height = linearTexture.height
+        guard width > 0, height > 0 else {
+            throw FilmPipelineError.invalidInput("Scene-linear texture has zero dimensions.")
+        }
+        let pixelCount = width * height
+        var current = linearTexture
+        var ownsCurrent = recycleInput
 
         // --- Step 6: Halation ------------------------------------------------------
         let halationParams = LabTimingEngine.halationParams(from: stock.halation, scale: resolved.halationScale)
@@ -251,8 +416,11 @@ actor FilmPipeline {
                 sigmaWide: sigmas.wide,
                 sigmaCore: sigmas.core
             )
-            texturePool.recycle(current)
+            if ownsCurrent {
+                texturePool.recycle(current)
+            }
             current = halated
+            ownsCurrent = true
         }
 
         // --- Steps 7 & 8: Negative H&D curves + DIR couplers -----------------------
@@ -264,8 +432,11 @@ actor FilmPipeline {
             dirParams: dirParams,
             edgeSigmaPx: stock.dirCoupler.edgeSigmaPx
         )
-        texturePool.recycle(current)
+        if ownsCurrent {
+            texturePool.recycle(current)
+        }
         current = densityDIR
+        ownsCurrent = true
 
         // --- Step 9: Physical film grain -------------------------------------------
         if resolved.grainEnabled && resolved.grainScale > 0 {
@@ -386,7 +557,8 @@ actor FilmPipeline {
         let cgImage: CGImage = try autoreleasepool {
             try PhotoKitSaver.makeSRGBImage(fromRGB: displayRGB, width: width, height: height)
         }
-        let colorMathMilliseconds = milliseconds(from: colorStart, to: clock.now)
+        let finishColorMilliseconds = milliseconds(from: colorStart, to: clock.now)
+        let colorMathMilliseconds = context.exposureColorMilliseconds + finishColorMilliseconds
 
         let encodeStart = clock.now
         let encodedData: Data? = try autoreleasepool { () -> Data? in
@@ -396,7 +568,7 @@ actor FilmPipeline {
                 filmStockId: stock.id,
                 printStock: stock.printStock.name,
                 printerLightsRGB: [printerLights.x, printerLights.y, printerLights.z],
-                pipeline: "FilmV2"
+                pipeline: context.pipelineTag
             )
             return try PhotoKitSaver.encodeImageWithMetadata(
                 displayRGB: displayRGB,
@@ -407,7 +579,7 @@ actor FilmPipeline {
             )
         }
         let encodeMilliseconds = metadata == nil ? 0 : milliseconds(from: encodeStart, to: clock.now)
-        let totalMilliseconds = priorMilliseconds + milliseconds(from: totalStart, to: clock.now)
+        let totalMilliseconds = context.priorMilliseconds + context.prepareMilliseconds + milliseconds(from: finishStart, to: clock.now)
 
         let timing = FilmTimingTelemetry(
             autoNegativeExposureEV: resolved.autoNegativeExposureEV,
@@ -424,7 +596,7 @@ actor FilmPipeline {
             sceneIlluminantXY: resolved.sceneIlluminantXY,
             negativeFadeEnabled: resolved.negativeFadeEnabled,
             printFadeEnabled: resolved.printFadeEnabled,
-            analysisMilliseconds: analysisMilliseconds,
+            analysisMilliseconds: context.analysisMilliseconds,
             colorMathMilliseconds: colorMathMilliseconds,
             encodeMilliseconds: encodeMilliseconds,
             totalMilliseconds: totalMilliseconds
@@ -669,8 +841,6 @@ actor FilmPipeline {
         dirParams: DirCouplerParams,
         edgeSigmaPx: Double
     ) async throws -> MTLTexture {
-        let width = exposed.width
-        let height = exposed.height
         let density = try await runSingleKernel2D(
             kernel: FilmKernelName.negativeCurve,
             input: exposed,

@@ -54,7 +54,105 @@ struct LensProfileDecodingTests {
             #expect(profile.finishing.mechanicalVignetteK2 >= 0)
             #expect(profile.finishing.veilingGlareStrength >= 0)
             #expect(profile.finishing.veilingGlareStreak >= 0)
+
+            // Calibrated Stage 3 dual-sign PSF shape block decodes non-nil for every lens.
+            #expect(profile.psfShape != nil)
+            if let psfShape = profile.psfShape {
+                for sign in [psfShape.front, psfShape.rear] {
+                    #expect(sign.shiftGain >= 0)
+                    #expect(sign.fieldPower > 0)
+                    #expect(sign.baffleScale > 0)
+                    #expect(sign.baffleAspect > 0)
+                    #expect(sign.baffleRoundness >= 1)
+                    #expect(sign.baffleFacets >= 0)
+                    #expect(sign.edgeSoftness > 0)
+                    #expect(sign.locaScaleRGB.count == 3)
+                    #expect(sign.chromaShiftU.count == 3)
+                    #expect(sign.chromaShiftV.count == 3)
+                    #expect(sign.locaScaleRGB.allSatisfy(\.isFinite))
+                    #expect(sign.chromaShiftU.allSatisfy(\.isFinite))
+                    #expect(sign.chromaShiftV.allSatisfy(\.isFinite))
+                }
+            }
         }
+    }
+
+    @Test("All six calibrated psfShape blocks decode with exact Stage 3 values")
+    func psfShapeDecodeCalibratedValues() throws {
+        let byID = Dictionary(uniqueKeysWithValues: LensProfileLoader.loadAll().map { ($0.id, $0) })
+        #expect(byID.count == 6)
+        for profile in byID.values {
+            let shape = try #require(profile.psfShape, "Missing psfShape on \(profile.id)")
+            #expect(shape.front.locaScaleRGB.count == 3)
+            #expect(shape.rear.locaScaleRGB.count == 3)
+        }
+
+        let hc50 = try #require(byID["hc_50_f35"]?.psfShape)
+        #expect(hc50.front.clipAngleDeg == 0.0)
+        #expect(hc50.rear.clipAngleDeg == 78.0)
+        #expect(hc50.rear.crescentCarve == 1.0)
+        #expect(hc50.rear.baffleRoundness == 2.4)
+        #expect(hc50.front.locaScaleRGB == [0.55, 0.0, 1.0])
+        #expect(hc50.front.chromaShiftU == [0.35, 0.0, -0.30])
+        #expect(hc50.rear.locaScaleRGB == [-0.05, 0.5, -0.4])
+        #expect(hc50.front.comaStartField == 0.4)
+        #expect(hc50.front.comaEndField == 1.0)
+
+        let q28 = try #require(byID["leica_q_28_f17"]?.psfShape)
+        #expect(q28.front.crescentCarve == 1.0)
+        #expect(q28.front.crescentStartField == 0.42)
+        #expect(q28.front.crescentEndField == 0.7)
+        #expect(q28.front.chromaShiftU == [0.62, 0.18, -0.22])
+        #expect(q28.front.gradV == 0.26)
+        #expect(q28.rear.gradU == 0.14)
+        #expect(q28.rear.locaScaleRGB == [-0.28, 0.5, 0.38])
+
+        let q3 = try #require(byID["leica_q3_43_f2"]?.psfShape)
+        #expect(q3.front.locaGain == 0.55)
+        #expect(q3.rear.locaGain == 0.5)
+        #expect(q3.rear.comaGain == 0.16)
+        #expect(q3.rear.glowStrength == 0.28)
+        #expect(q3.front.edgeSoftness == 0.018)
+
+        let hc80 = try #require(byID["hc_80_f28"]?.psfShape)
+        #expect(hc80.rear.glowStrength == 0.06)
+        #expect(hc80.rear.glowStartField == 0.5)
+        #expect(hc80.rear.glowPeakField == 0.95)
+        #expect(hc80.rear.glowEndField == 1.08)
+        #expect(hc80.front.sphericalGain == 1.0)
+        #expect(hc80.rear.sphericalGain == 0.8)
+
+        let hc150 = try #require(byID["hc_150_f32"]?.psfShape)
+        #expect(hc150.front.baffleFacets == 9)
+        #expect(hc150.front.shiftGain == 0.66)
+        #expect(hc150.rear.sphericalGain == 0.28)
+
+        let batis = try #require(byID["batis_85_f18"]?.psfShape)
+        #expect(batis.rear.baffleAspect == 1.18)
+        #expect(batis.rear.baffleRoundness == 6.0)
+        #expect(batis.front.sphericalGain == 0.85)
+        #expect(batis.rear.sphericalGain == 0.55)
+        #expect(batis.front.clipAngleDeg == 0.0)
+        #expect(batis.rear.clipAngleDeg == 180.0)
+    }
+
+    @Test("Legacy profiles without psfShape still decode with nil shape")
+    func psfShapeBackwardCompatible() throws {
+        let bundle = Bundle.main
+        let url = try #require(
+            bundle.url(forResource: "hc_50_f35", withExtension: "json", subdirectory: "LensProfiles")
+                ?? bundle.url(forResource: "hc_50_f35", withExtension: "json")
+        )
+        let data = try Data(contentsOf: url)
+        var object = try #require(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        object.removeValue(forKey: "psfShape")
+        let legacyData = try JSONSerialization.data(withJSONObject: object)
+        let legacy = try JSONDecoder().decode(LensProfile.self, from: legacyData)
+        #expect(legacy.psfShape == nil)
+        #expect(legacy.id == "hc_50_f35")
+        #expect(legacy.equivalentFocalLength35mm == 31)
     }
 
     @Test("Launch roster matches the calibrated PLAN.md §6.1 glass")

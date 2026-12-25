@@ -1,0 +1,524 @@
+#include "OpticalCommon.h"
+
+// ===========================================================================
+// CineGlass Optical Stages 15 & 19 — radial-rotated PSF gather.
+//
+// Mirrors Tests/PythonReference/ref_optical_23.py (psf_gather, psf_layer over):
+//   * Vogel disk samples (k+0.5, sqrt(k/n), golden angle) with per-pixel
+//     interleaved-gradient-noise rotation jitter.
+//   * Bilinear PSF atlas interpolation across field-height columns and the two
+//     center rows, normalized per column/channel so a constant image gathers to
+//     itself.
+//   * Radial rotation: atlas +u (top) rotates onto the frame radial vector
+//     e_r = (x - cx, y - cy) / rho so cat's-eye arcs, rear shields and coma
+//     skirts point outward toward every corner.
+//   * Adaptive mip selection floor(log2(radius / 1.5)), clamped to available
+//     mip levels built by Stage 13.
+//   * Stage 15 (background): tile-bounds skip for sharp tiles, depth-aware
+//     occlusion rejection (taps from much sharper background surfaces are
+//     down-weighted and renormalized so constant images stay energy conserving).
+//   * Stage 19 (foreground): per-layer gather of premultiplied RGBA with the
+//     front atlas restricted to the dilated alpha support, then far-to-near
+//     premultiplied Porter-Duff "over" compositing.
+//
+// Kernel list:
+//   bgCocSeedInitKernel      — JFA seeds for nearest-valid background CoC.
+//   jfaStepKernel            — jump-flooding nearest-seed propagation pass.
+//   bgCocResolveKernel       — gather nearest background CoC from JFA seeds.
+//   psfSupportSeedInitKernel — JFA seeds for foreground layer alpha support.
+//   psfSupportResolveKernel  — support mask = distance <= ceil(r*1.02)+2.
+//   psfWeightRawKernel       — Vogel sample weights from atlas cells (per column).
+//   psfWeightNormalizeKernel — per-column/channel weight normalization (energy 1).
+//   psfGatherKernel          — 448/384 (or reduced) radial gather (bg + fg).
+//   psfLayerCompositeKernel  — premultiplied Porter-Duff over composite.
+// ===========================================================================
+
+static inline float4 psfBilinearRead(
+    texture2d<float, access::read> tex,
+    float2 p
+) {
+    int w = int(tex.get_width());
+    int h = int(tex.get_height());
+    float fx = floor(p.x);
+    float fy = floor(p.y);
+    int x0 = int(fx);
+    int y0 = int(fy);
+    float tx = p.x - fx;
+    float ty = p.y - fy;
+    int cx0 = min(max(x0, 0), w - 1);
+    int cx1 = min(max(x0 + 1, 0), w - 1);
+    int cy0 = min(max(y0, 0), h - 1);
+    int cy1 = min(max(y0 + 1, 0), h - 1);
+    float4 v00 = tex.read(uint2(uint(cx0), uint(cy0)));
+    float4 v10 = tex.read(uint2(uint(cx1), uint(cy0)));
+    float4 v01 = tex.read(uint2(uint(cx0), uint(cy1)));
+    float4 v11 = tex.read(uint2(uint(cx1), uint(cy1)));
+    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
+// Bilinear lookup inside one atlas cell at unit-ball coordinates (v,u).
+static inline float3 psfAtlasCellSample(
+    texture2d<float, access::read> atlas,
+    uint cellRow,
+    uint cellCol,
+    uint cellSize,
+    float v,
+    float uCoord
+) {
+    float center = 0.5f * float(cellSize - 1u);
+    float radiusPx = 0.5f * float(cellSize) - 1.0f;
+    float col = clamp(center + v * radiusPx, 0.0f, float(cellSize) - 1.0001f);
+    float row = clamp(center - uCoord * radiusPx, 0.0f, float(cellSize) - 1.0001f);
+    int c0 = int(floor(col));
+    int r0 = int(floor(row));
+    int c1 = min(c0 + 1, int(cellSize) - 1);
+    int r1 = min(r0 + 1, int(cellSize) - 1);
+    float fc = col - float(c0);
+    float fr = row - float(r0);
+    uint baseX = cellCol * cellSize;
+    uint baseY = cellRow * cellSize;
+    float4 k00 = atlas.read(uint2(baseX + uint(c0), baseY + uint(r0)));
+    float4 k01 = atlas.read(uint2(baseX + uint(c1), baseY + uint(r0)));
+    float4 k10 = atlas.read(uint2(baseX + uint(c0), baseY + uint(r1)));
+    float4 k11 = atlas.read(uint2(baseX + uint(c1), baseY + uint(r1)));
+    float4 top = mix(k00, k01, fc);
+    float4 bottom = mix(k10, k11, fc);
+    float4 value = mix(top, bottom, fr);
+    if ((v * v + uCoord * uCoord) > 1.0f) {
+        value = float4(0.0f);
+    }
+    return value.rgb;
+}
+
+// ---------------------------------------------------------------------------
+// JFA — nearest valid background CoC (packed r32Uint seed: x | y<<16, 0xFFFFFFFF none)
+// ---------------------------------------------------------------------------
+
+static inline uint psfPackSeed(int x, int y) {
+    return (uint(y) << 16) | (uint(x) & 0xFFFFu);
+}
+
+static inline bool psfSeedIsValid(uint packed) {
+    return packed != 0xFFFFFFFFu;
+}
+
+static inline float2 psfUnpackSeed(uint packed) {
+    return float2(float(packed & 0xFFFFu), float(packed >> 16));
+}
+
+kernel void bgCocSeedInitKernel(
+    texture2d<float, access::read> cocTexture [[texture(0)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    texture2d<uint, access::write> seedsOut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.image.x || gid.y >= u.image.y) {
+        return;
+    }
+    float coc = cocTexture.read(gid).r;
+    uint packed = (coc > u.outside.y) ? psfPackSeed(int(gid.x), int(gid.y)) : 0xFFFFFFFFu;
+    seedsOut.write(uint4(packed, 0u, 0u, 0u), gid);
+}
+
+kernel void jfaStepKernel(
+    texture2d<uint, access::read> seedsIn [[texture(0)]],
+    constant uint& step [[buffer(0)]],
+    texture2d<uint, access::write> seedsOut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = seedsIn.get_width();
+    uint height = seedsIn.get_height();
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    uint best = seedsIn.read(gid).r;
+    float bestDist = 3.4e38f;
+    if (psfSeedIsValid(best)) {
+        float2 seed = psfUnpackSeed(best);
+        float2 delta = float2(float(gid.x), float(gid.y)) - seed;
+        bestDist = delta.x * delta.x + delta.y * delta.y;
+    }
+    int stepI = int(step);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int nx = int(gid.x) + dx * stepI;
+            int ny = int(gid.y) + dy * stepI;
+            if (nx < 0 || ny < 0 || nx >= int(width) || ny >= int(height)) {
+                continue;
+            }
+            uint candidate = seedsIn.read(uint2(uint(nx), uint(ny))).r;
+            if (!psfSeedIsValid(candidate)) {
+                continue;
+            }
+            float2 seed = psfUnpackSeed(candidate);
+            float2 delta = float2(float(gid.x), float(gid.y)) - seed;
+            float d2 = delta.x * delta.x + delta.y * delta.y;
+            if (d2 < bestDist) {
+                bestDist = d2;
+                best = candidate;
+            }
+        }
+    }
+    seedsOut.write(uint4(best, 0u, 0u, 0u), gid);
+}
+
+kernel void bgCocResolveKernel(
+    texture2d<uint, access::read> seeds [[texture(0)]],
+    texture2d<float, access::read> cocTexture [[texture(1)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> bgCocOut [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.image.x || gid.y >= u.image.y) {
+        return;
+    }
+    uint packed = seeds.read(gid).r;
+    float value = 0.0f;
+    if (psfSeedIsValid(packed)) {
+        float2 seed = psfUnpackSeed(packed);
+        int w = int(cocTexture.get_width());
+        int h = int(cocTexture.get_height());
+        uint sx = uint(clamp(int(round(seed.x)), 0, w - 1));
+        uint sy = uint(clamp(int(round(seed.y)), 0, h - 1));
+        value = max(cocTexture.read(uint2(sx, sy)).r, 0.0f);
+    }
+    bgCocOut.write(float4(value, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// JFA — foreground layer support mask (dilated alpha > 0.01)
+// ---------------------------------------------------------------------------
+
+kernel void psfSupportSeedInitKernel(
+    texture2d<float, access::read> alphaTexture [[texture(0)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    texture2d<uint, access::write> seedsOut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.image.x || gid.y >= u.image.y) {
+        return;
+    }
+    float alpha = alphaTexture.read(gid).a;
+    uint packed = (alpha > 0.01f) ? psfPackSeed(int(gid.x), int(gid.y)) : 0xFFFFFFFFu;
+    seedsOut.write(uint4(packed, 0u, 0u, 0u), gid);
+}
+
+kernel void psfSupportResolveKernel(
+    texture2d<uint, access::read> seeds [[texture(0)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> supportOut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= u.image.x || gid.y >= u.image.y) {
+        return;
+    }
+    uint packed = seeds.read(gid).r;
+    float radiusPx = min(0.5f * max(u.selector.w, 0.0f), 0.5f * max(u.coc.x, 0.0f));
+    float supportRadius = ceil(radiusPx * 1.02f) + 2.0f;
+    float value = 0.0f;
+    if (psfSeedIsValid(packed)) {
+        float2 seed = psfUnpackSeed(packed);
+        float2 delta = float2(float(gid.x), float(gid.y)) - seed;
+        if ((delta.x * delta.x + delta.y * delta.y) <= supportRadius * supportRadius) {
+            value = 1.0f;
+        }
+    }
+    supportOut.write(float4(value, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Weight table: normalized Vogel PSF weights per atlas column
+// ---------------------------------------------------------------------------
+
+static inline float2 psfVogelSample(uint sampleIndex, uint samples) {
+    const float goldenAngle = 2.3999632297286533f; // pi * (3 - sqrt(5))
+    float k = float(sampleIndex) + 0.5f;
+    float r = sqrt(k / float(max(samples, 1u)));
+    float theta = k * goldenAngle;
+    return float2(r * sin(theta), r * cos(theta)); // (v, u)
+}
+
+kernel void psfWeightRawKernel(
+    texture2d<float, access::read> atlas [[texture(0)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    device float4* weights [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint cols = max(u.kernelParams.z, 1u);
+    uint rows = max(u.kernelParams.w, 1u);
+    uint samples = max(u.kernelParams.x, 1u);
+    uint cellSize = max(u.kernelParams.y, 3u);
+    uint total = cols * samples;
+    if (gid >= total) {
+        return;
+    }
+    uint col = gid / samples;
+    uint s = gid % samples;
+    float2 vu = psfVogelSample(s, samples);
+    float v = vu.x;
+    float uCoord = vu.y;
+    uint row0 = (rows > 1u) ? (rows / 2u - 1u) : 0u;
+    uint row1 = (rows > 1u) ? min(rows / 2u, rows - 1u) : 0u;
+    float wr = (row0 == row1) ? 0.0f : 0.5f;
+    float3 k0 = psfAtlasCellSample(atlas, row0, col, cellSize, v, uCoord);
+    float3 k1 = psfAtlasCellSample(atlas, row1, col, cellSize, v, uCoord);
+    float3 w = mix(k0, k1, wr);
+    weights[gid] = float4(max(w, float3(0.0f)), 0.0f);
+}
+
+kernel void psfWeightNormalizeKernel(
+    constant GatherUniforms& u [[buffer(0)]],
+    device float4* weights [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint cols = max(u.kernelParams.z, 1u);
+    uint samples = max(u.kernelParams.x, 1u);
+    uint channel = gid % 3u;
+    uint col = gid / 3u;
+    if (col >= cols) {
+        return;
+    }
+    float sum = 0.0f;
+    for (uint s = 0; s < samples; ++s) {
+        float4 w = weights[col * samples + s];
+        float value = (channel == 0u) ? w.x : ((channel == 1u) ? w.y : w.z);
+        sum += value;
+    }
+    bool degenerate = sum <= 1e-12f;
+    float inv = degenerate ? (1.0f / float(samples)) : (1.0f / sum);
+    for (uint s = 0; s < samples; ++s) {
+        uint index = col * samples + s;
+        float4 w = weights[index];
+        if (channel == 0u) {
+            w.x = degenerate ? inv : (w.x * inv);
+        } else if (channel == 1u) {
+            w.y = degenerate ? inv : (w.y * inv);
+        } else {
+            w.z = degenerate ? inv : (w.z * inv);
+        }
+        weights[index] = w;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 15 / 19: radial-rotated stratified PSF gather
+// ---------------------------------------------------------------------------
+
+kernel void psfGatherKernel(
+    texture2d<float, access::read> mip0 [[texture(0)]],
+    texture2d<float, access::read> mip1 [[texture(1)]],
+    texture2d<float, access::read> mip2 [[texture(2)]],
+    texture2d<float, access::read> mip3 [[texture(3)]],
+    texture2d<float, access::read> mip4 [[texture(4)]],
+    texture2d<float, access::read> mip5 [[texture(5)]],
+    texture2d<float, access::read> cocTexture [[texture(6)]],
+    texture2d<float, access::read> supportTexture [[texture(7)]],
+    constant GatherUniforms& u [[buffer(0)]],
+    device const TileBoundsRecord* tileBounds [[buffer(1)]],
+    device const float4* weightTable [[buffer(2)]],
+    texture2d<float, access::write> outputTexture [[texture(8)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = u.image.x;
+    uint height = u.image.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    uint layerMode = (u.selector.y > 0.5f) ? 1u : 0u;
+
+    // Foreground layers gather only inside the dilated alpha support.
+    if (layerMode == 1u && supportTexture.read(gid).r < 0.5f) {
+        outputTexture.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
+        return;
+    }
+
+    // Stage 9 tile bounds: skip sharp tiles (maxRadius < 0.5 px).
+    float tileRadiusCap = 3.4e38f;
+    if (u.selector.x > 0.5f) {
+        uint tileSize = max(uint(u.selector.x), 1u);
+        uint tx = min(gid.x / tileSize, max(u.image.z, 1u) - 1u);
+        uint ty = min(gid.y / tileSize, max(u.image.w, 1u) - 1u);
+        TileBoundsRecord bounds = tileBounds[ty * u.image.z + tx];
+        tileRadiusCap = (layerMode == 0u) ? bounds.bounds.x : bounds.bounds.y;
+        if (!(tileRadiusCap >= 0.5f)) {
+            float4 src = mip0.read(gid);
+            if (layerMode == 0u) {
+                outputTexture.write(float4(src.rgb, 1.0f), gid);
+            } else {
+                outputTexture.write(src, gid);
+            }
+            return;
+        }
+    }
+
+    float diameter;
+    if (layerMode == 0u) {
+        diameter = cocTexture.read(gid).r;
+    } else {
+        diameter = max(u.selector.w, 0.0f);
+    }
+    if (!(diameter >= u.coc.y)) {
+        float4 src = mip0.read(gid);
+        if (layerMode == 0u) {
+            outputTexture.write(float4(src.rgb, 1.0f), gid);
+        } else {
+            outputTexture.write(src, gid);
+        }
+        return;
+    }
+    float radiusPx = min(0.5f * diameter, 0.5f * max(u.coc.x, 0.0f));
+    if (tileRadiusCap < 3.4e37f) {
+        radiusPx = min(radiusPx, max(tileRadiusCap, 1e-3f));
+    }
+    if (!(radiusPx >= 0.25f)) {
+        float4 src = mip0.read(gid);
+        if (layerMode == 0u) {
+            outputTexture.write(float4(src.rgb, 1.0f), gid);
+        } else {
+            outputTexture.write(src, gid);
+        }
+        return;
+    }
+
+    int levels = max(int(u.options.z), 1);
+    float lvlF = floor(log2(max(radiusPx, 1e-3f) / 1.5f));
+    int level = int(clamp(lvlF, 0.0f, float(levels - 1)));
+    float invScale = exp2(-float(level));
+
+    // Atlas column interpolation (field height along the radial frame radius).
+    float cols = max(float(u.kernelParams.z), 1.0f);
+    float rows = max(float(u.kernelParams.w), 1.0f);
+    float halfW = max(float(width) * 0.5f, 1.0f);
+    float halfH = max(float(height) * 0.5f, 1.0f);
+    float dxF = (float(gid.x) - 0.5f * float(width - 1u)) / halfW;
+    float dyF = (float(gid.y) - 0.5f * float(height - 1u)) / halfH;
+    float field = clamp(hypot(dxF, dyF) / 1.4142135623730951f, 0.0f, 1.0f);
+    float dxC = (cols - 0.5f - cols * 0.5f) / (cols * 0.5f);
+    float dyC = (rows - 0.5f - rows * 0.5f) / (rows * 0.5f);
+    float corner = hypot(dxC, dyC) / 1.4142135623730951f;
+    float xNorm = field * corner * 1.4142135623730951f;
+    float colF = clamp(xNorm * (cols * 0.5f) + cols * 0.5f - 0.5f, 0.0f, cols - 1.0f);
+    int c0 = int(clamp(floor(colF), 0.0f, cols - 1.0f));
+    int c1 = min(c0 + 1, int(cols) - 1);
+    float wc = colF - float(c0);
+
+    // Radial / tangential frame basis (top of atlas points radially outward).
+    float cx = 0.5f * float(width - 1u);
+    float cy = 0.5f * float(height - 1u);
+    float rx = float(gid.x) - cx;
+    float ry = float(gid.y) - cy;
+    float rho = hypot(rx, ry);
+    float ex = (rho > 1e-6f) ? (rx / rho) : 1.0f;
+    float ey = (rho > 1e-6f) ? (ry / rho) : 0.0f;
+    float tx = -ey;
+    float ty = ex;
+    if (u.options.y == 0u) {
+        ex = 1.0f;
+        ey = 0.0f;
+        tx = 0.0f;
+        ty = 1.0f;
+    }
+
+    uint samples = max(u.kernelParams.x, 1u);
+    float jitterAngle = 0.0f;
+    if (u.options.w != 0u) {
+        float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));
+        jitterAngle = ign * 6.283185307179586f * u.jitter.x;
+    }
+
+    float rejectStrength = clamp(u.coc.w, 0.0f, 1.0f);
+    float centerCoc = max(diameter, 1e-3f);
+    float3 accRgb = float3(0.0f);
+    float4 accRGBA = float4(0.0f);
+    float3 wsum3 = float3(0.0f);
+    int wInt = int(width);
+    int hInt = int(height);
+
+    for (uint s = 0; s < samples; ++s) {
+        float k = float(s) + 0.5f;
+        float rr = sqrt(k / float(samples));
+        float th = k * 2.3999632297286533f + jitterAngle;
+        float v = rr * sin(th);
+        float uCoord = rr * cos(th);
+        float4 w0 = weightTable[c0 * int(samples) + int(s)];
+        float4 w1 = weightTable[c1 * int(samples) + int(s)];
+        float3 wch = mix(w0.xyz, w1.xyz, wc);
+
+        float ox = (v * tx + uCoord * ex) * radiusPx;
+        float oy = (v * ty + uCoord * ey) * radiusPx;
+        float fullX = float(gid.x) + ox;
+        float fullY = float(gid.y) + oy;
+        float mx = (fullX + 0.5f) * invScale - 0.5f;
+        float my = (fullY + 0.5f) * invScale - 0.5f;
+        float2 samplePoint = float2(mx, my);
+        float4 mipSample;
+        if (level == 0) {
+            mipSample = psfBilinearRead(mip0, samplePoint);
+        } else if (level == 1) {
+            mipSample = psfBilinearRead(mip1, samplePoint);
+        } else if (level == 2) {
+            mipSample = psfBilinearRead(mip2, samplePoint);
+        } else if (level == 3) {
+            mipSample = psfBilinearRead(mip3, samplePoint);
+        } else if (level == 4) {
+            mipSample = psfBilinearRead(mip4, samplePoint);
+        } else {
+            mipSample = psfBilinearRead(mip5, samplePoint);
+        }
+
+        if (layerMode == 0u) {
+            float occ = 1.0f;
+            if (rejectStrength > 0.0f) {
+                int sx = clamp(int(floor(fullX + 0.5f)), 0, wInt - 1);
+                int sy = clamp(int(floor(fullY + 0.5f)), 0, hInt - 1);
+                float tapCoc = cocTexture.read(uint2(uint(sx), uint(sy))).r;
+                if (tapCoc < centerCoc * u.jitter.z) {
+                    occ = 1.0f - rejectStrength;
+                }
+            }
+            accRgb += mipSample.rgb * wch * occ;
+            wsum3 += wch * occ;
+        } else {
+            accRGBA.rgb += mipSample.rgb * wch;
+            accRGBA.a += mipSample.a * wch.x;
+        }
+    }
+
+    if (layerMode == 0u) {
+        float3 result = accRgb / max(wsum3, float3(1e-6f));
+        if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) {
+            result = mip0.read(gid).rgb;
+        }
+        outputTexture.write(float4(max(result, float3(0.0f)), 1.0f), gid);
+    } else {
+        if (!isfinite(accRGBA.r) || !isfinite(accRGBA.g) || !isfinite(accRGBA.b) || !isfinite(accRGBA.a)) {
+            accRGBA = mip0.read(gid);
+        }
+        outputTexture.write(float4(max(accRGBA.rgb, float3(0.0f)), clamp(accRGBA.a, 0.0f, 1.0f)), gid);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 19: far-to-near premultiplied Porter-Duff "over" composite
+// ---------------------------------------------------------------------------
+
+kernel void psfLayerCompositeKernel(
+    texture2d<float, access::read> compositeIn [[texture(0)]],
+    texture2d<float, access::read> layerRGBA [[texture(1)]],
+    texture2d<float, access::write> compositeOut [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = compositeIn.get_width();
+    uint height = compositeIn.get_height();
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    float4 comp = compositeIn.read(gid);
+    float4 layer = layerRGBA.read(gid);
+    float alpha = clamp(layer.a, 0.0f, 1.0f);
+    float3 rgb = max(layer.rgb, float3(0.0f)) + (1.0f - alpha) * max(comp.rgb, float3(0.0f));
+    compositeOut.write(float4(rgb, 1.0f), gid);
+}

@@ -1,0 +1,315 @@
+#include "OpticalCommon.h"
+
+// ===========================================================================
+// CineGlass Optical Stages 6, 8 & 9 — focus median, contour-aligned signed CoC,
+// and 16x16 tile max-PSF bounding/dilation.
+//
+// Mirrors Tests/PythonReference/ref_optical_23.py:
+//   Stage 6: median_focus_distance (5x5 window around tap coordinate)
+//   Stage 8: guided_refine_inverse_depth + signed_coc_px
+//   Stage 9: tile_max_psf_bounds + neighbor dilation ceil(maxRadius / 16)
+//
+// Kernel list:
+//   focusMedianKernel            — Stage 6 median 5x5 metric focus readout.
+//   cocLumaHistogramKernel       — Stage 8 luma extraction + 2048-bin histogram (70th pct).
+//   cocGuidedBilateralKernel     — Stage 8 5x5 joint bilateral inverse-depth refinement.
+//   cocSignedKernel              — Stage 8 physically scaled clamped signed CoC.
+//   cocTileBoundsKernel          — Stage 9 per-16x16-tile raw TileBoundsRecord.
+//   cocTileDilateKernel          — Stage 9 neighbor dilation by ceil(maxRadius / 16).
+// ===========================================================================
+
+#define COC_LUMA_HISTOGRAM_MAX 16.0f
+
+inline int cocClampInt(int value, int lower, int upper) {
+    return min(max(value, lower), upper);
+}
+
+inline int cocAbsInt(int value) {
+    return value < 0 ? -value : value;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6: median 5x5 metric depth at tap-to-focus coordinate
+// ---------------------------------------------------------------------------
+
+kernel void focusMedianKernel(
+    texture2d<float, access::read> depthTexture [[texture(0)]],
+    constant CoCUniforms& u [[buffer(0)]],
+    device FocusResult* result [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid != 0u) {
+        return;
+    }
+    int width = int(u.image.x);
+    int height = int(u.image.y);
+    if (width <= 0 || height <= 0) {
+        result[0].focus = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    int tapX = cocClampInt(int(u.tap.x), 0, width - 1);
+    int tapY = cocClampInt(int(u.tap.y), 0, height - 1);
+    const int radius = 2;
+    float samples[25];
+    int count = 0;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int sy = cocClampInt(tapY + dy, 0, height - 1);
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int sx = cocClampInt(tapX + dx, 0, width - 1);
+            float value = depthTexture.read(uint2(uint(sx), uint(sy))).r;
+            if (!isnan(value) && !isinf(value) && value > 0.0f) {
+                samples[count] = value;
+                count += 1;
+            }
+        }
+    }
+    float median = 0.0f;
+    if (count > 0) {
+        // Insertion sort the <= 25 valid samples.
+        for (int i = 1; i < count; ++i) {
+            float key = samples[i];
+            int j = i - 1;
+            while (j >= 0 && samples[j] > key) {
+                samples[j + 1] = samples[j];
+                j -= 1;
+            }
+            samples[j + 1] = key;
+        }
+        if ((count % 2) == 1) {
+            median = samples[count / 2];
+        } else {
+            median = 0.5f * (samples[count / 2 - 1] + samples[count / 2]);
+        }
+    }
+    result[0].focus = float4(median, float(count), 0.0f, 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 8a: linear luma extraction + histogram for the 70th percentile guide scale
+// ---------------------------------------------------------------------------
+
+kernel void cocLumaHistogramKernel(
+    texture2d<float, access::read> rgbTexture [[texture(0)]],
+    constant CoCUniforms& u [[buffer(0)]],
+    device float* lumaBuffer [[buffer(1)]],
+    device atomic_uint* histogram [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = u.image.x;
+    uint height = u.image.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    float3 rgb = max(rgbTexture.read(gid).rgb, float3(0.0f));
+    float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    uint index = gid.y * width + gid.x;
+    lumaBuffer[index] = luma;
+    uint bins = max(u.extra.y, 1u);
+    float normalized = clamp(luma / COC_LUMA_HISTOGRAM_MAX, 0.0f, 0.9999f);
+    uint bin = uint(normalized * float(bins));
+    if (bin >= bins) {
+        bin = bins - 1u;
+    }
+    atomic_fetch_add_explicit(histogram + bin, 1u, memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 8b: 5x5 joint bilateral / guided refinement of inverse depth
+// ---------------------------------------------------------------------------
+
+kernel void cocGuidedBilateralKernel(
+    texture2d<float, access::read> depthTexture [[texture(0)]],
+    device const float* lumaBuffer [[buffer(0)]],
+    constant CoCUniforms& u [[buffer(1)]],
+    texture2d<float, access::write> invRefinedTexture [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = u.image.x;
+    uint height = u.image.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    int w = int(width);
+    int h = int(height);
+    int px = int(gid.x);
+    int py = int(gid.y);
+    float guideScale = max(u.focus.z, 1e-3f);
+    float sigmaS = max(u.options.x, 1e-3f);
+    float sigmaR = max(u.options.y, 1e-6f);
+    float eps = max(u.options.z, 1e-9f);
+
+    float centerDepth = depthTexture.read(gid).r;
+    float centerInv = 1.0f / max(centerDepth, 1e-3f);
+    float centerLuma = lumaBuffer[uint(py) * width + uint(px)];
+    float guideP = clamp(centerLuma / guideScale, 0.0f, 4.0f);
+
+    float acc = 0.0f;
+    float wsum = 0.0f;
+    const int radius = 2;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int sy = cocClampInt(py + dy, 0, h - 1);
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int sx = cocClampInt(px + dx, 0, w - 1);
+            float ws = exp(-float(dx * dx + dy * dy) / (2.0f * sigmaS * sigmaS));
+            float neighborDepth = depthTexture.read(uint2(uint(sx), uint(sy))).r;
+            float neighborInv = 1.0f / max(neighborDepth, 1e-3f);
+            float neighborLuma = lumaBuffer[uint(sy) * width + uint(sx)];
+            float guideQ = clamp(neighborLuma / guideScale, 0.0f, 4.0f);
+            float dl = guideQ - guideP;
+            float wr = exp(-(dl * dl) / (2.0f * sigmaR * sigmaR));
+            float weight = ws * wr;
+            acc += weight * neighborInv;
+            wsum += weight;
+        }
+    }
+    float invRefined = max(acc / max(wsum, eps), 1e-4f);
+    if (isnan(invRefined) || isinf(invRefined)) {
+        invRefined = centerInv;
+    }
+    invRefinedTexture.write(float4(invRefined, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 8c: physically scaled signed Circle of Confusion (pixels, clamped)
+// ---------------------------------------------------------------------------
+
+kernel void cocSignedKernel(
+    texture2d<float, access::read> invRefinedTexture [[texture(0)]],
+    constant CoCUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> cocTexture [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = u.image.x;
+    uint height = u.image.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    float invDepth = max(invRefinedTexture.read(gid).r, 1e-4f);
+    float depthM = 1.0f / invDepth;
+    float focusM = u.focus.x;
+    float focalMM = u.lens.x;
+    float nEq = u.lens.y;
+    float maxCoCPx = max(u.focus.y, 0.0f);
+    float zfMM = focusM * 1000.0f;
+    float zMM = depthM * 1000.0f;
+    float cocPx = 0.0f;
+    if (nEq > 1e-6f && focalMM > 1e-6f && zfMM > focalMM + 1e-6f && zMM > 1e-6f) {
+        float ratio = (zMM - zfMM) / zMM;
+        float cocMM = (focalMM * focalMM) / (nEq * (zfMM - focalMM)) * ratio;
+        cocPx = clamp(cocMM * float(width) / 36.0f, -maxCoCPx, maxCoCPx);
+        if (isnan(cocPx) || isinf(cocPx)) {
+            cocPx = 0.0f;
+        }
+    }
+    cocTexture.write(float4(cocPx, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 9a: per-16x16-tile raw max radius / CoC min-max bounds
+// ---------------------------------------------------------------------------
+
+kernel void cocTileBoundsKernel(
+    texture2d<float, access::read> cocTexture [[texture(0)]],
+    constant CoCUniforms& u [[buffer(0)]],
+    device TileBoundsRecord* rawBounds [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint tileCols = u.tap.z;
+    uint tileRows = u.tap.w;
+    if (gid.x >= tileCols || gid.y >= tileRows) {
+        return;
+    }
+    uint width = u.image.x;
+    uint height = u.image.y;
+    uint tileSize = max(u.image.z, 1u);
+    uint x0 = gid.x * tileSize;
+    uint y0 = gid.y * tileSize;
+    uint x1 = min(x0 + tileSize, width);
+    uint y1 = min(y0 + tileSize, height);
+
+    float maxBgDiameter = 0.0f;
+    float maxFgDiameter = 0.0f;
+    float minCoc = 3.4e38f;
+    float maxCoc = -3.4e38f;
+    bool any = false;
+    for (uint y = y0; y < y1; ++y) {
+        for (uint x = x0; x < x1; ++x) {
+            float coc = cocTexture.read(uint2(x, y)).r;
+            maxBgDiameter = max(maxBgDiameter, max(coc, 0.0f));
+            maxFgDiameter = max(maxFgDiameter, max(-coc, 0.0f));
+            minCoc = min(minCoc, coc);
+            maxCoc = max(maxCoc, coc);
+            any = true;
+        }
+    }
+    if (!any) {
+        minCoc = 0.0f;
+        maxCoc = 0.0f;
+    }
+    TileBoundsRecord record;
+    record.bounds = float4(
+        maxBgDiameter * 0.5f,
+        maxFgDiameter * 0.5f,
+        minCoc,
+        maxCoc
+    );
+    rawBounds[gid.y * tileCols + gid.x] = record;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 9b: parallel tile dilation across neighbor radius ceil(maxRadius / 16)
+// ---------------------------------------------------------------------------
+
+kernel void cocTileDilateKernel(
+    constant CoCUniforms& u [[buffer(0)]],
+    device const TileBoundsRecord* rawBounds [[buffer(1)]],
+    device TileBoundsRecord* dilatedBounds [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint tileCols = u.tap.z;
+    uint tileRows = u.tap.w;
+    if (gid.x >= tileCols || gid.y >= tileRows) {
+        return;
+    }
+    uint tileSize = max(u.image.z, 1u);
+    int searchRadius = int(u.extra.x);
+    if (searchRadius < 0) {
+        searchRadius = 0;
+    }
+    int tx = int(gid.x);
+    int ty = int(gid.y);
+    TileBoundsRecord own = rawBounds[gid.y * tileCols + gid.x];
+    float bgRadius = own.bounds.x;
+    float fgRadius = own.bounds.y;
+    float minCoc = own.bounds.z;
+    float maxCoc = own.bounds.w;
+
+    for (int dy = -searchRadius; dy <= searchRadius; ++dy) {
+        int sy = ty + dy;
+        if (sy < 0 || sy >= int(tileRows)) {
+            continue;
+        }
+        for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int sx = tx + dx;
+            if (sx < 0 || sx >= int(tileCols)) {
+                continue;
+            }
+            TileBoundsRecord neighbor = rawBounds[uint(sy) * tileCols + uint(sx)];
+            float neighborMaxRadius = max(neighbor.bounds.x, neighbor.bounds.y);
+            int influence = int(ceil(neighborMaxRadius / float(tileSize)));
+            int distance = max(cocAbsInt(dx), cocAbsInt(dy));
+            if (distance <= influence) {
+                bgRadius = max(bgRadius, neighbor.bounds.x);
+                fgRadius = max(fgRadius, neighbor.bounds.y);
+                minCoc = min(minCoc, neighbor.bounds.z);
+                maxCoc = max(maxCoc, neighbor.bounds.w);
+            }
+        }
+    }
+    TileBoundsRecord output;
+    output.bounds = float4(bgRadius, fgRadius, minCoc, maxCoc);
+    dilatedBounds[gid.y * tileCols + gid.x] = output;
+}

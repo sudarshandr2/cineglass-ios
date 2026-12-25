@@ -76,6 +76,19 @@ struct CaptureSummary: Sendable, Equatable {
     let printerLightsRGB: [Float]?
     var photoSaveStatus: PhotoSaveStatus
 
+    // MARK: Stage 6 optical + film master render telemetry
+
+    /// Total optical Stages 1–23 render duration in milliseconds.
+    let opticalMilliseconds: Double?
+    /// Film V2 Steps 1–15 duration in milliseconds.
+    let filmMilliseconds: Double?
+    /// Human-readable depth provenance: `DepthPro2`, `AVDepthData` or `Fallback`.
+    let depthSourceLabel: String?
+    /// Number of discrete foreground occlusion layers (Stages 14–20).
+    let opticalLayerCount: Int?
+    /// Pipeline provenance embedded in EXIF (`Optical23+FilmV2`, `Optical23`, `FilmV2`).
+    let pipelineTag: String?
+
     init(payload: CapturedFramePayload) {
         self.rawByteCount = payload.rawByteCount
         self.heifByteCount = payload.heifByteCount
@@ -103,6 +116,60 @@ struct CaptureSummary: Sendable, Equatable {
         self.renderMilliseconds = nil
         self.printerLightsRGB = nil
         self.photoSaveStatus = .notAttempted
+        self.opticalMilliseconds = nil
+        self.filmMilliseconds = nil
+        self.depthSourceLabel = nil
+        self.opticalLayerCount = nil
+        self.pipelineTag = nil
+    }
+
+    /// Captures wired through the Stage 6 `MasterRenderCoordinator` (optical + film).
+    init(payload: CapturedFramePayload, filmStock: FilmStockProfile, master: MasterRenderResult) {
+        self.rawByteCount = payload.rawByteCount
+        self.heifByteCount = master.encodedData?.count ?? payload.heifByteCount
+        self.depthByteCount = payload.depthMapData?.count ?? 0
+        self.hasRaw = payload.hasRaw
+        self.hasDepth = payload.hasDepth
+        self.lensEngraving = payload.metadata.lensEngraving
+        self.focalLength35mm = payload.exifFocalLength35mm
+        self.hardwareZoomFactor = payload.metadata.hardwareZoomFactor
+        self.aperture = payload.metadata.aperture
+        self.shutterSeconds = payload.metadata.shutterSeconds
+        self.iso = payload.metadata.iso
+        self.ev100 = payload.ev100
+        self.focusMode = payload.metadata.focusMode
+        self.focusDistanceMeters = payload.metadata.focusDistanceMeters
+        self.whiteBalanceKelvin = payload.metadata.whiteBalanceKelvin
+        self.pixelWidth = master.width
+        self.pixelHeight = master.height
+        self.timestamp = payload.timestamp
+        self.filmStockID = filmStock.id
+        self.filmStockName = filmStock.displayName
+        self.filmStockBadge = filmStock.shortBadge
+        self.printStockName = master.filmRender?.printStockName ?? filmStock.printStock.name
+        self.printCurveLabel = master.filmRender?.printCurveLabel ?? filmStock.printCurveLabel
+        self.renderMilliseconds = master.totalMilliseconds
+        if let lights = master.filmRender?.timing.printerLightsRGB {
+            self.printerLightsRGB = [lights.x, lights.y, lights.z]
+        } else {
+            self.printerLightsRGB = nil
+        }
+        self.photoSaveStatus = .saving
+        self.opticalMilliseconds = master.opticalMilliseconds
+        self.filmMilliseconds = master.filmMilliseconds
+        self.depthSourceLabel = Self.depthSourceLabel(for: master.depthSource)
+        self.opticalLayerCount = master.optical?.layerCount
+        self.pipelineTag = master.pipelineTag
+    }
+
+    /// Maps a `DepthSource` onto its compact Capture Inspector label.
+    static func depthSourceLabel(for source: DepthSource?) -> String? {
+        guard let source else { return nil }
+        switch source {
+        case .depthPro2Tiled, .depthPro2Global: return "DepthPro2"
+        case .avDepthData: return "AVDepthData"
+        case .heuristicFallback: return "Fallback"
+        }
     }
 
     init(payload: CapturedFramePayload, filmStock: FilmStockProfile, render: FilmRenderOutput) {
@@ -133,6 +200,11 @@ struct CaptureSummary: Sendable, Equatable {
         let lights = render.timing.printerLightsRGB
         self.printerLightsRGB = [lights.x, lights.y, lights.z]
         self.photoSaveStatus = .saving
+        self.opticalMilliseconds = nil
+        self.filmMilliseconds = render.renderMilliseconds
+        self.depthSourceLabel = nil
+        self.opticalLayerCount = nil
+        self.pipelineTag = "FilmV2"
     }
 
     var rawKilobytes: Int { rawByteCount / 1024 }

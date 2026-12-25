@@ -489,7 +489,7 @@ final class AppState {
             do {
                 let payload = try await camera.capturePhoto(state: controlState)
                 cameraError = nil
-                await renderAndSaveFilmV2(payload: payload)
+                await renderAndSaveMaster(payload: payload)
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
@@ -509,6 +509,66 @@ final class AppState {
             overrides.negativeExposureEV = 0
         }
         return overrides
+    }
+
+    /// Runs the Stage 6 master radiometric pipeline (Film Steps 1–5 → Optical
+    /// Stages 1–23 → Film Steps 6–15) off-MainActor via `MasterRenderCoordinator`,
+    /// publishes the rendered preview and summary, then saves the encoded
+    /// HEIC/JPEG + custom EXIF (`"pipeline": "Optical23+FilmV2"`) through PhotoKit.
+    /// Falls back to the Stage 4 Film-only path when the master pipeline is unavailable.
+    private func renderAndSaveMaster(payload: CapturedFramePayload) async {
+        guard
+            let stock = selectedFilmStockProfile,
+            let lens = selectedLens,
+            let coordinator = MasterRenderCoordinator.shared
+        else {
+            await renderAndSaveFilmV2(payload: payload)
+            return
+        }
+        let request = RenderRequest(
+            mode: .cinemaFull,
+            stock: stock,
+            lens: lens,
+            aperture: controlState.aperture,
+            manualFocalLengthMM: controlState.isFocalLengthManual ? controlState.targetFocalLength35mm : nil,
+            manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
+            focusTapX: nil,
+            focusTapY: nil,
+            overrides: filmTimingOverrides(),
+            qualityTier: .fullCinemaExport,
+            applyGlare: true,
+            applyDistortion: true
+        )
+        let result: MasterRenderResult
+        do {
+            result = try await coordinator.render(payload: payload, request: request)
+        } catch {
+            await renderAndSaveFilmV2(payload: payload)
+            return
+        }
+        lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
+        lastThumbnailData = result.encodedData ?? payload.heifData
+        guard let encodedData = result.encodedData else {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice("Optical + film render finished, but export encoding failed.")
+            return
+        }
+        do {
+            try await photoSaver.save(encodedData: encodedData)
+            lastCapture?.photoSaveStatus = .saved
+        } catch let error as PhotoKitSaveError {
+            switch error {
+            case .permissionDenied:
+                lastCapture?.photoSaveStatus = .permissionDenied
+                showPhotoSaveNotice("Photos access denied · render kept in CineGlass.")
+            case .encodingFailed, .saveFailed:
+                lastCapture?.photoSaveStatus = .failed
+                showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
+            }
+        } catch {
+            lastCapture?.photoSaveStatus = .failed
+            showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
+        }
     }
 
     /// Runs the 15-step Film V2 Metal pipeline off-MainActor, publishes the rendered preview and

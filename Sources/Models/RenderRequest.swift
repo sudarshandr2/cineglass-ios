@@ -1,0 +1,124 @@
+import Foundation
+
+/// Optical rendering tier (PLAN.md §4.1).
+///
+/// * `.interactivePreview` — 1024 px long edge, cached depth map, 64 background /
+///   48 foreground PSF samples, skips Richardson-Lucy iterations (~80–150 ms target).
+/// * `.fullCinemaExport` — full resolution up to 12 MP, 448/384 gather samples
+///   (stepped down by `MemoryBudgetMonitor` under memory pressure), full RL.
+enum RenderQualityTier: String, Sendable, Codable, Equatable {
+    case interactivePreview
+    case fullCinemaExport
+
+    /// Stage 15 background PSF gather sample count (interactive tier).
+    var interactiveBackgroundSamples: Int { 64 }
+    /// Stage 19 foreground PSF gather sample count (interactive tier).
+    var interactiveForegroundSamples: Int { 48 }
+    /// Stage 15 background PSF gather sample count (full export; scaled by memory tier).
+    var fullBackgroundSamples: Int { 448 }
+    /// Stage 19 foreground PSF gather sample count (full export; scaled by memory tier).
+    var fullForegroundSamples: Int { 384 }
+
+    var backgroundGatherSamples: Int {
+        self == .interactivePreview ? interactiveBackgroundSamples : fullBackgroundSamples
+    }
+
+    var foregroundGatherSamples: Int {
+        self == .interactivePreview ? interactiveForegroundSamples : fullForegroundSamples
+    }
+
+    /// Stage 16/20 Richardson-Lucy iteration count (0 = cleanly skipped).
+    var rlIterations: Int {
+        self == .interactivePreview ? 0 : 4
+    }
+
+    /// Long-edge working resolution limit (`nil` = native resolution).
+    var maxLongEdge: Int? {
+        self == .interactivePreview ? 1024 : nil
+    }
+
+    var isInteractive: Bool {
+        self == .interactivePreview
+    }
+
+    /// Numeric quality tier carried into `GatherUniforms.options.x`.
+    var gatherQualityIndex: Int {
+        self == .interactivePreview ? 0 : 2
+    }
+}
+
+/// Radiometric execution mode of `MasterRenderCoordinator` (PLAN.md §4.1).
+enum PipelineMode: String, Sendable, Codable, Equatable {
+    /// Film V2 Steps 1–5 → Optical Stages 1–23 → Film V2 Steps 6–15 (default).
+    case cinemaFull
+    /// Linear demosaic → Optical Stages 1–23 → sRGB export.
+    case opticalOnly
+    /// Existing Stage 4 Film V2 path (all 15 steps, no optical engine).
+    case filmOnly
+
+    /// Value embedded in the PhotoKit EXIF `UserComment` JSON `"pipeline"` field.
+    var pipelineTag: String {
+        switch self {
+        case .cinemaFull: "Optical23+FilmV2"
+        case .opticalOnly: "Optical23"
+        case .filmOnly: "FilmV2"
+        }
+    }
+}
+
+/// Complete immutable render request consumed by `MasterRenderCoordinator`.
+struct RenderRequest: Sendable, Equatable {
+    let mode: PipelineMode
+    let stock: FilmStockProfile
+    let lens: LensProfile
+    /// Physical f-number (`nil` = lens open stop).
+    let aperture: Double?
+    /// Manual 35mm-equivalent focal length override.
+    let manualFocalLengthMM: Double?
+    /// Manual metric focus distance override (meters).
+    let manualFocusDistanceMeters: Double?
+    /// Tap-to-focus pixel coordinate (`nil` = frame center).
+    let focusTapX: Int?
+    let focusTapY: Int?
+    let overrides: LabTimingOverrides
+    let qualityTier: RenderQualityTier
+    let applyGlare: Bool
+    let applyDistortion: Bool
+    let maxCoCPx: Double?
+    let backgroundSamplesOverride: Int?
+    let foregroundSamplesOverride: Int?
+
+    init(
+        mode: PipelineMode = .cinemaFull,
+        stock: FilmStockProfile,
+        lens: LensProfile,
+        aperture: Double? = nil,
+        manualFocalLengthMM: Double? = nil,
+        manualFocusDistanceMeters: Double? = nil,
+        focusTapX: Int? = nil,
+        focusTapY: Int? = nil,
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        qualityTier: RenderQualityTier = .fullCinemaExport,
+        applyGlare: Bool = true,
+        applyDistortion: Bool = true,
+        maxCoCPx: Double? = nil,
+        backgroundSamplesOverride: Int? = nil,
+        foregroundSamplesOverride: Int? = nil
+    ) {
+        self.mode = mode
+        self.stock = stock
+        self.lens = lens
+        self.aperture = aperture
+        self.manualFocalLengthMM = manualFocalLengthMM
+        self.manualFocusDistanceMeters = manualFocusDistanceMeters
+        self.focusTapX = focusTapX
+        self.focusTapY = focusTapY
+        self.overrides = overrides
+        self.qualityTier = qualityTier
+        self.applyGlare = applyGlare
+        self.applyDistortion = applyDistortion
+        self.maxCoCPx = maxCoCPx
+        self.backgroundSamplesOverride = backgroundSamplesOverride
+        self.foregroundSamplesOverride = foregroundSamplesOverride
+    }
+}

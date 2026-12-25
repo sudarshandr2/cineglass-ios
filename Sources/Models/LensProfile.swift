@@ -27,6 +27,169 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
         let astigmatismRatio: Double
     }
 
+    /// Dual-sign chromatic PSF shape tuning block decoded directly from the Stage 3
+    /// calibrated `psfShape` JSON blocks (defaults mirror `render_psf_chart.py`).
+    struct PSFShapeParameters: Sendable, Codable, Hashable {
+        var front: PSFShapeSign
+        var rear: PSFShapeSign
+
+        init(front: PSFShapeSign = PSFShapeSign(), rear: PSFShapeSign = PSFShapeSign.rearDefault) {
+            self.front = front
+            self.rear = rear
+        }
+
+        /// Optional global overrides accepted at the top of `psfShape` and applied to both signs
+        /// when the individual sign block omits them (mirrors `_sign_shape()` in Python).
+        private enum CodingKeys: String, CodingKey {
+            case front
+            case rear
+            case glowSigma
+            case glowDownshift
+            case edgeSoftness
+            case baffleScale
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            var frontDefaults = PSFShapeSign()
+            var rearDefaults = PSFShapeSign.rearDefault
+            if let value = try container.decodeIfPresent(Double.self, forKey: .glowSigma) {
+                frontDefaults.glowSigma = value
+                rearDefaults.glowSigma = value
+            }
+            if let value = try container.decodeIfPresent(Double.self, forKey: .glowDownshift) {
+                frontDefaults.glowDownshift = value
+                rearDefaults.glowDownshift = value
+            }
+            if let value = try container.decodeIfPresent(Double.self, forKey: .edgeSoftness) {
+                frontDefaults.edgeSoftness = value
+                rearDefaults.edgeSoftness = value
+            }
+            if let value = try container.decodeIfPresent(Double.self, forKey: .baffleScale) {
+                frontDefaults.baffleScale = value
+                rearDefaults.baffleScale = value
+            }
+            let frontContainer = try container.nestedContainer(
+                keyedBy: PSFShapeSign.CodingKeys.self,
+                forKey: .front
+            )
+            front = try PSFShapeSign(from: frontContainer, defaults: frontDefaults)
+            let rearContainer = try container.nestedContainer(
+                keyedBy: PSFShapeSign.CodingKeys.self,
+                forKey: .rear
+            )
+            rear = try PSFShapeSign(from: rearContainer, defaults: rearDefaults)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(front, forKey: .front)
+            try container.encode(rear, forKey: .rear)
+        }
+    }
+
+    /// One defocus sign's calibrated pupil/baffle/aberration shape parameters.
+    struct PSFShapeSign: Sendable, Codable, Hashable {
+        var shiftGain: Double = 0.66
+        var clipAngleDeg: Double = 90.0
+        var fieldPower: Double = 1.5
+        var irisElongation: Double = 0.0
+        var baffleScale: Double = 1.11
+        var baffleAspect: Double = 1.0
+        var baffleRoundness: Double = 2.0
+        var baffleFacets: Int = 0
+        var crescentCarve: Double = 0.0
+        var crescentOffset: Double = 0.90
+        var crescentOffsetV: Double = 0.0
+        var crescentRadius: Double = 0.65
+        var crescentStartField: Double = 0.0
+        var crescentEndField: Double = 0.0
+        var sphericalGain: Double = 0.0
+        var comaGain: Double = 0.0
+        var comaStartField: Double = 0.3
+        var comaEndField: Double = 1.0
+        var glowStrength: Double = 0.0
+        var glowStartField: Double = 0.5
+        var glowPeakField: Double = 1.0
+        var glowEndField: Double = 1.0
+        var glowSigma: Double = 0.28
+        var glowDownshift: Double = 0.30
+        var rimBias: Double = 0.0
+        var gradU: Double = 0.0
+        var gradV: Double = 0.0
+        var edgeSoftness: Double = 0.028
+        var locaGain: Double = 1.0
+        var locaScaleRGB: [Double] = [0.50, 0.0, 1.00]
+        var chromaShiftU: [Double] = [0.0, 0.0, 0.0]
+        var chromaShiftV: [Double] = [0.0, 0.0, 0.0]
+
+        enum CodingKeys: String, CodingKey {
+            case shiftGain, clipAngleDeg, fieldPower, irisElongation
+            case baffleScale, baffleAspect, baffleRoundness, baffleFacets
+            case crescentCarve, crescentOffset, crescentOffsetV, crescentRadius
+            case crescentStartField, crescentEndField
+            case sphericalGain, comaGain, comaStartField, comaEndField
+            case glowStrength, glowStartField, glowPeakField, glowEndField
+            case glowSigma, glowDownshift
+            case rimBias, gradU, gradV, edgeSoftness, locaGain
+            case locaScaleRGB, chromaShiftU, chromaShiftV
+        }
+
+        init() {}
+
+        static var rearDefault: PSFShapeSign {
+            var value = PSFShapeSign()
+            value.locaScaleRGB = [-0.05, 0.50, -0.40]
+            return value
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            try self.init(from: container, defaults: PSFShapeSign())
+        }
+
+        init(
+            from container: KeyedDecodingContainer<CodingKeys>,
+            defaults: PSFShapeSign
+        ) throws {
+            shiftGain = try container.decodeIfPresent(Double.self, forKey: .shiftGain) ?? defaults.shiftGain
+            clipAngleDeg = try container.decodeIfPresent(Double.self, forKey: .clipAngleDeg) ?? defaults.clipAngleDeg
+            fieldPower = try container.decodeIfPresent(Double.self, forKey: .fieldPower) ?? defaults.fieldPower
+            irisElongation = try container.decodeIfPresent(Double.self, forKey: .irisElongation) ?? defaults.irisElongation
+            baffleScale = try container.decodeIfPresent(Double.self, forKey: .baffleScale) ?? defaults.baffleScale
+            baffleAspect = try container.decodeIfPresent(Double.self, forKey: .baffleAspect) ?? defaults.baffleAspect
+            baffleRoundness = try container.decodeIfPresent(Double.self, forKey: .baffleRoundness) ?? defaults.baffleRoundness
+            baffleFacets = try container.decodeIfPresent(Int.self, forKey: .baffleFacets) ?? defaults.baffleFacets
+            crescentCarve = try container.decodeIfPresent(Double.self, forKey: .crescentCarve) ?? defaults.crescentCarve
+            crescentOffset = try container.decodeIfPresent(Double.self, forKey: .crescentOffset) ?? defaults.crescentOffset
+            crescentOffsetV = try container.decodeIfPresent(Double.self, forKey: .crescentOffsetV) ?? defaults.crescentOffsetV
+            crescentRadius = try container.decodeIfPresent(Double.self, forKey: .crescentRadius) ?? defaults.crescentRadius
+            crescentStartField = try container.decodeIfPresent(Double.self, forKey: .crescentStartField) ?? defaults.crescentStartField
+            crescentEndField = try container.decodeIfPresent(Double.self, forKey: .crescentEndField) ?? defaults.crescentEndField
+            sphericalGain = try container.decodeIfPresent(Double.self, forKey: .sphericalGain) ?? defaults.sphericalGain
+            comaGain = try container.decodeIfPresent(Double.self, forKey: .comaGain) ?? defaults.comaGain
+            comaStartField = try container.decodeIfPresent(Double.self, forKey: .comaStartField) ?? defaults.comaStartField
+            comaEndField = try container.decodeIfPresent(Double.self, forKey: .comaEndField) ?? defaults.comaEndField
+            glowStrength = try container.decodeIfPresent(Double.self, forKey: .glowStrength) ?? defaults.glowStrength
+            glowStartField = try container.decodeIfPresent(Double.self, forKey: .glowStartField) ?? defaults.glowStartField
+            glowPeakField = try container.decodeIfPresent(Double.self, forKey: .glowPeakField) ?? defaults.glowPeakField
+            glowEndField = try container.decodeIfPresent(Double.self, forKey: .glowEndField) ?? defaults.glowEndField
+            glowSigma = try container.decodeIfPresent(Double.self, forKey: .glowSigma) ?? defaults.glowSigma
+            glowDownshift = try container.decodeIfPresent(Double.self, forKey: .glowDownshift) ?? defaults.glowDownshift
+            rimBias = try container.decodeIfPresent(Double.self, forKey: .rimBias) ?? defaults.rimBias
+            gradU = try container.decodeIfPresent(Double.self, forKey: .gradU) ?? defaults.gradU
+            gradV = try container.decodeIfPresent(Double.self, forKey: .gradV) ?? defaults.gradV
+            edgeSoftness = try container.decodeIfPresent(Double.self, forKey: .edgeSoftness) ?? defaults.edgeSoftness
+            locaGain = try container.decodeIfPresent(Double.self, forKey: .locaGain) ?? defaults.locaGain
+            let loca = try container.decodeIfPresent([Double].self, forKey: .locaScaleRGB) ?? defaults.locaScaleRGB
+            locaScaleRGB = loca.count == 3 ? loca : defaults.locaScaleRGB
+            let shiftU = try container.decodeIfPresent([Double].self, forKey: .chromaShiftU) ?? defaults.chromaShiftU
+            chromaShiftU = shiftU.count == 3 ? shiftU : defaults.chromaShiftU
+            let shiftV = try container.decodeIfPresent([Double].self, forKey: .chromaShiftV) ?? defaults.chromaShiftV
+            chromaShiftV = shiftV.count == 3 ? shiftV : defaults.chromaShiftV
+        }
+    }
+
     /// Lens finishing parameters consumed by Stages 21–23.
     ///
     /// Distortion follows Brown-Conrady radial mapping `r' = r * (1 + k1·r² + k2·r⁴)`,
@@ -61,6 +224,9 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
     let aspectRatioGuide: String
     let bladeCount: Int
     let opticalPSF: OpticalPSF
+    /// Stage 3 calibrated dual-sign pupil/baffle/aberration shape parameters (optional for
+    /// backward compatibility with earlier profile JSONs and legacy memberwise construction).
+    var psfShape: PSFShapeParameters? = nil
     let finishing: Finishing
 
     /// Compact barrel marking for the lens dial: the engraving without its `mm` focal token

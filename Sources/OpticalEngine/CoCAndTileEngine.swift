@@ -1,0 +1,733 @@
+import Foundation
+import Metal
+
+/// Errors raised by the Stage 6/8/9 Metal CoC & tile-bounds engine.
+enum CoCAndTileError: Error, LocalizedError, Sendable, Equatable {
+    case metalUnavailable
+    case libraryUnavailable
+    case commandQueueUnavailable
+    case functionMissing(String)
+    case pipelineCreationFailed(String)
+    case textureAllocationFailed
+    case bufferAllocationFailed
+    case encoderUnavailable
+    case commandBufferFailed(String)
+    case invalidInput(String)
+    case noValidDepthAtTap
+    case invalidFocusDistance
+
+    var errorDescription: String? {
+        switch self {
+        case .metalUnavailable: "Metal is unavailable on this device."
+        case .libraryUnavailable: "The default Metal shader library could not be loaded."
+        case .commandQueueUnavailable: "Metal could not create a command queue."
+        case .functionMissing(let name): "Metal shader function '\(name)' was not found in default.metallib."
+        case .pipelineCreationFailed(let detail): "CoC compute pipeline creation failed: \(detail)"
+        case .textureAllocationFailed: "Metal could not allocate a CoC texture."
+        case .bufferAllocationFailed: "Metal could not allocate a CoC buffer."
+        case .encoderUnavailable: "Metal could not create a compute command encoder."
+        case .commandBufferFailed(let detail): "CoC command buffer failed: \(detail)"
+        case .invalidInput(let detail): "Invalid CoC input: \(detail)"
+        case .noValidDepthAtTap: "No valid metric depth samples exist around the focus tap."
+        case .invalidFocusDistance: "Focus distance must exceed the equivalent focal length."
+        }
+    }
+}
+
+/// Request parameters for Stages 6, 8 & 9.
+struct CoCRequest: Sendable, Equatable {
+    let lens: LensProfile
+    /// Active physical f-number (`nil` = lens open stop).
+    let aperture: Double?
+    /// Tap-to-focus pixel coordinate (defaults to frame center when omitted).
+    let focusTapX: Int?
+    let focusTapY: Int?
+    /// Direct manual focus distance override in meters (bypasses Stage 6 median).
+    let manualFocusDistanceMeters: Double?
+    /// Optional manual focal length override in 35mm-equivalent mm.
+    let manualFocalLengthMM: Double?
+    /// Optional CoC clamp limit in pixels.
+    let maxCoCPx: Double?
+    /// Stage 9 tile size (16 px).
+    let tileSize: Int
+
+    init(
+        lens: LensProfile,
+        aperture: Double? = nil,
+        focusTapX: Int? = nil,
+        focusTapY: Int? = nil,
+        manualFocusDistanceMeters: Double? = nil,
+        manualFocalLengthMM: Double? = nil,
+        maxCoCPx: Double? = nil,
+        tileSize: Int = 16
+    ) {
+        self.lens = lens
+        self.aperture = aperture
+        self.focusTapX = focusTapX
+        self.focusTapY = focusTapY
+        self.manualFocusDistanceMeters = manualFocusDistanceMeters
+        self.manualFocalLengthMM = manualFocalLengthMM
+        self.maxCoCPx = maxCoCPx
+        self.tileSize = tileSize
+    }
+}
+
+/// Immutable output bundle from Stages 6, 8 & 9.
+struct CoCRenderResult: @unchecked Sendable {
+    let width: Int
+    let height: Int
+    let tileSize: Int
+    let tileCols: Int
+    let tileRows: Int
+    /// Stage 6 metric focus plane in meters (median or manual override).
+    let focusDistanceMeters: Double
+    let usedManualFocus: Bool
+    let focusSampleCount: Int
+    /// Stage 8 guide normalisation scale (70th percentile luma, or histogram estimate).
+    let guideScale: Float
+    let equivalentFocalLengthMM: Double
+    let equivalentAperture: Double
+    let maxCoCPx: Double
+    /// Stage 8 refined inverse-depth map (`r32Float`, `1/m`).
+    let inverseDepthRefinedTexture: MTLTexture
+    /// Stage 8 clamped signed CoC map (`r32Float`, pixels; negative = foreground).
+    let cocPxTexture: MTLTexture
+    /// Stage 9 raw per-tile bounds.
+    let rawTileBounds: [TileBoundsRecord]
+    /// Stage 9 neighbor-dilated per-tile bounds.
+    let dilatedTileBounds: [TileBoundsRecord]
+
+    /// Refined inverse-depth pixels (row-major `1/m`).
+    func inverseDepthValues() -> [Float] {
+        CoCAndTileEngine.readR32Float(from: inverseDepthRefinedTexture) ?? []
+    }
+
+    /// Signed CoC pixels (row-major; negative foreground, positive background).
+    func cocPxValues() -> [Float] {
+        CoCAndTileEngine.readR32Float(from: cocPxTexture) ?? []
+    }
+}
+
+/// Kernel names in `CoCAndTileBounds.metal`.
+enum CoCKernelName {
+    static let focusMedian = "focusMedianKernel"
+    static let lumaHistogram = "cocLumaHistogramKernel"
+    static let guidedBilateral = "cocGuidedBilateralKernel"
+    static let signed = "cocSignedKernel"
+    static let tileBounds = "cocTileBoundsKernel"
+    static let tileDilate = "cocTileDilateKernel"
+
+    static let all: [String] = [
+        focusMedian, lumaHistogram, guidedBilateral, signed, tileBounds, tileDilate
+    ]
+}
+
+/// Non-`MainActor` Metal actor implementing Optical Stages 6, 8 & 9.
+actor CoCAndTileEngine {
+    static let shared: CoCAndTileEngine? = try? CoCAndTileEngine()
+    static let histogramBins = 2048
+    static let lumaHistogramMax = 16.0
+    static let bilateralSigmaS = 2.0 / 1.5
+    static let bilateralSigmaR = 0.22
+    static let bilateralEps = 1e-4
+
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipelines: [String: MTLComputePipelineState]
+
+    init() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw CoCAndTileError.metalUnavailable
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw CoCAndTileError.commandQueueUnavailable
+        }
+        let library: MTLLibrary
+        if let defaultLibrary = device.makeDefaultLibrary() {
+            library = defaultLibrary
+        } else if let bundleLibrary = try? device.makeDefaultLibrary(bundle: .main) {
+            library = bundleLibrary
+        } else {
+            throw CoCAndTileError.libraryUnavailable
+        }
+        var compiled: [String: MTLComputePipelineState] = [:]
+        for name in CoCKernelName.all {
+            guard let function = library.makeFunction(name: name) else {
+                throw CoCAndTileError.functionMissing(name)
+            }
+            do {
+                compiled[name] = try device.makeComputePipelineState(function: function)
+            } catch {
+                throw CoCAndTileError.pipelineCreationFailed("\(name): \(error.localizedDescription)")
+            }
+        }
+        self.device = device
+        self.commandQueue = queue
+        self.pipelines = compiled
+    }
+
+    // MARK: Public processing
+
+    /// Convenience path from raw `[Float]` RGB linear pixels + depth-meter pixels.
+    func process(
+        rgbLinear: [Float],
+        depthMeters: [Float],
+        width: Int,
+        height: Int,
+        request: CoCRequest
+    ) async throws -> CoCRenderResult {
+        let rgbTexture = try Self.makeRGBATexture(rgb: rgbLinear, width: width, height: height)
+        let depthTexture = try Self.makeDepthTexture(depth: depthMeters, width: width, height: height)
+        return try await process(
+            rgbLinearTexture: rgbTexture,
+            fusedDepthMetersTexture: depthTexture,
+            request: request
+        )
+    }
+
+    /// Runs Stage 6 focus median, Stage 8 guided bilateral + signed CoC, and Stage 9 tile bounds.
+    func process(
+        rgbLinearTexture: MTLTexture,
+        fusedDepthMetersTexture: MTLTexture,
+        request: CoCRequest
+    ) async throws -> CoCRenderResult {
+        let width = rgbLinearTexture.width
+        let height = rgbLinearTexture.height
+        guard width > 0, height > 0 else {
+            throw CoCAndTileError.invalidInput("Textures have zero dimensions.")
+        }
+        guard fusedDepthMetersTexture.width == width, fusedDepthMetersTexture.height == height else {
+            throw CoCAndTileError.invalidInput("Depth texture dimensions must match RGB texture.")
+        }
+        let lens = request.lens
+        let tileSize = max(request.tileSize, 1)
+        let tileCols = max((width + tileSize - 1) / tileSize, 1)
+        let tileRows = max((height + tileSize - 1) / tileSize, 1)
+        let tileCount = tileCols * tileRows
+
+        let focalMM = request.manualFocalLengthMM ?? lens.equivalentFocalLength35mm
+        guard focalMM.isFinite, focalMM > 0 else {
+            throw CoCAndTileError.invalidInput("Equivalent focal length must be positive.")
+        }
+        let equivalentAperture: Double
+        let apertureFactor: Double
+        do {
+            equivalentAperture = try SignedCoCMath.equivalentAperture(
+                lens: lens,
+                aperture: request.aperture
+            )
+            apertureFactor = try SignedCoCMath.apertureFactor(
+                lens: lens,
+                aperture: request.aperture
+            )
+        } catch {
+            throw CoCAndTileError.invalidInput("Invalid aperture for lens \(lens.id).")
+        }
+        let physicalAperture = request.aperture ?? lens.physicalMinAperture
+        let maxCoCPx = max(
+            request.maxCoCPx ?? max(32.0, min(Double(width) * 0.12, 256.0)),
+            1.0
+        )
+        let tapX = request.focusTapX ?? (width / 2)
+        let tapY = request.focusTapY ?? (height / 2)
+        let searchRadiusTiles = max(
+            1,
+            Int(ceil((maxCoCPx * 0.5) / Double(tileSize)))
+        )
+
+        func makeUniforms(
+            focusMeters: Double,
+            guideScale: Float,
+            manualFlag: Float
+        ) -> CoCUniforms {
+            CoCUniforms(
+                image: SIMD4<UInt32>(
+                    UInt32(width),
+                    UInt32(height),
+                    UInt32(tileSize),
+                    0
+                ),
+                tap: SIMD4<UInt32>(
+                    UInt32(max(tapX, 0)),
+                    UInt32(max(tapY, 0)),
+                    UInt32(tileCols),
+                    UInt32(tileRows)
+                ),
+                focus: SIMD4<Float>(
+                    Float(focusMeters),
+                    Float(maxCoCPx),
+                    guideScale,
+                    manualFlag
+                ),
+                lens: SIMD4<Float>(
+                    Float(focalMM),
+                    Float(equivalentAperture),
+                    Float(physicalAperture),
+                    Float(apertureFactor)
+                ),
+                options: SIMD4<Float>(
+                    Float(Self.bilateralSigmaS),
+                    Float(Self.bilateralSigmaR),
+                    Float(Self.bilateralEps),
+                    0
+                ),
+                extra: SIMD4<UInt32>(
+                    UInt32(searchRadiusTiles),
+                    UInt32(Self.histogramBins),
+                    0,
+                    0
+                )
+            )
+        }
+
+        // --- Stage 6: focus plane selection ------------------------------------
+        let focusDistanceMeters: Double
+        let usedManualFocus: Bool
+        let focusSampleCount: Int
+        if let manual = request.manualFocusDistanceMeters {
+            guard manual.isFinite, manual > 0 else {
+                throw CoCAndTileError.invalidFocusDistance
+            }
+            focusDistanceMeters = manual
+            usedManualFocus = true
+            focusSampleCount = 0
+        } else {
+            let focusBuffer = try makeBuffer(length: MemoryLayout<FocusResult>.stride)
+            let uniforms = makeUniforms(focusMeters: 1.0, guideScale: 1.0, manualFlag: 0.0)
+            let commandBuffer = try makeCommandBuffer()
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+                throw CoCAndTileError.encoderUnavailable
+            }
+            encoder.setComputePipelineState(try pipelineState(CoCKernelName.focusMedian))
+            encoder.setTexture(fusedDepthMetersTexture, index: 0)
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setBuffer(focusBuffer, offset: 0, index: 1)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+            )
+            encoder.endEncoding()
+            try await commitAndWait(commandBuffer)
+            let result: FocusResult = focusBuffer.contents()
+                .assumingMemoryBound(to: FocusResult.self)
+                .pointee
+            let medianDepth = Double(result.focus.x)
+            guard medianDepth.isFinite, medianDepth > 0, result.focus.y > 0 else {
+                throw CoCAndTileError.noValidDepthAtTap
+            }
+            focusDistanceMeters = medianDepth
+            usedManualFocus = false
+            focusSampleCount = Int(result.focus.y)
+        }
+        guard focusDistanceMeters * 1000.0 > focalMM + 1e-6 else {
+            throw CoCAndTileError.invalidFocusDistance
+        }
+
+        // --- Stage 8a: luma + histogram (70th percentile guide scale) ----------
+        let pixelCount = width * height
+        let lumaBuffer = try makeBuffer(length: pixelCount * MemoryLayout<Float>.stride)
+        let histogramBuffer = try makeEmptyBuffer(
+            length: Self.histogramBins * MemoryLayout<UInt32>.stride
+        )
+        let clearBuffer = try makeCommandBuffer()
+        guard let blit = clearBuffer.makeBlitCommandEncoder() else {
+            throw CoCAndTileError.encoderUnavailable
+        }
+        blit.fill(buffer: histogramBuffer, range: 0..<histogramBuffer.length, value: 0)
+        blit.endEncoding()
+        try await commitAndWait(clearBuffer)
+
+        let initialUniforms = makeUniforms(
+            focusMeters: focusDistanceMeters,
+            guideScale: 1.0,
+            manualFlag: usedManualFocus ? 1.0 : 0.0
+        )
+        let lumaCommandBuffer = try makeCommandBuffer()
+        try encode2D(
+            lumaCommandBuffer,
+            kernel: CoCKernelName.lumaHistogram,
+            width: width,
+            height: height
+        ) { encoder in
+            encoder.setTexture(rgbLinearTexture, index: 0)
+            bindUniform(initialUniforms, to: encoder, index: 0)
+            encoder.setBuffer(lumaBuffer, offset: 0, index: 1)
+            encoder.setBuffer(histogramBuffer, offset: 0, index: 2)
+        }
+        try await commitAndWait(lumaCommandBuffer)
+        let histogram = Self.readUInt32Buffer(histogramBuffer, count: Self.histogramBins)
+        let guideScale = Self.guideScaleFromHistogram(
+            histogram,
+            percentile: 0.70,
+            maxValue: Self.lumaHistogramMax
+        )
+        let uniforms = makeUniforms(
+            focusMeters: focusDistanceMeters,
+            guideScale: guideScale,
+            manualFlag: usedManualFocus ? 1.0 : 0.0
+        )
+
+        // --- Stage 8b/c: guided bilateral inverse depth -> signed CoC ----------
+        let invRefinedTexture = try makePixelTexture(
+            width: width,
+            height: height,
+            pixelFormat: .r32Float
+        )
+        let cocTexture = try makePixelTexture(
+            width: width,
+            height: height,
+            pixelFormat: .r32Float
+        )
+        let bilateralCommandBuffer = try makeCommandBuffer()
+        try encode2D(
+            bilateralCommandBuffer,
+            kernel: CoCKernelName.guidedBilateral,
+            width: width,
+            height: height
+        ) { encoder in
+            encoder.setTexture(fusedDepthMetersTexture, index: 0)
+            encoder.setBuffer(lumaBuffer, offset: 0, index: 0)
+            bindUniform(uniforms, to: encoder, index: 1)
+            encoder.setTexture(invRefinedTexture, index: 1)
+        }
+        try encode2D(
+            bilateralCommandBuffer,
+            kernel: CoCKernelName.signed,
+            width: width,
+            height: height
+        ) { encoder in
+            encoder.setTexture(invRefinedTexture, index: 0)
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setTexture(cocTexture, index: 1)
+        }
+        try await commitAndWait(bilateralCommandBuffer)
+
+        // --- Stage 9a: per-16x16 tile bounds -----------------------------------
+        let rawBoundsBuffer = try makeEmptyBuffer(
+            length: tileCount * MemoryLayout<TileBoundsRecord>.stride
+        )
+        let boundsCommandBuffer = try makeCommandBuffer()
+        try encodeTileKernel(
+            boundsCommandBuffer,
+            kernel: CoCKernelName.tileBounds,
+            tileCols: tileCols,
+            tileRows: tileRows
+        ) { encoder in
+            encoder.setTexture(cocTexture, index: 0)
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setBuffer(rawBoundsBuffer, offset: 0, index: 1)
+        }
+        try await commitAndWait(boundsCommandBuffer)
+
+        // --- Stage 9b: parallel neighbor dilation by ceil(maxRadius / 16) ------
+        let dilatedBoundsBuffer = try makeEmptyBuffer(
+            length: tileCount * MemoryLayout<TileBoundsRecord>.stride
+        )
+        let dilateCommandBuffer = try makeCommandBuffer()
+        try encodeTileKernel(
+            dilateCommandBuffer,
+            kernel: CoCKernelName.tileDilate,
+            tileCols: tileCols,
+            tileRows: tileRows
+        ) { encoder in
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setBuffer(rawBoundsBuffer, offset: 0, index: 1)
+            encoder.setBuffer(dilatedBoundsBuffer, offset: 0, index: 2)
+        }
+        try await commitAndWait(dilateCommandBuffer)
+
+        let rawBounds = Self.readTileBounds(rawBoundsBuffer, count: tileCount)
+        let dilatedBounds = Self.readTileBounds(dilatedBoundsBuffer, count: tileCount)
+        return CoCRenderResult(
+            width: width,
+            height: height,
+            tileSize: tileSize,
+            tileCols: tileCols,
+            tileRows: tileRows,
+            focusDistanceMeters: focusDistanceMeters,
+            usedManualFocus: usedManualFocus,
+            focusSampleCount: focusSampleCount,
+            guideScale: guideScale,
+            equivalentFocalLengthMM: focalMM,
+            equivalentAperture: equivalentAperture,
+            maxCoCPx: maxCoCPx,
+            inverseDepthRefinedTexture: invRefinedTexture,
+            cocPxTexture: cocTexture,
+            rawTileBounds: rawBounds,
+            dilatedTileBounds: dilatedBounds
+        )
+    }
+
+    // MARK: GPU encoding helpers
+
+    private func pipelineState(_ kernel: String) throws -> MTLComputePipelineState {
+        guard let state = pipelines[kernel] else {
+            throw CoCAndTileError.functionMissing(kernel)
+        }
+        return state
+    }
+
+    private func encode2D(
+        _ commandBuffer: MTLCommandBuffer,
+        kernel: String,
+        width: Int,
+        height: Int,
+        configure: (MTLComputeCommandEncoder) -> Void
+    ) throws {
+        let state = try pipelineState(kernel)
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw CoCAndTileError.encoderUnavailable
+        }
+        encoder.setComputePipelineState(state)
+        configure(encoder)
+        let groupWidth = 16
+        let groupHeight = 16
+        let groups = MTLSize(
+            width: max((width + groupWidth - 1) / groupWidth, 1),
+            height: max((height + groupHeight - 1) / groupHeight, 1),
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(
+            groups,
+            threadsPerThreadgroup: MTLSize(width: groupWidth, height: groupHeight, depth: 1)
+        )
+        encoder.endEncoding()
+    }
+
+    private func encodeTileKernel(
+        _ commandBuffer: MTLCommandBuffer,
+        kernel: String,
+        tileCols: Int,
+        tileRows: Int,
+        configure: (MTLComputeCommandEncoder) -> Void
+    ) throws {
+        let state = try pipelineState(kernel)
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw CoCAndTileError.encoderUnavailable
+        }
+        encoder.setComputePipelineState(state)
+        configure(encoder)
+        let groupWidth = 8
+        let groupHeight = 8
+        let groups = MTLSize(
+            width: max((tileCols + groupWidth - 1) / groupWidth, 1),
+            height: max((tileRows + groupHeight - 1) / groupHeight, 1),
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(
+            groups,
+            threadsPerThreadgroup: MTLSize(width: groupWidth, height: groupHeight, depth: 1)
+        )
+        encoder.endEncoding()
+    }
+
+    private func makePixelTexture(
+        width: Int,
+        height: Int,
+        pixelFormat: MTLPixelFormat
+    ) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw CoCAndTileError.textureAllocationFailed
+        }
+        return texture
+    }
+
+    private func makeBuffer(length: Int) throws -> MTLBuffer {
+        guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
+            throw CoCAndTileError.bufferAllocationFailed
+        }
+        return buffer
+    }
+
+    private func makeEmptyBuffer(length: Int) throws -> MTLBuffer {
+        try makeBuffer(length: length)
+    }
+
+    private func makeCommandBuffer() throws -> MTLCommandBuffer {
+        guard let buffer = commandQueue.makeCommandBuffer() else {
+            throw CoCAndTileError.commandBufferFailed("Unable to allocate a command buffer.")
+        }
+        return buffer
+    }
+
+    private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            commandBuffer.addCompletedHandler { _ in
+                continuation.resume()
+            }
+            commandBuffer.commit()
+        }
+        if commandBuffer.status != .completed {
+            throw CoCAndTileError.commandBufferFailed(
+                commandBuffer.error?.localizedDescription ?? "GPU command buffer did not complete."
+            )
+        }
+    }
+
+    // MARK: Pure helpers (nonisolated, unit-testable)
+
+    /// Estimates the 70th percentile guide scale from the 2048-bin luma histogram.
+    nonisolated static func guideScaleFromHistogram(
+        _ counts: [UInt32],
+        percentile: Double,
+        maxValue: Double
+    ) -> Float {
+        guard !counts.isEmpty, maxValue > 0 else { return 1.0 }
+        let total = counts.reduce(UInt64(0)) { $0 + UInt64($1) }
+        guard total > 0 else { return 1.0 }
+        let target = min(max(percentile, 0.0), 1.0) * Double(total)
+        var cumulative = 0.0
+        var chosenBin = counts.count - 1
+        for (bin, count) in counts.enumerated() {
+            cumulative += Double(count)
+            if cumulative >= target {
+                chosenBin = bin
+                break
+            }
+        }
+        let binCount = Double(counts.count)
+        let value = (Double(chosenBin) + 0.5) * maxValue / binCount
+        return Float(max(value, 1e-3))
+    }
+
+    /// Reads an `r32Float` texture into row-major floats.
+    nonisolated static func readR32Float(from texture: MTLTexture) -> [Float]? {
+        guard texture.pixelFormat == .r32Float else { return nil }
+        let width = texture.width
+        let height = texture.height
+        var values = [Float](repeating: 0, count: width * height)
+        let region = MTLRegion(
+            origin: MTLOrigin(x: 0, y: 0, z: 0),
+            size: MTLSize(width: width, height: height, depth: 1)
+        )
+        let ok: Bool = values.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            texture.getBytes(
+                base,
+                bytesPerRow: width * MemoryLayout<Float>.stride,
+                from: region,
+                mipmapLevel: 0
+            )
+            return true
+        }
+        return ok ? values : nil
+    }
+
+    /// Creates a shared `rgba32Float` texture filled from row-major RGB floats.
+    nonisolated static func makeRGBATexture(
+        rgb: [Float],
+        width: Int,
+        height: Int
+    ) throws -> MTLTexture {
+        guard width > 0, height > 0 else {
+            throw CoCAndTileError.invalidInput("RGB texture dimensions must be positive.")
+        }
+        guard rgb.count == width * height * 3 else {
+            throw CoCAndTileError.invalidInput("RGB buffer must be width * height * 3.")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw CoCAndTileError.metalUnavailable
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw CoCAndTileError.textureAllocationFailed
+        }
+        var rgba = [Float](repeating: 0, count: width * height * 4)
+        for index in 0..<(width * height) {
+            rgba[index * 4] = rgb[index * 3]
+            rgba[index * 4 + 1] = rgb[index * 3 + 1]
+            rgba[index * 4 + 2] = rgb[index * 3 + 2]
+            rgba[index * 4 + 3] = 1.0
+        }
+        let region = MTLRegion(
+            origin: MTLOrigin(x: 0, y: 0, z: 0),
+            size: MTLSize(width: width, height: height, depth: 1)
+        )
+        rgba.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                texture.replace(
+                    region: region,
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * 4 * MemoryLayout<Float>.stride
+                )
+            }
+        }
+        return texture
+    }
+
+    /// Creates a shared `r32Float` depth texture from row-major metric depth (meters).
+    nonisolated static func makeDepthTexture(
+        depth: [Float],
+        width: Int,
+        height: Int
+    ) throws -> MTLTexture {
+        guard width > 0, height > 0 else {
+            throw CoCAndTileError.invalidInput("Depth texture dimensions must be positive.")
+        }
+        guard depth.count == width * height else {
+            throw CoCAndTileError.invalidInput("Depth buffer must be width * height.")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw CoCAndTileError.metalUnavailable
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw CoCAndTileError.textureAllocationFailed
+        }
+        let region = MTLRegion(
+            origin: MTLOrigin(x: 0, y: 0, z: 0),
+            size: MTLSize(width: width, height: height, depth: 1)
+        )
+        depth.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                texture.replace(
+                    region: region,
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * MemoryLayout<Float>.stride
+                )
+            }
+        }
+        return texture
+    }
+
+    private static func readUInt32Buffer(_ buffer: MTLBuffer, count: Int) -> [UInt32] {
+        let pointer = buffer.contents().assumingMemoryBound(to: UInt32.self)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+
+    private static func readTileBounds(_ buffer: MTLBuffer, count: Int) -> [TileBoundsRecord] {
+        let pointer = buffer.contents().assumingMemoryBound(to: TileBoundsRecord.self)
+        return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+}
+
+private func bindUniform<T>(_ value: T, to encoder: MTLComputeCommandEncoder, index: Int) {
+    var copy = value
+    withUnsafePointer(to: &copy) { pointer in
+        encoder.setBytes(UnsafeRawPointer(pointer), length: MemoryLayout<T>.stride, index: index)
+    }
+}

@@ -1,0 +1,433 @@
+import CoreGraphics
+import Foundation
+import Metal
+
+/// Errors raised by the Stage 6 master radiometric render coordinator.
+enum MasterRenderError: Error, LocalizedError, Sendable, Equatable {
+    case metalUnavailable
+    case invalidInput(String)
+    case renderingFailed(String)
+    case encodingFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .metalUnavailable: "Metal is unavailable on this device."
+        case .invalidInput(let detail): "Invalid render input: \(detail)"
+        case .renderingFailed(let detail): "Render failed: \(detail)"
+        case .encodingFailed: "CineGlass could not encode the rendered image."
+        }
+    }
+}
+
+/// Output bundle of one master render across any `PipelineMode`.
+struct MasterRenderResult: @unchecked Sendable {
+    let mode: PipelineMode
+    let width: Int
+    let height: Int
+    /// Display-encoded sRGB output (`rgba16Float`, values in `[0, 1]`).
+    let displayTexture: MTLTexture
+    /// Linear export texture (film linear export, or the finished optical linear frame).
+    let linearOutTexture: MTLTexture
+    let cgImage: CGImage
+    /// Encoded HEIC / JPEG bytes with CineGlass EXIF (when metadata was supplied).
+    let encodedData: Data?
+    let filmRender: FilmRenderOutput?
+    let optical: OpticalRenderResult?
+    let depthSource: DepthSource?
+    let opticalMilliseconds: Double
+    let filmMilliseconds: Double
+    let totalMilliseconds: Double
+    let pipelineTag: String
+}
+
+/// Non-`MainActor` actor implementing the master radiometric render pipeline:
+///
+/// * `.cinemaFull` (default): Film V2 Steps 1–5 (linear exposure) → Optical
+///   Stages 1–23 (scene-linear optics) → Film V2 Steps 6–15 (halation → export).
+/// * `.opticalOnly`: Linear demosaic → Optical Stages 1–23 → sRGB export.
+/// * `.filmOnly`: existing Stage 4 Film V2 path.
+actor MasterRenderCoordinator {
+    static let shared: MasterRenderCoordinator? = try? MasterRenderCoordinator()
+
+    private let device: MTLDevice
+    private let filmPipeline: FilmPipeline
+    private let opticalPipeline: OpticalPipeline
+
+    init(
+        filmPipeline: FilmPipeline? = nil,
+        opticalPipeline: OpticalPipeline? = nil,
+        depthEstimator: (any DepthEstimatorProtocol)? = nil
+    ) throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw MasterRenderError.metalUnavailable
+        }
+        self.device = device
+        if let filmPipeline {
+            self.filmPipeline = filmPipeline
+        } else {
+            do {
+                self.filmPipeline = try FilmPipeline()
+            } catch {
+                throw MasterRenderError.renderingFailed("FilmPipeline: \(error.localizedDescription)")
+            }
+        }
+        if let opticalPipeline {
+            self.opticalPipeline = opticalPipeline
+        } else {
+            do {
+                self.opticalPipeline = try OpticalPipeline(depthEstimator: depthEstimator)
+            } catch {
+                throw MasterRenderError.renderingFailed("OpticalPipeline: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Public entry points
+
+    /// Renders a captured frame through the requested pipeline mode.
+    func render(
+        payload: CapturedFramePayload,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
+    ) async throws -> MasterRenderResult {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let metalDevice = device
+        let inputTexture: MTLTexture
+        do {
+            inputTexture = try autoreleasepool {
+                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
+            }
+        } catch {
+            throw MasterRenderError.invalidInput(error.localizedDescription)
+        }
+        let demosaicMilliseconds = OpticalPipeline.milliseconds(from: start, to: clock.now)
+        var depthArchive: DepthMapArchive?
+        if let depthData = payload.depthMapData {
+            depthArchive = try? PropertyListDecoder().decode(DepthMapArchive.self, from: depthData)
+        }
+        return try await renderResolved(
+            inputTexture: inputTexture,
+            metadata: payload.metadata,
+            depthMap: nil,
+            depthArchive: depthArchive,
+            request: request,
+            progress: progress,
+            demosaicMilliseconds: demosaicMilliseconds
+        )
+    }
+
+    /// Renders a pre-demosaiced linear RGB frame (synthetic / test / Darkroom path).
+    func renderLinear(
+        linearRGB: [Float],
+        width: Int,
+        height: Int,
+        depthMap: MetricDepthMap? = nil,
+        metadata: CaptureMetadata? = nil,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
+    ) async throws -> MasterRenderResult {
+        guard width > 0, height > 0, linearRGB.count == width * height * 3 else {
+            throw MasterRenderError.invalidInput("Linear RGB buffer must be width * height * 3.")
+        }
+        let inputTexture = try Self.makeLinearTexture(rgb: linearRGB, width: width, height: height, device: device)
+        return try await renderResolved(
+            inputTexture: inputTexture,
+            metadata: metadata,
+            depthMap: depthMap,
+            depthArchive: nil,
+            request: request,
+            progress: progress,
+            demosaicMilliseconds: 0
+        )
+    }
+
+    // MARK: - Mode dispatch
+
+    private func renderResolved(
+        inputTexture: MTLTexture,
+        metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
+        depthArchive: DepthMapArchive?,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        demosaicMilliseconds: Double
+    ) async throws -> MasterRenderResult {
+        switch request.mode {
+        case .filmOnly:
+            return try await runFilmOnly(
+                inputTexture: inputTexture,
+                metadata: metadata,
+                request: request,
+                demosaicMilliseconds: demosaicMilliseconds
+            )
+        case .opticalOnly:
+            return try await runOpticalOnly(
+                inputTexture: inputTexture,
+                metadata: metadata,
+                depthMap: depthMap,
+                depthArchive: depthArchive,
+                request: request,
+                progress: progress,
+                demosaicMilliseconds: demosaicMilliseconds
+            )
+        case .cinemaFull:
+            return try await runCinemaFull(
+                inputTexture: inputTexture,
+                metadata: metadata,
+                depthMap: depthMap,
+                depthArchive: depthArchive,
+                request: request,
+                progress: progress,
+                demosaicMilliseconds: demosaicMilliseconds
+            )
+        }
+    }
+
+    private func runFilmOnly(
+        inputTexture: MTLTexture,
+        metadata: CaptureMetadata?,
+        request: RenderRequest,
+        demosaicMilliseconds: Double
+    ) async throws -> MasterRenderResult {
+        let film: FilmRenderOutput
+        do {
+            film = try await filmPipeline.render(
+                linearTexture: inputTexture,
+                stock: request.stock,
+                metadata: metadata,
+                overrides: request.overrides,
+                pipelineTag: PipelineMode.filmOnly.pipelineTag
+            )
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        return MasterRenderResult(
+            mode: .filmOnly,
+            width: film.width,
+            height: film.height,
+            displayTexture: film.displayTexture,
+            linearOutTexture: film.linearOutTexture,
+            cgImage: film.cgImage,
+            encodedData: film.encodedData,
+            filmRender: film,
+            optical: nil,
+            depthSource: nil,
+            opticalMilliseconds: 0,
+            filmMilliseconds: film.renderMilliseconds,
+            totalMilliseconds: demosaicMilliseconds + film.renderMilliseconds,
+            pipelineTag: PipelineMode.filmOnly.pipelineTag
+        )
+    }
+
+    private func runOpticalOnly(
+        inputTexture: MTLTexture,
+        metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
+        depthArchive: DepthMapArchive?,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        demosaicMilliseconds: Double
+    ) async throws -> MasterRenderResult {
+        let opticalRequest = OpticalRenderRequest(
+            linearTexture: inputTexture,
+            lens: request.lens,
+            aperture: request.aperture,
+            focusTapX: request.focusTapX,
+            focusTapY: request.focusTapY,
+            manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+            manualFocalLengthMM: request.manualFocalLengthMM,
+            maxCoCPx: request.maxCoCPx,
+            qualityTier: request.qualityTier,
+            backgroundSamples: request.backgroundSamplesOverride,
+            foregroundSamples: request.foregroundSamplesOverride,
+            rlIterations: nil,
+            applyGlare: request.applyGlare,
+            applyDistortion: request.applyDistortion,
+            produceDisplayOutput: true,
+            depthMap: depthMap,
+            depthArchive: depthArchive,
+            exifFocalLength35mm: metadata?.exifFocalLength35mm,
+            depthRGBLinear: nil
+        )
+        let optical: OpticalRenderResult
+        do {
+            optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        guard let displayTexture = optical.displayTexture else {
+            throw MasterRenderError.renderingFailed("Optical pipeline did not produce a display texture.")
+        }
+        let displayRGBA: [Float]
+        do {
+            displayRGBA = try await opticalPipeline.readTextureRGBA(displayTexture)
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA)
+        let cgImage: CGImage
+        do {
+            cgImage = try autoreleasepool {
+                try PhotoKitSaver.makeSRGBImage(fromRGB: displayRGB, width: optical.width, height: optical.height)
+            }
+        } catch {
+            throw MasterRenderError.encodingFailed
+        }
+        let encodedData: Data? = try autoreleasepool {
+            guard let metadata else { return nil }
+            let filmTag = FilmExifTag(
+                lensId: metadata.lensID,
+                filmStockId: request.stock.id,
+                printStock: request.stock.printStock.name,
+                printerLightsRGB: [25.0, 25.0, 25.0],
+                pipeline: PipelineMode.opticalOnly.pipelineTag
+            )
+            return try PhotoKitSaver.encodeImageWithMetadata(
+                displayRGB: displayRGB,
+                width: optical.width,
+                height: optical.height,
+                metadata: metadata,
+                filmTag: filmTag
+            )
+        }
+        return MasterRenderResult(
+            mode: .opticalOnly,
+            width: optical.width,
+            height: optical.height,
+            displayTexture: displayTexture,
+            linearOutTexture: optical.linearTexture,
+            cgImage: cgImage,
+            encodedData: encodedData,
+            filmRender: nil,
+            optical: optical,
+            depthSource: optical.depthSource,
+            opticalMilliseconds: optical.renderMilliseconds,
+            filmMilliseconds: 0,
+            totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds,
+            pipelineTag: PipelineMode.opticalOnly.pipelineTag
+        )
+    }
+
+    private func runCinemaFull(
+        inputTexture: MTLTexture,
+        metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
+        depthArchive: DepthMapArchive?,
+        request: RenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        demosaicMilliseconds: Double
+    ) async throws -> MasterRenderResult {
+        // Film V2 Steps 2-5: Light Analysis → Lab Timing → CAT16 + Virtual Exposure.
+        let prepared: FilmLinearExposure
+        do {
+            prepared = try await filmPipeline.prepareLinearExposure(
+                linearTexture: inputTexture,
+                stock: request.stock,
+                metadata: metadata,
+                overrides: request.overrides,
+                pipelineTag: PipelineMode.cinemaFull.pipelineTag,
+                priorMilliseconds: 0
+            )
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        // Optical Stages 1-23 operate on scene-linear exposed light.
+        let opticalRequest = OpticalRenderRequest(
+            linearTexture: prepared.linearTexture,
+            lens: request.lens,
+            aperture: request.aperture,
+            focusTapX: request.focusTapX,
+            focusTapY: request.focusTapY,
+            manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+            manualFocalLengthMM: request.manualFocalLengthMM,
+            maxCoCPx: request.maxCoCPx,
+            qualityTier: request.qualityTier,
+            backgroundSamples: request.backgroundSamplesOverride,
+            foregroundSamples: request.foregroundSamplesOverride,
+            rlIterations: nil,
+            applyGlare: request.applyGlare,
+            applyDistortion: request.applyDistortion,
+            produceDisplayOutput: false,
+            depthMap: depthMap,
+            depthArchive: depthArchive,
+            exifFocalLength35mm: metadata?.exifFocalLength35mm,
+            depthRGBLinear: nil
+        )
+        let optical: OpticalRenderResult
+        do {
+            optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        // Film V2 Steps 6-15: Halation → Negative/DIR/Grain/Fade → Print → Viewing →
+        // Oklab Hunt → Dye Matrix + Export (EXIF pipeline "Optical23+FilmV2").
+        let film: FilmRenderOutput
+        do {
+            film = try await filmPipeline.finishFromLinearExposure(
+                linearTexture: optical.linearTexture,
+                context: prepared.context
+            )
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        return MasterRenderResult(
+            mode: .cinemaFull,
+            width: film.width,
+            height: film.height,
+            displayTexture: film.displayTexture,
+            linearOutTexture: film.linearOutTexture,
+            cgImage: film.cgImage,
+            encodedData: film.encodedData,
+            filmRender: film,
+            optical: optical,
+            depthSource: optical.depthSource,
+            opticalMilliseconds: optical.renderMilliseconds,
+            filmMilliseconds: film.renderMilliseconds,
+            totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,
+            pipelineTag: PipelineMode.cinemaFull.pipelineTag
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func makeLinearTexture(
+        rgb: [Float],
+        width: Int,
+        height: Int,
+        device: MTLDevice
+    ) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw MasterRenderError.renderingFailed("Unable to allocate the linear input texture.")
+        }
+        var rgba = [Float](repeating: 1.0, count: width * height * 4)
+        for index in 0..<(width * height) {
+            rgba[index * 4] = rgb[index * 3]
+            rgba[index * 4 + 1] = rgb[index * 3 + 1]
+            rgba[index * 4 + 2] = rgb[index * 3 + 2]
+        }
+        let region = MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0), size: MTLSize(width: width, height: height, depth: 1))
+        let copied: Bool = rgba.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: width * 4 * MemoryLayout<Float>.stride
+            )
+            return true
+        }
+        guard copied else {
+            throw MasterRenderError.invalidInput("Unable to upload the linear input texture.")
+        }
+        return texture
+    }
+}
