@@ -153,8 +153,8 @@ struct ViewfinderLayoutBoundsTests {
             #expect(viewfinder.width > 100 && viewfinder.height > 100, "\(fixture) viewfinder too small: \(viewfinder)")
             #expect(!viewfinder.intersects(layout.topBarRect), "\(fixture) viewfinder intersects top deck")
             #expect(!viewfinder.intersects(layout.portraitDeckRect), "\(fixture) viewfinder intersects bottom deck")
-            #expect(viewfinder.minY >= layout.topBarRect.maxY + 9.9, "\(fixture) viewfinder must clear top deck by 10 pt")
-            #expect(viewfinder.maxY <= layout.portraitDeckRect.minY - 9.9, "\(fixture) viewfinder must clear bottom deck by 10 pt")
+            #expect(viewfinder.minY >= layout.topBarRect.maxY + ViewfinderLayoutMetrics.viewfinderGap - 0.1, "\(fixture) viewfinder must clear top deck by the viewfinder gap")
+            #expect(viewfinder.maxY <= layout.portraitDeckRect.minY - ViewfinderLayoutMetrics.viewfinderGap + 0.1, "\(fixture) viewfinder must clear bottom deck by the viewfinder gap")
             let portraitRatio = Double(viewfinder.width / max(viewfinder.height, 1))
             let expectedRatio = 1.0 / layout.viewfinderAspectRatio
             #expect(abs(portraitRatio - expectedRatio) < 0.01, "\(fixture) viewfinder aspect mismatch: \(portraitRatio) vs \(expectedRatio)")

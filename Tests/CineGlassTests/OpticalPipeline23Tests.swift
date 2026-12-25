@@ -1535,15 +1535,28 @@ struct OpticalPipeline23Tests {
                 var horizontalEdgeSpread = 0.0
                 var verticalEdgeSpread = 0.0
                 var influencedBackgroundPixels = 0
+                var worstX = -1
+                var worstY = -1
+                var worstDelta = 0.0
+                var worstActual = 0.0
+                var worstControl = 0.0
                 for y in 0..<height {
                     for x in 0..<width {
                         let index = y * width + x
                         guard scene.backgroundMask[index] else { continue }
-                        let delta = abs(opticalLuma[index] - luma(controlRGBA, index))
+                        let controlValue = luma(controlRGBA, index)
+                        let delta = abs(opticalLuma[index] - controlValue)
                         guard delta > 0.012 else { continue }
                         influencedBackgroundPixels += 1
                         let spread = Double(scene.distanceToForeground[index])
-                        maxSpread = max(maxSpread, spread)
+                        if spread > maxSpread {
+                            maxSpread = spread
+                            worstX = x
+                            worstY = y
+                            worstDelta = delta
+                            worstActual = opticalLuma[index]
+                            worstControl = controlValue
+                        }
                         // Gradient direction of the distance field = direction toward nearest foreground.
                         let xLeft = max(x - 1, 0)
                         let xRight = min(x + 1, width - 1)
@@ -1558,8 +1571,40 @@ struct OpticalPipeline23Tests {
                         }
                     }
                 }
-                #expect(influencedBackgroundPixels > 100, "\(tag): foreground blur influence was not detected in the window")
-                #expect(maxSpread <= spreadLimit, "\(tag): foreground spread radius \(maxSpread) px exceeds 6% of short edge (\(spreadLimit))")
+                #expect(influencedBackgroundPixels > 100, "\(tag): foreground blur influence was not detected in the window (count \(influencedBackgroundPixels))")
+                #expect(
+                    maxSpread <= spreadLimit,
+                    "\(tag): foreground spread radius \(maxSpread) px exceeds 6% of short edge (\(spreadLimit)); worst at (\(worstX),\(worstY)) delta=\(worstDelta) actual=\(worstActual) control=\(worstControl) count=\(influencedBackgroundPixels) H=\(horizontalEdgeSpread) V=\(verticalEdgeSpread)"
+                )
+                #expect(
+                    influencedBackgroundPixels < 26_000,
+                    "\(tag): too many window pixels differ from the depth control: count=\(influencedBackgroundPixels) worst=(\(worstX),\(worstY)) delta=\(worstDelta) actual=\(worstActual) control=\(worstControl) H=\(horizontalEdgeSpread) V=\(verticalEdgeSpread)"
+                )
+                // The mid-window region is far from every silhouette: it must match the depth
+                // control closely (a global offset here is a corrupted composite / halo).
+                var centerMaxDelta = 0.0
+                var centerActual = 0.0
+                var centerControl = 0.0
+                var centerX = 0
+                var centerY = 0
+                for y in scene.windowCenterY {
+                    for x in scene.windowCenterX {
+                        let index = y * width + x
+                        let controlValue = luma(controlRGBA, index)
+                        let delta = abs(opticalLuma[index] - controlValue)
+                        if delta > centerMaxDelta {
+                            centerMaxDelta = delta
+                            centerActual = opticalLuma[index]
+                            centerControl = controlValue
+                            centerX = x
+                            centerY = y
+                        }
+                    }
+                }
+                #expect(
+                    centerMaxDelta <= 0.012,
+                    "\(tag): window-centre differs from depth control by \(centerMaxDelta) at (\(centerX),\(centerY)) actual=\(centerActual) control=\(centerControl)"
+                )
                 #expect(horizontalEdgeSpread > 0 && verticalEdgeSpread > 0, "\(tag): missing X/Y foreground spread probes")
                 #expect(horizontalEdgeSpread <= spreadLimit && verticalEdgeSpread <= spreadLimit,
                         "\(tag): X/Y foreground spread \(horizontalEdgeSpread)/\(verticalEdgeSpread) exceeds 6% limit")
