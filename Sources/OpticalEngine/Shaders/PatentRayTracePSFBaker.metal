@@ -97,17 +97,23 @@ inline float patentSagDerivative(float r, float invR, float K, float4 aspA, floa
 
 // ---------------------------------------------------------------------------
 // Trace one 3D skew ray through the full prescription.
-// p / d are updated in place; returns false when clipped / TIR / invalid.
+// Returns the exit point, exit direction, final index and success flag by value.
 // ---------------------------------------------------------------------------
-inline bool patentTraceRay(
-    thread float3& p,
-    thread float3& d,
+struct PatentTraceResult {
+    float3 origin;
+    float3 direction;
+    float index;
+    bool ok;
+};
+
+inline PatentTraceResult patentTraceRay(
+    float3 p,
+    float3 d,
     device const PatentSurfaceGPU* surfaces,
     uint surfaceCount,
     float wavelengthNm,
     float fringingScale,
-    float stopRadius,
-    thread float& nOut
+    float stopRadius
 ) {
     float nCur = 1.0f;
     float zVertex = 0.0f;
@@ -119,7 +125,7 @@ inline bool patentTraceRay(
         float K = surf.shape.x;
         bool isStop = surf.shape.z > 0.5f;
         if (dir.z <= 1e-5f) {
-            return false;
+            return PatentTraceResult{p, dir, nCur, false};
         }
         // Newton-Raphson intersection with the sag surface (3 refinement steps + guard).
         float t = (zVertex - p.z) / max(dir.z, 1e-5f);
@@ -145,12 +151,12 @@ inline bool patentTraceRay(
         float r = sqrt(max(r2h, 0.0f));
         // Mechanical clear-aperture clip.
         if (surf.geometry.z > 1e-4f && r > surf.geometry.z) {
-            return false;
+            return PatentTraceResult{p, dir, nCur, false};
         }
         if (isStop) {
             // Iris stop: hard clip at r_stop(apertureN); flat plane in air (no refraction).
             if (r > stopRadius) {
-                return false;
+                return PatentTraceResult{p, dir, nCur, false};
             }
             zVertex += surf.geometry.y;
             p = hit;
@@ -172,7 +178,7 @@ inline bool patentTraceRay(
         float cosI = -dot(normal, dir);
         float sin2T = eta * eta * max(1.0f - cosI * cosI, 0.0f);
         if (sin2T > 1.0f) {
-            return false;
+            return PatentTraceResult{p, dir, nCur, false};
         }
         float cosT = sqrt(max(1.0f - sin2T, 0.0f));
         dir = normalize(eta * dir + (eta * cosI - cosT) * normal);
@@ -180,9 +186,7 @@ inline bool patentTraceRay(
         p = hit;
         zVertex += surf.geometry.y;
     }
-    d = dir;
-    nOut = nCur;
-    return true;
+    return PatentTraceResult{p, dir, nCur, true};
 }
 
 // ---------------------------------------------------------------------------
@@ -223,14 +227,10 @@ kernel void patentRayTraceKernel(
     uint surfaceCount = u.counts.x;
 
     // Green chief ray -> splat center reference (traced by every bundle, no inter-thread race).
-    float3 chiefP = float3(-tanTheta * zEP, 0.0f, 0.0f);
-    float3 chiefD = dirField;
-    float chiefN = 1.0f;
-    bool chiefOk = patentTraceRay(chiefP, chiefD, surfaces, surfaceCount, u.wavelengths.y, fringing, stopRadius, chiefN);
-    if (!chiefOk) {
-        chiefP = float3(-tanTheta * zEP, 0.0f, 0.0f) + dirField * u.character.w;
-        chiefD = dirField;
-    }
+    float3 chiefStart = float3(-tanTheta * zEP, 0.0f, 0.0f);
+    PatentTraceResult chiefTrace = patentTraceRay(chiefStart, dirField, surfaces, surfaceCount, u.wavelengths.y, fringing, stopRadius);
+    float3 chiefP = chiefTrace.ok ? chiefTrace.origin : (chiefStart + dirField * u.character.w);
+    float3 chiefD = chiefTrace.ok ? chiefTrace.direction : dirField;
     float sensorZ = u.character.w + u.camera.y
         + u.atlas.z * (float(defocusIndex) + 1.0f) / float(defocusCount) * u.field.w;
     float chiefT = (sensorZ - chiefP.z) / max(chiefD.z, 1e-5f);
@@ -260,13 +260,12 @@ kernel void patentRayTraceKernel(
             float pupilX = sx * radius / oval;
             float pupilY = sy * radius;
             float3 start = float3(pupilX - tanTheta * zEP, pupilY, 0.0f);
-            float3 o = start;
-            float3 dRay = dirField;
-            float nOut = 1.0f;
-            bool ok = patentTraceRay(o, dRay, surfaces, surfaceCount, lambda, fringing, stopRadius, nOut);
-            if (!ok) {
+            PatentTraceResult sample = patentTraceRay(start, dirField, surfaces, surfaceCount, lambda, fringing, stopRadius);
+            if (!sample.ok) {
                 continue;
             }
+            float3 o = sample.origin;
+            float3 dRay = sample.direction;
             float tSensor = (sensorZ - o.z) / max(dRay.z, 1e-5f);
             if (tSensor <= 0.0f) {
                 continue;
