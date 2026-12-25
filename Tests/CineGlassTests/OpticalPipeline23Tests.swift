@@ -1464,9 +1464,9 @@ struct OpticalPipeline23Tests {
                 #expect(displayRGBA.count == pixelCount * 4)
 
                 // 1. Zero NaN / Inf anywhere in the optical, final linear, or display outputs.
-                #expect(opticalRGBA.allSatisfy(\.isFinite), "\(tag): optical linear contains NaN/Inf")
-                #expect(finalRGBA.allSatisfy(\.isFinite), "\(tag): final linear contains NaN/Inf")
-                #expect(displayRGBA.allSatisfy(\.isFinite), "\(tag): display contains NaN/Inf")
+                #expect(opticalRGBA.allSatisfy { $0.isFinite }, "\(tag): optical linear contains NaN/Inf")
+                #expect(finalRGBA.allSatisfy { $0.isFinite }, "\(tag): final linear contains NaN/Inf")
+                #expect(displayRGBA.allSatisfy { $0.isFinite }, "\(tag): display contains NaN/Inf")
                 #expect(finalRGBA.allSatisfy { $0 >= -1e-3 }, "\(tag): final linear went negative")
                 #expect(displayRGBA.allSatisfy { $0 >= -1e-3 && $0 <= 1.0 + 1e-3 }, "\(tag): display outside [0, 1]")
 
@@ -1635,7 +1635,7 @@ struct OpticalPipeline23Tests {
         )
         #expect(result.foreground.count == width * height * 3)
         #expect(result.alpha.count == width * height)
-        #expect(result.foreground.allSatisfy(\.isFinite))
+        #expect(result.foreground.allSatisfy { $0.isFinite })
         #expect(result.alpha.allSatisfy { $0.isFinite && $0 >= -1e-4 && $0 <= 1.0 + 1e-4 })
 
         var coreCount = 0
