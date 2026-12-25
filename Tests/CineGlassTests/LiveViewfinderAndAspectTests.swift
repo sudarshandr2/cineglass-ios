@@ -103,11 +103,10 @@ struct LiveViewfinderAndAspectTests {
     }
 
     @MainActor
-    private static func commitAndWait(_ commandBuffer: MTLCommandBuffer) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            commandBuffer.addCompletedHandler { _ in continuation.resume() }
-            commandBuffer.commit()
-        }
+    private static func commitAndWait(_ commandBuffer: MTLCommandBuffer) {
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        print("LIVE_DEBUG waited status=\(commandBuffer.status.rawValue) error=\(String(describing: commandBuffer.error))")
     }
 
     /// Runs the real-Metal `liveViewfinderTestKernel` (same inline math as the fragment shader).
@@ -151,7 +150,7 @@ struct LiveViewfinderAndAspectTests {
         )
         encoder.endEncoding()
         print("LIVE_DEBUG committing")
-        await Self.commitAndWait(commandBuffer)
+        Self.commitAndWait(commandBuffer)
         print("LIVE_DEBUG committed status=\(commandBuffer.status.rawValue)")
         return try #require(FilmPipelineEngine.readRGBAHalfFloat(from: output))
     }
@@ -656,7 +655,7 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
         )
         encoder.endEncoding()
-        await Self.commitAndWait(commandBuffer)
+        Self.commitAndWait(commandBuffer)
         let glow = try #require(FilmPipelineEngine.readRGBAHalfFloat(from: glowOutput))
         // Highlight center (source 32,24 -> glow 8,6) emits warm-red glow; dark corner stays ~0.
         let bright = Self.pixel(glow, x: 8, y: 6, width: glowWidth)
@@ -691,7 +690,7 @@ struct LiveViewfinderAndAspectTests {
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
         )
         enc2.endEncoding()
-        await Self.commitAndWait(cb2)
+        Self.commitAndWait(cb2)
         let dimGlow = try #require(FilmPipelineEngine.readRGBAHalfFloat(from: dimOutput))
         #expect(dimGlow.allSatisfy { $0 < 1e-4 }, "glow suppressed above highlight threshold")
     }
