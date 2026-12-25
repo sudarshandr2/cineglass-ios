@@ -85,9 +85,15 @@ final class AppState {
     @ObservationIgnored private var autoZoomDismissTask: Task<Void, Never>?
     @ObservationIgnored private var focusLifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var photoSaveNoticeTask: Task<Void, Never>?
+    @ObservationIgnored private var depthRuntimeTask: Task<Void, Never>?
+    @ObservationIgnored private var cameraStopTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomToken = 0
     @ObservationIgnored private var focusToken = 0
     @ObservationIgnored private var lensSwitchGeneration = 0
+    @ObservationIgnored private var isCameraSuspended = false
+
+    /// Live Depth Pro 2 engine runtime snapshot (load state, ms, source, memory estimate).
+    var depthRuntime: DepthEngineRuntimeSnapshot = .idle
 
     init(
         camera: CameraActor = CameraActor(),
@@ -146,8 +152,32 @@ final class AppState {
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
+        startDepthRuntimeStream()
+        guard !isCameraStarting else { return }
         isCameraStarting = true
+        await runCameraStart()
+    }
+
+    /// User-initiated retry from the "Retry Camera" button below "Camera Unavailable".
+    /// Guarded so rapid taps never start two concurrent capture-session startups.
+    func retryCamera() {
+        guard !isCameraStarting else { return }
+        hasStarted = true
+        isCameraStarting = true
+        isCameraAvailable = false
+        cameraError = nil
+        let pendingStop = cameraStopTask
+        Task { [weak self] in
+            _ = await pendingStop?.value
+            await self?.runCameraStart()
+        }
+    }
+
+    /// Shared startup body for first launch and Retry Camera. `isCameraStarting` is set by the
+    /// caller and cleared here on every exit path.
+    private func runCameraStart() async {
         defer { isCameraStarting = false }
+        isCameraAvailable = false
         do {
             try await camera.prepareAndStart()
             isCameraAvailable = true
@@ -178,6 +208,88 @@ final class AppState {
         }
     }
 
+    /// `scenePhase == .background`: stop the capture session cleanly on the camera session queue
+    /// and unload the resident Depth Pro 2 `MLModel` so RAM is reclaimed immediately.
+    func enterBackground() {
+        isCameraSuspended = true
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        histogramTask?.cancel()
+        histogramTask = nil
+        let camera = self.camera
+        let estimator = DepthPro2CoreMLEstimator.shared
+        cameraStopTask = Task {
+            await camera.stop()
+        }
+        Task { [weak self] in
+            await estimator.unloadModel()
+            let snapshot = await estimator.runtimeSnapshot()
+            guard let self else { return }
+            self.depthRuntime = snapshot
+        }
+    }
+
+    /// `scenePhase == .active`: guarded restart after a background stop. Never duplicates a
+    /// concurrent startup; waits for any in-flight background stop first.
+    func enterForeground() {
+        guard isCameraSuspended else { return }
+        isCameraSuspended = false
+        guard hasStarted, !isCameraStarting else { return }
+        isCameraStarting = true
+        let pendingStop = cameraStopTask
+        Task { [weak self] in
+            _ = await pendingStop?.value
+            await self?.resumeCameraAfterBackground()
+        }
+    }
+
+    private func resumeCameraAfterBackground() async {
+        defer { isCameraStarting = false }
+        do {
+            try await camera.prepareAndStart()
+            isCameraAvailable = true
+            cameraError = nil
+            await refreshCameraHardwareSnapshot()
+            await camera.setVideoRotationAngle(videoRotationAngle)
+            await camera.setFlashMode(flashMode)
+            await refreshTelemetry()
+            startTelemetryPolling()
+            startLiveHistogram()
+        } catch {
+            isCameraAvailable = false
+            cameraError = (error as? CameraError) ?? .cameraUnavailable
+        }
+    }
+
+    /// `UIApplication.didReceiveMemoryWarningNotification`: drop the resident Depth Pro 2 model
+    /// immediately. Downloaded weights stay on disk and reload lazily on the next depth pass.
+    func handleMemoryWarning() {
+        let estimator = DepthPro2CoreMLEstimator.shared
+        Task { [weak self] in
+            await estimator.unloadModel()
+            let snapshot = await estimator.runtimeSnapshot()
+            guard let self else { return }
+            self.depthRuntime = snapshot
+        }
+    }
+
+    /// Subscribes to the shared estimator's live runtime telemetry stream once at launch.
+    private func startDepthRuntimeStream() {
+        depthRuntimeTask?.cancel()
+        let estimator = DepthPro2CoreMLEstimator.shared
+        depthRuntimeTask = Task { [weak self] in
+            let stream = await estimator.runtimeStream()
+            let current = await estimator.runtimeSnapshot()
+            if let self {
+                self.depthRuntime = current
+            }
+            for await snapshot in stream {
+                guard !Task.isCancelled, let self else { return }
+                self.depthRuntime = snapshot
+            }
+        }
+    }
+
     func stop() async {
         telemetryTask?.cancel()
         telemetryTask = nil
@@ -187,6 +299,9 @@ final class AppState {
         focusLifecycleTask?.cancel()
         photoSaveNoticeTask?.cancel()
         photoSaveNotice = nil
+        depthRuntimeTask?.cancel()
+        depthRuntimeTask = nil
+        isCameraSuspended = false
         hasStarted = false
         await camera.stop()
         isCameraAvailable = false
@@ -198,8 +313,27 @@ final class AppState {
 
     /// Resolves the interface orientation (falling back to the preview aspect ratio) and
     /// propagates the matching `videoRotationAngle` to the photo output on `CameraActor`.
+    /// Connection-only: never reconfigures the capture session.
     func updateInterfaceOrientation(_ orientation: CameraInterfaceOrientation, previewSize: CGSize) {
         let resolved = CameraVideoRotation.resolvedOrientation(for: previewSize, reported: orientation)
+        applyResolvedOrientation(resolved)
+    }
+
+    /// Called by `PreviewLayerView` when the window scene rotation resolves a new preview angle
+    /// from `layoutSubviews()`. Updates only the photo-output connection rotation.
+    func previewResolvedRotationAngle(_ angle: CGFloat) {
+        let normalized = CameraVideoRotation.normalizedAngle(angle)
+        let resolved: CameraInterfaceOrientation
+        switch normalized {
+        case 0: resolved = .landscapeRight
+        case 180: resolved = .landscapeLeft
+        case 270: resolved = .portraitUpsideDown
+        default: resolved = .portrait
+        }
+        applyResolvedOrientation(resolved)
+    }
+
+    private func applyResolvedOrientation(_ resolved: CameraInterfaceOrientation) {
         let angle = CameraVideoRotation.rotationAngle(for: resolved)
         interfaceOrientation = resolved
         guard angle != videoRotationAngle else { return }
@@ -207,6 +341,14 @@ final class AppState {
         Task { [camera, angle] in
             await camera.setVideoRotationAngle(angle)
         }
+    }
+
+    /// Active viewfinder aspect ratio (landscape `width:height`) for the framed optical window.
+    var resolvedViewfinderAspectRatio: Double {
+        FrameGuideGeometry.resolvedAspectRatio(
+            for: selectedFrameGuide,
+            lensNativeGuide: selectedLens?.aspectRatioGuide ?? "3:2"
+        )
     }
 
     /// Cycles the hardware flash `off → auto → on → off`.

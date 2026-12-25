@@ -98,7 +98,7 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
 
     var shortLabel: String {
         switch self {
-        case .processZero: "PROCESS 0"
+        case .processZero: "PROCESS ZERO"
         case .nativeFilm: "NATIVE FILM"
         case .appleProRAW: "PRORAW MAX"
         case .appleMaxProcessed: "APPLE MAX"

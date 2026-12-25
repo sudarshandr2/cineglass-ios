@@ -91,6 +91,7 @@ enum DepthEstimationError: Error, LocalizedError, Sendable, Equatable {
     case modelUnavailable
     case inferenceFailed(String)
     case noValidDepth
+    case timedOut(Double)
 
     var errorDescription: String? {
         switch self {
@@ -98,6 +99,8 @@ enum DepthEstimationError: Error, LocalizedError, Sendable, Equatable {
         case .modelUnavailable: "The depth estimation model is not installed."
         case .inferenceFailed(let detail): "Depth inference failed: \(detail)"
         case .noValidDepth: "No valid metric depth samples were produced."
+        case .timedOut(let seconds):
+            "Depth inference timed out after \(Int(max(seconds, 0).rounded())) s."
         }
     }
 }
@@ -110,4 +113,21 @@ enum DepthEstimationError: Error, LocalizedError, Sendable, Equatable {
 /// commercial model by conforming to this protocol without touching the optical engine.
 protocol DepthEstimatorProtocol: Sendable {
     func estimateMetricDepth(for input: DepthEstimationInput) async throws -> MetricDepthMap
+
+    /// Effort-aware entry point used by the optical pipeline (interactive preview vs. full
+    /// export). Estimators that don't vary by effort inherit the default below.
+    func estimateMetricDepth(
+        for input: DepthEstimationInput,
+        qualityMode: DepthPro2QualityMode
+    ) async throws -> MetricDepthMap
+}
+
+extension DepthEstimatorProtocol {
+    func estimateMetricDepth(
+        for input: DepthEstimationInput,
+        qualityMode: DepthPro2QualityMode
+    ) async throws -> MetricDepthMap {
+        _ = qualityMode
+        return try await estimateMetricDepth(for: input)
+    }
 }

@@ -107,10 +107,16 @@ enum ManualExposureController {
         return try body()
     }
 
+    /// Strictly clamps zoom to `1.0 ... min(activeFormat.videoMaxZoomFactor, 15.0)` (also bounded
+    /// by `maxAvailableVideoZoomFactor`) so `videoZoomFactor` can never raise `NSRangeException`
+    /// on Pro formats with a lower advertised zoom ceiling.
     static func clampedZoomFactor(_ zoomFactor: CGFloat, for device: AVCaptureDevice) -> CGFloat {
-        let lower = device.minAvailableVideoZoomFactor
-        let upper = device.maxAvailableVideoZoomFactor
-        return Swift.min(Swift.max(zoomFactor, lower), upper)
+        let clamped = CameraSessionPolicy.clampedZoomFactor(
+            requested: Double(zoomFactor),
+            activeFormatMaxZoom: Double(device.activeFormat.videoMaxZoomFactor),
+            deviceMaxZoom: Double(device.maxAvailableVideoZoomFactor)
+        )
+        return CGFloat(clamped)
     }
 
     /// Auto-Focal mode: smoothly ramps hardware zoom at `zoomRampRate` (8.0).

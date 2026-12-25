@@ -39,6 +39,7 @@ struct ModelDownloadSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    DepthRuntimeCard(installer: installer)
                     tierSelectorCard
                     statusCard
                     messageBanners
@@ -93,7 +94,7 @@ struct ModelDownloadSheet: View {
     // MARK: - Package tier selector (S / B / L)
 
     private var tierSelectorCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Text("MODEL PACKAGE")
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
@@ -109,10 +110,109 @@ struct ModelDownloadSheet: View {
                     tierButton(tier)
                 }
             }
+            if let warning = installer.selectedTier.highRAMWarning {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(ThemeTokens.danger)
+                        .accessibilityHidden(true)
+                    Text(warning)
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ThemeTokens.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ThemeTokens.danger.opacity(0.45), lineWidth: 1)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            resolutionPicker
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cineGlassCard(cornerRadius: 24, tone: .canvas)
+    }
+
+    // MARK: - Depth Resolution picker (persisted alongside the active tier)
+
+    private var resolutionPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("DEPTH RESOLUTION")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Text("PREVIEW \(installer.activeResolutionLabel) · EXPORT \(installer.exportResolutionLabel)")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.62)
+            }
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                spacing: 8
+            ) {
+                ForEach(DepthPro2ResolutionPreference.allCases) { preference in
+                    resolutionButton(preference)
+                }
+            }
+            Text("Memory-safe iOS defaults: S/B run 640×360 preview and 854×480 single-pass export (~1.5–4 GB). L is capped to 640×360 single-pass. 1280×720 is never auto-selected.")
+                .font(.caption2)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.76))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func resolutionButton(_ preference: DepthPro2ResolutionPreference) -> some View {
+        let isSelected = installer.selectedResolutionPreference == preference
+        return Button {
+            Task { await installer.selectResolutionPreference(preference) }
+        } label: {
+            HStack(spacing: 4) {
+                Text(preference.displayName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.66)
+                Spacer(minLength: 0)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2.weight(.bold))
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(
+                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16),
+                        lineWidth: 1
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .disabled(installer.isBusy)
+        .opacity(installer.isBusy ? 0.6 : 1)
+        .accessibilityLabel("Depth resolution \(preference.displayName)")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityHint("Persists this CoreML resolution function alongside the active package tier.")
     }
 
     private func tierButton(_ tier: DepthPro2ModelTier) -> some View {
@@ -204,7 +304,11 @@ struct ModelDownloadSheet: View {
     }
 
     private func tierAccessibilityHint(_ tier: DepthPro2ModelTier) -> String {
-        "\(tier.summary) Runs at \(installer.resolutionLabel(for: tier))."
+        let defaults = DepthPro2TierPolicy.defaultResolutionSummary(tier: tier, preference: installer.selectedResolutionPreference)
+        if let warning = tier.highRAMWarning {
+            return "\(tier.summary) \(defaults). \(warning)"
+        }
+        return "\(tier.summary) Runs \(defaults)."
     }
 
     // MARK: - Header
@@ -303,7 +407,7 @@ struct ModelDownloadSheet: View {
             metaChip(installer.selectedTier.packageSizeLabel)
             metaChip("Apple CoreML")
             metaChip(installer.activeResolutionLabel)
-            metaChip(".all ANE+GPU")
+            metaChip("CPU+GPU")
         }
     }
 
@@ -387,7 +491,7 @@ struct ModelDownloadSheet: View {
         .disabled(installer.isBusy)
         .opacity(installer.isBusy ? 0.82 : 1)
         .accessibilityLabel(installer.primaryButtonTitle)
-        .accessibilityHint("Downloads \(installer.selectedTier.packageDirectoryName) from Hugging Face, verifies every file, and compiles it for CoreML with Neural Engine acceleration.")
+        .accessibilityHint("Downloads \(installer.selectedTier.packageDirectoryName) from Hugging Face, verifies every file, and compiles it for CoreML on the CPU+GPU backend.")
     }
 
     // MARK: - Secondary options (Files import + custom mirror)

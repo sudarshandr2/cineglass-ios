@@ -2,17 +2,23 @@ import Foundation
 
 /// Identifies every framed element of the floating refractive-glass viewfinder chrome.
 enum ViewfinderElementID: String, Sendable, CaseIterable {
-    // Shared top bar
+    // Top deck (Portrait Row A + Row B · Landscape single row)
     case topBar
     case settingsButton
     case flashButton
     case histogramPill
     case filmStockPill
     case aspectPill
+    case modeMenuPill
+    case resolutionMenuPill
+
+    // Portrait Zone 2 framed optical window
+    case viewfinderWindow
 
     // Portrait bottom deck
     case portraitDeck
     case focalCapsule
+    case cinemaGlassPill
     case rawBadge
     case telemetryCapsule
     case focusModeButton

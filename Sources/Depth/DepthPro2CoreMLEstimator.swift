@@ -20,31 +20,40 @@ private enum DepthInputLayout {
 }
 
 /// CoreML Depth Pro 2 (`apple/DepthPro2-coreml`, S / B / L `*_w4.mlpackage`) estimator implementing
-/// Optical Stages 1–5 and aligned with Apple's published runtime contract:
+/// Optical Stages 1–5 and aligned with Apple's official runtime contract plus Stage 9A.1 stability
+/// hardening:
 ///
-/// * **16-Core Neural Engine.** Every model loads with `MLModelConfiguration.computeUnits = .all`
-///   (ANE + GPU Neural Accelerators + CPU) so inference runs dramatically faster on A17/A18/A19 Pro.
-/// * **Selectable S / B / L packages.** Automatically loads the active tier chosen in the Model
-///   Installer (or the RAM-recommended tier) and hot-swaps when the selection changes.
-/// * **Multi-resolution functions.** Uses Apple's native `res_1280x720`, `res_1138x640`,
-///   `res_896x512`, and `res_854x480` functions; `DepthPro2TierPolicy` picks the resolution and
-///   tiling strategy from physical RAM + `MemoryBudgetMonitor` (10+ GB → `res_1280x720` single-pass,
-///   Ultra Export → `res_1138x640` 2×2; 6–8 GB → `res_854x480` safe memory tiering).
+/// * **`.cpuAndGPU` backend.** Every model loads with `MLModelConfiguration.computeUnits =
+///   .cpuAndGPU` and `allowLowPrecisionAccumulationOnGPU = true`. `.all` stalls ANE compilation on
+///   stateful `w4` transformer graphs on physical iPhones, so it is never requested.
+/// * **Memory-safe iOS resolutions.** `DepthPro2TierPolicy` defaults S / B to `res_640x360` for
+///   Interactive Preview and `res_854x480` single-pass for Full Export; L is strictly capped to
+///   `res_640x360` single-pass and never auto-selects `res_1280x720` (Apple: ~5 GB S / ~18 GB L)
+///   or multi-tile passes on iOS.
+/// * **Dedicated blocking-CoreML worker queue.** Every synchronous `MLModel(contentsOf:...)`,
+///   `model.makeState()` and `model.prediction(from:using:)` call runs on
+///   `com.cineglass.depthpro2.worker` (`DepthPro2WorkerQueue`) bridged via checked continuations,
+///   keeping Swift's cooperative pool and MainActor free.
+/// * **Watchdog timeout.** Interactive Preview allows 15 s and Full Export 35 s; a timeout or
+///   CoreML error publishes a clear non-blocking status and falls back to `NativeDepthFallback`
+///   so Darkroom never hangs on `"Rendering preview…"`.
+/// * **Live runtime telemetry + unload.** `DepthEngineRuntimeSnapshot` streams load / inferring /
+///   loaded / failed states with load ms, inference ms, depth source, output resolution and a
+///   resident-memory estimate. `unloadModel()` drops the cached `MLModel` inside `autoreleasepool`
+///   so backgrounding and memory warnings free RAM immediately.
 /// * **Temporal window isolation.** `w4` keeps a 4-frame temporal window inside Core ML state, so
 ///   every independent pass — the global baseline and each tile — creates a **fresh `MLState`**
 ///   via `model.makeState()` and passes it to `prediction(from:using:)`.
-/// * **Apple tensor contract.** Input `frame`: float16 `MLMultiArray` `(1, 3, H, W)` matching the
-///   selected function's resolution, RGB in `[0, 1]`, prepared with Apple's aspect-fill crop;
-///   output `inverse_depth` `(1, H, W)` is normalized by the focal length.
 /// * **Exact metric conversion.** `depthMeters = f_px / (W * max(inverse_depth, 1e-6))`, where
 ///   `f_px` is the focal length in pixels of the model's H×W frame.
-/// * **Stages 2–5.** Optional sequential overlapping tiles (2×2 for Ultra Export / memory-safe
-///   tiering) with 20% overlap, each inside its own `autoreleasepool`, Huber IRLS alignment,
-///   raised-cosine seam blending, and high-frequency contour fusion onto the global baseline.
+/// * **Stages 2–5.** Optional sequential overlapping tiles (retained for completeness; iOS policy
+///   is always single-pass) with 20% overlap, each inside its own `autoreleasepool`, Huber IRLS
+///   alignment, raised-cosine seam blending, and high-frequency contour fusion.
 ///
 /// Automatically falls back to `NativeDepthFallback` (`AVDepthData` / smooth metric plane)
-/// whenever no compiled model is installed yet.
+/// whenever no compiled model is installed yet or a prediction fails/times out.
 actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
+    static let shared = DepthPro2CoreMLEstimator()
     static let modelInputWidth = 854
     static let modelInputHeight = 480
     /// Apple's default multi-resolution function inside `depthpro2-*_w4.mlpackage`.
@@ -54,61 +63,73 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     /// Minimum clamp for the normalized inverse depth (Apple model card formula).
     static let minimumNormalizedInverseDepth: Double = 1e-6
 
+    /// Non-blocking status surfaced when the CoreML watchdog expires.
+    static let timeoutFallbackMessage = "Depth Pro 2 timed out — using native depth"
+    /// Non-blocking status surfaced when CoreML fails to load or predict.
+    static let failureFallbackMessage = "Depth Pro 2 unavailable — using native depth"
+
     /// One successfully loaded multi-function CoreML package.
-    struct LoadedDepthModel {
+    ///
+    /// `@unchecked Sendable`: the `MLModel` is created and every prediction runs exclusively on
+    /// the serial `DepthPro2WorkerQueue`; the struct only crosses that queue's continuation.
+    struct LoadedDepthModel: @unchecked Sendable {
         let model: MLModel
-        let function: DepthPro2ResolutionFunction?
+        let function: DepthPro2ResolutionFunction
         let inputWidth: Int
         let inputHeight: Int
+        let tier: DepthPro2ModelTier
     }
 
-    private var model: MLModel?
+    /// Timing output of one complete model pass (global baseline or fused tiles).
+    private struct ModelInferenceResult: Sendable {
+        let map: MetricDepthMap
+        let tier: DepthPro2ModelTier
+        let function: DepthPro2ResolutionFunction
+        let loadMs: Double
+        let inferenceMs: Double
+    }
+
+    private var loaded: LoadedDepthModel?
     private let fallback: NativeDepthFallback
     /// Explicit compiled model URL override (tests / custom installs). `nil` = auto-resolve the
     /// active Depth Pro 2 tier from `Application Support/Models/DepthPro2/`.
     private let modelURL: URL?
     private let physicalMemoryBytes: UInt64
+    private let modelsRootDirectory: URL
+    /// `nil` reads the persisted Model Installer resolution preference; non-nil is a test override.
+    private let resolutionPreferenceOverride: DepthPro2ResolutionPreference?
+    private let worker: DepthPro2WorkerQueue
     private var loadedModelURL: URL?
     private var loadedFunction: DepthPro2ResolutionFunction?
     private var loadedTier: DepthPro2ModelTier?
-    private var modelInputWidth: Int
-    private var modelInputHeight: Int
+    private var loadedLoadMs: Double?
+    private var lastLoadDurationMs: Double = 0
+
+    // MARK: - Runtime telemetry & unload lifecycle
+
+    private var runtime = DepthEngineRuntimeSnapshot.idle
+    private var runtimeContinuations: [UUID: AsyncStream<DepthEngineRuntimeSnapshot>.Continuation] = [:]
+    /// Bumped by `unloadModel()` so an in-flight background load is discarded instead of retained.
+    private var unloadGeneration = 0
 
     init(
         modelURL: URL? = nil,
         fallback: NativeDepthFallback = NativeDepthFallback(),
-        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        modelsRootDirectory: URL = ModelDownloader.defaultModelsRootDirectory(),
+        resolutionPreference: DepthPro2ResolutionPreference? = nil
     ) {
         self.modelURL = modelURL
         self.fallback = fallback
         self.physicalMemoryBytes = physicalMemoryBytes
-        self.model = nil
-        self.modelInputWidth = Self.modelInputWidth
-        self.modelInputHeight = Self.modelInputHeight
+        self.modelsRootDirectory = modelsRootDirectory
+        self.resolutionPreferenceOverride = resolutionPreference
+        self.worker = .shared
+        self.loaded = nil
         self.loadedModelURL = nil
         self.loadedFunction = nil
         self.loadedTier = nil
-        // Synchronous nonisolated init: load directly from the static helper (no actor hop).
-        if let target = Self.resolveModelSelection(
-            explicitModelURL: modelURL,
-            physicalMemoryBytes: physicalMemoryBytes
-        ),
-           FileManager.default.fileExists(atPath: target.compiledURL.path),
-           let loaded = Self.loadModel(
-               at: target.compiledURL,
-               tier: target.tier,
-               physicalMemoryBytes: physicalMemoryBytes,
-               memoryTier: MemoryBudgetMonitor.current().tier,
-               qualityMode: .standard,
-               previousFunction: nil
-           ) {
-            self.model = loaded.model
-            self.modelInputWidth = loaded.inputWidth
-            self.modelInputHeight = loaded.inputHeight
-            self.loadedModelURL = target.compiledURL
-            self.loadedFunction = loaded.function
-            self.loadedTier = target.tier
-        }
+        self.loadedLoadMs = nil
     }
 
     /// Expected compiled model location for the active / recommended Depth Pro 2 tier in
@@ -154,24 +175,91 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return nil
     }
 
-    /// `true` when a compiled CoreML model is loaded and ready for depth inference.
+    /// `true` when a compiled CoreML model can be loaded and is ready for depth inference.
     /// Re-checks the compiled model on disk so a model installed from (or switched in) the Model
     /// Installer sheet starts working without restarting the app.
     var isModelAvailable: Bool {
-        reloadModelIfNeeded()
-        return model != nil
+        get async {
+            guard resolveInstalledTarget() != nil else { return false }
+            do {
+                return try await loadModelIfNeeded(qualityMode: .standard) != nil
+            } catch {
+                return false
+            }
+        }
     }
 
-    // MARK: - Model loading (Apple multi-function + stateful package)
+    // MARK: - Runtime telemetry stream & unload
+
+    /// Latest runtime snapshot (load state, timings, source, resolution, memory estimate).
+    func runtimeSnapshot() -> DepthEngineRuntimeSnapshot {
+        runtime
+    }
+
+    /// Subscribes to live runtime state transitions, beginning with the current snapshot.
+    func runtimeStream() -> AsyncStream<DepthEngineRuntimeSnapshot> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<DepthEngineRuntimeSnapshot>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        runtimeContinuations[id] = continuation
+        continuation.yield(runtime)
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeRuntimeContinuation(id)
+            }
+        }
+        return stream
+    }
+
+    private func removeRuntimeContinuation(_ id: UUID) {
+        runtimeContinuations[id] = nil
+    }
+
+    private func publishRuntime() {
+        let snapshot = runtime
+        for continuation in runtimeContinuations.values {
+            continuation.yield(snapshot)
+        }
+    }
+
+    /// Drops the cached `MLModel` inside `autoreleasepool` and resets runtime state to `.unloaded`.
+    /// Downloaded weights stay on disk; the next inference lazily reloads them.
+    func unloadModel() {
+        unloadGeneration += 1
+        autoreleasepool {
+            loaded = nil
+        }
+        loadedModelURL = nil
+        loadedFunction = nil
+        loadedTier = nil
+        loadedLoadMs = nil
+        runtime.loadState = .unloaded
+        runtime.residentMemoryEstimateMB = nil
+        publishRuntime()
+    }
+
+    private func clearLoadedModel() {
+        autoreleasepool {
+            loaded = nil
+        }
+        loadedModelURL = nil
+        loadedFunction = nil
+        loadedTier = nil
+        loadedLoadMs = nil
+    }
+
+    // MARK: - Model loading (`.cpuAndGPU` multi-function + stateful package)
 
     /// Model configuration for Apple's published Depth Pro 2 packages:
-    /// **`.all` compute units** (16-core Neural Engine + GPU Neural Accelerators + CPU) and the
-    /// requested multi-resolution function (default `res_854x480`).
+    /// **`.cpuAndGPU`** (Apple's official Swift runtime setting — `.all` stalls ANE compilation on
+    /// stateful `w4` graphs on iOS) with low-precision GPU accumulation and the requested
+    /// multi-resolution function.
     nonisolated static func makeConfiguration(
         functionName: String? = DepthPro2CoreMLEstimator.modelFunctionName
     ) -> MLModelConfiguration {
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = .all
+        configuration.computeUnits = .cpuAndGPU
         configuration.allowLowPrecisionAccumulationOnGPU = true
         if let functionName, !functionName.isEmpty {
             configuration.functionName = functionName
@@ -189,32 +277,13 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return descending.isEmpty ? [.res854x480] : descending
     }
 
-    /// Loads the best available multi-resolution function for `tier` and this device's memory.
-    ///
-    /// Tries the policy-preferred function (`res_1280x720` on 10+ GB RAM, `res_1138x640` for Ultra
-    /// Export / L-tier cap, `res_896x512` on 8 GB, `res_854x480` on 6 GB), stepping down through
-    /// the package's functions when one is missing, and finally the package default function.
-    nonisolated static func loadModel(
+    /// Synchronous CoreML load — must only be called from `DepthPro2WorkerQueue`.
+    nonisolated static func loadModelSync(
         at url: URL,
         tier: DepthPro2ModelTier,
-        physicalMemoryBytes: UInt64,
-        memoryTier: DepthQualityTier,
-        qualityMode: DepthPro2QualityMode = .standard,
-        previousFunction: DepthPro2ResolutionFunction? = nil
-    ) -> LoadedDepthModel? {
-        let planned = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
-            tier: tier,
-            qualityMode: qualityMode,
-            memoryTier: memoryTier
-        )
-        let preferred: DepthPro2ResolutionFunction
-        if let previousFunction, previousFunction.resolutionRank <= planned.resolutionRank {
-            preferred = previousFunction
-        } else {
-            preferred = planned
-        }
-        for function in functionFallbackOrder(preferred: preferred) {
+        preferredFunction: DepthPro2ResolutionFunction
+    ) throws -> LoadedDepthModel {
+        for function in functionFallbackOrder(preferred: preferredFunction) {
             if let configured = try? MLModel(
                 contentsOf: url,
                 configuration: makeConfiguration(functionName: function.functionName)
@@ -228,7 +297,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                     model: configured,
                     function: function,
                     inputWidth: dimensions.width,
-                    inputHeight: dimensions.height
+                    inputHeight: dimensions.height,
+                    tier: tier
                 )
             }
         }
@@ -240,33 +310,18 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let dimensions = resolvedInputDimensions(of: defaultModel)
             let function = DepthPro2ResolutionFunction.allCases.first(where: {
                 $0.width == dimensions.width && $0.height == dimensions.height
-            })
+            }) ?? preferredFunction
             return LoadedDepthModel(
                 model: defaultModel,
                 function: function,
                 inputWidth: dimensions.width,
-                inputHeight: dimensions.height
+                inputHeight: dimensions.height,
+                tier: tier
             )
         }
-        return nil
-    }
-
-    /// Loads a compiled package preferring the default `res_854x480` function and falling back to
-    /// the package's default function when that name is not present.
-    nonisolated static func loadModel(
-        at url: URL
-    ) -> (model: MLModel, inputWidth: Int, inputHeight: Int)? {
-        if let loaded = loadModel(
-            at: url,
-            tier: .s,
-            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
-            memoryTier: MemoryBudgetMonitor.current().tier,
-            qualityMode: .standard,
-            previousFunction: .res854x480
-        ) {
-            return (loaded.model, loaded.inputWidth, loaded.inputHeight)
-        }
-        return nil
+        throw DepthEstimationError.inferenceFailed(
+            "CoreML could not load \(url.lastPathComponent)."
+        )
     }
 
     /// Reads `(1, 3, H, W)` shape from the loaded function's `frame` input, falling back to the
@@ -292,57 +347,95 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return (fallbackWidth, fallbackHeight)
     }
 
-    /// Hot-swaps the loaded model when the selected tier / installed package changes, and steps
-    /// down to a lower-resolution function when available memory drops a `MemoryBudgetMonitor` tier.
-    private func reloadModelIfNeeded() {
-        let memoryTier = MemoryBudgetMonitor.current().tier
-        guard let target = Self.resolveModelSelection(
+    private func resolveInstalledTarget() -> (tier: DepthPro2ModelTier, compiledURL: URL)? {
+        guard let resolved = Self.resolveModelSelection(
             explicitModelURL: modelURL,
+            root: modelsRootDirectory,
             physicalMemoryBytes: physicalMemoryBytes
-        ) else {
-            model = nil
-            loadedModelURL = nil
-            loadedFunction = nil
-            loadedTier = nil
-            return
+        ), FileManager.default.fileExists(atPath: resolved.compiledURL.path) else {
+            return nil
         }
-        let plan = DepthPro2TierPolicy.executionPlan(
-            tier: target.tier,
+        return resolved
+    }
+
+    private func resolvedPreference() -> DepthPro2ResolutionPreference {
+        if let resolutionPreferenceOverride {
+            return resolutionPreferenceOverride
+        }
+        return ModelDownloader.resolveInitialResolutionPreference(root: modelsRootDirectory)
+    }
+
+    /// Loads (or reuses) the compiled package for `qualityMode`, keeping only one MLModel in RAM.
+    /// All blocking CoreML work runs on the dedicated worker queue under the watchdog budget.
+    private func loadModelIfNeeded(qualityMode: DepthPro2QualityMode) async throws -> LoadedDepthModel? {
+        guard let target = resolveInstalledTarget() else {
+            if loaded != nil { clearLoadedModel() }
+            lastLoadDurationMs = 0
+            return nil
+        }
+        let memoryTier = MemoryBudgetMonitor.current().tier
+        let preference = resolvedPreference()
+        let desiredFunction = DepthPro2TierPolicy.preferredFunction(
             forPhysicalMemoryBytes: physicalMemoryBytes,
-            qualityMode: .standard,
-            memoryTier: memoryTier
-        )
-        let urlChanged = loadedModelURL != target.compiledURL || loadedTier != target.tier
-        let shouldReload: Bool
-        if model == nil || urlChanged {
-            shouldReload = true
-        } else if let loadedFunction {
-            shouldReload = loadedFunction.resolutionRank > plan.function.resolutionRank
-        } else {
-            shouldReload = false
-        }
-        guard shouldReload else { return }
-        let previous = urlChanged ? nil : loadedFunction
-        if let loaded = Self.loadModel(
-            at: target.compiledURL,
             tier: target.tier,
-            physicalMemoryBytes: physicalMemoryBytes,
+            qualityMode: qualityMode,
             memoryTier: memoryTier,
-            qualityMode: .standard,
-            previousFunction: previous
-        ) {
-            model = loaded.model
-            modelInputWidth = loaded.inputWidth
-            modelInputHeight = loaded.inputHeight
-            loadedModelURL = target.compiledURL
-            loadedFunction = loaded.function
-            loadedTier = target.tier
-        } else if urlChanged {
-            // The selected package is missing or unreadable: fall back cleanly.
-            model = nil
-            loadedModelURL = nil
-            loadedFunction = nil
-            loadedTier = nil
+            preference: preference
+        )
+        if let loaded, loadedModelURL == target.compiledURL, loadedTier == target.tier,
+           loaded.function == desiredFunction {
+            lastLoadDurationMs = loadedLoadMs ?? 0
+            return loaded
+        }
+        if loaded != nil {
+            clearLoadedModel()
+        }
+        let generation = unloadGeneration
+        runtime.loadState = .loading(tier: target.tier, function: desiredFunction)
+        runtime.residentMemoryEstimateMB = nil
+        publishRuntime()
+
+        let started = ContinuousClock.now
+        let timeout = DepthInferenceWatchdog.timeoutSeconds(for: qualityMode)
+        let compiledURL = target.compiledURL
+        do {
+            let loadedModel = try await DepthInferenceWatchdog.run(timeoutSeconds: timeout) { [worker] in
+                try await worker.run {
+                    try Self.loadModelSync(
+                        at: compiledURL,
+                        tier: target.tier,
+                        preferredFunction: desiredFunction
+                    )
+                }
+            }
+            let elapsed = Self.milliseconds(from: started, to: ContinuousClock.now)
+            guard generation == unloadGeneration else {
+                // Unloaded while CoreML was compiling (backgrounded / memory warning): discard.
+                runtime.loadState = .unloaded
+                runtime.residentMemoryEstimateMB = nil
+                publishRuntime()
+                return nil
+            }
+            self.loaded = loadedModel
+            self.loadedModelURL = compiledURL
+            self.loadedFunction = loadedModel.function
+            self.loadedTier = target.tier
+            self.loadedLoadMs = elapsed
+            self.lastLoadDurationMs = elapsed
+            let actualFunction = loadedModel.function
+            runtime.loadState = .loaded(tier: target.tier, function: actualFunction, loadMs: elapsed)
+            runtime.lastLoadMs = elapsed
+            runtime.residentMemoryEstimateMB = DepthPro2TierPolicy.residentMemoryEstimateMB(
+                tier: target.tier,
+                function: actualFunction
+            )
+            publishRuntime()
+            return loadedModel
+        } catch {
+            runtime.loadState = .failed(Self.fallbackMessage(for: error))
+            runtime.residentMemoryEstimateMB = nil
+            publishRuntime()
+            throw error
         }
     }
 
@@ -417,38 +510,126 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         try await estimateMetricDepth(for: input, qualityMode: .standard)
     }
 
-    /// Depth estimation with an explicit effort mode. `.standard` uses the single-pass
-    /// `res_1280x720` function on 10+ GB devices; `.ultraExport` switches to `res_1138x640` with
-    /// 2×2 sequential tiles for extra edge fidelity on the same 10+ GB memory budget.
+    /// Depth estimation with an explicit effort mode. `.standard` (Interactive Preview) defaults
+    /// to `res_640x360`; `.ultraExport` (Full Export) defaults to `res_854x480` single-pass.
+    /// Timeouts / CoreML errors publish a non-blocking status and fall back to native depth.
     func estimateMetricDepth(
         for input: DepthEstimationInput,
         qualityMode: DepthPro2QualityMode
     ) async throws -> MetricDepthMap {
-        reloadModelIfNeeded()
-        guard let model else {
-            return try await fallback.estimateMetricDepth(for: input)
+        let started = ContinuousClock.now
+        guard resolveInstalledTarget() != nil else {
+            if loaded != nil { clearLoadedModel() }
+            runtime.loadState = .unloaded
+            let fallbackMap = try await fallback.estimateMetricDepth(for: input)
+            recordFallback(
+                fallbackMap,
+                error: nil,
+                elapsedMs: Self.milliseconds(from: started, to: ContinuousClock.now)
+            )
+            return fallbackMap
         }
+        do {
+            let result = try await runModelPipeline(input: input, qualityMode: qualityMode)
+            return result.map
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let fallbackMap = try await fallback.estimateMetricDepth(for: input)
+            recordFallback(
+                fallbackMap,
+                error: error,
+                elapsedMs: Self.milliseconds(from: started, to: ContinuousClock.now)
+            )
+            return fallbackMap
+        }
+    }
+
+    /// Runs one synthetic frame through the installed model on the worker queue and returns
+    /// exact timing + metric depth range for the Model Installer's Speed Self-Test card.
+    /// Throws the exact CoreML / timeout error instead of silently falling back.
+    func runSelfTest() async throws -> DepthEngineSelfTestResult {
+        do {
+            let synthetic = Self.makeSelfTestInput()
+            let result = try await runModelPipeline(input: synthetic, qualityMode: .standard)
+            var minMeters = Double.greatestFiniteMagnitude
+            var maxMeters = 0.0
+            for value in result.map.inverseDepth {
+                guard value.isFinite, value > Float(Self.minimumNormalizedInverseDepth) else { continue }
+                let meters = 1.0 / Double(value)
+                guard meters.isFinite, meters > 0 else { continue }
+                if meters < minMeters { minMeters = meters }
+                if meters > maxMeters { maxMeters = meters }
+            }
+            guard maxMeters > 0, minMeters.isFinite else {
+                throw DepthEstimationError.noValidDepth
+            }
+            let estimate = DepthPro2TierPolicy.residentMemoryEstimateMB(
+                tier: result.tier,
+                function: result.function
+            )
+            runtime.loadState = .loaded(tier: result.tier, function: result.function, loadMs: result.loadMs)
+            runtime.lastLoadMs = result.loadMs
+            runtime.lastInferenceMs = result.inferenceMs
+            runtime.lastDepthSource = result.map.source
+            runtime.lastOutputResolution = "\(result.map.width)×\(result.map.height)"
+            runtime.residentMemoryEstimateMB = estimate
+            publishRuntime()
+            return DepthEngineSelfTestResult(
+                tier: result.tier,
+                function: result.function,
+                loadMs: result.loadMs,
+                inferenceMs: result.inferenceMs,
+                minDepthMeters: minMeters,
+                maxDepthMeters: maxMeters,
+                residentMemoryEstimateMB: estimate
+            )
+        } catch {
+            recordFailure(error)
+            throw error
+        }
+    }
+
+    // MARK: - CoreML inference pipeline
+
+    private func runModelPipeline(
+        input: DepthEstimationInput,
+        qualityMode: DepthPro2QualityMode
+    ) async throws -> ModelInferenceResult {
         guard input.width > 0, input.height > 0,
               let sourceRGB = input.rgbLinear,
               sourceRGB.count >= input.width * input.height * 3 else {
-            // Without pixels the learned model cannot run; keep the app fully usable.
-            return try await fallback.estimateMetricDepth(for: input)
+            throw DepthEstimationError.invalidInput(
+                "Depth Pro 2 needs width × height × 3 linear RGB pixels."
+            )
+        }
+        guard resolveInstalledTarget() != nil else {
+            throw DepthEstimationError.modelUnavailable
         }
 
-        let equivalentFocalMM = Self.resolvedEquivalentFocalLengthMM(
-            exifFocalLength35mm: input.exifFocalLength35mm,
-            model: model
-        )
-        let modelWidth = modelInputWidth
-        let modelHeight = modelInputHeight
+        guard let loadedModel = try await loadModelIfNeeded(qualityMode: qualityMode) else {
+            throw DepthEstimationError.modelUnavailable
+        }
+        let loadMs = lastLoadDurationMs
+
         let memoryTier = MemoryBudgetMonitor.current().tier
-        let activeTier = loadedTier ?? DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
+        let activeTier = loadedTier ?? loadedModel.tier
+        let function = loadedModel.function
         let plan = DepthPro2TierPolicy.executionPlan(
             tier: activeTier,
             forPhysicalMemoryBytes: physicalMemoryBytes,
             qualityMode: qualityMode,
-            memoryTier: memoryTier
+            memoryTier: memoryTier,
+            preference: resolvedPreference()
         )
+        let equivalentFocalMM = Self.resolvedEquivalentFocalLengthMM(
+            exifFocalLength35mm: input.exifFocalLength35mm,
+            model: loadedModel.model
+        )
+        let modelWidth = loadedModel.inputWidth
+        let modelHeight = loadedModel.inputHeight
+        let timeoutSeconds = DepthInferenceWatchdog.timeoutSeconds(for: qualityMode)
+        let inferenceStart = ContinuousClock.now
 
         // --- Stage 1: global metric baseline (multi-res float16, fresh MLState) ----
         let globalCrop = Self.aspectFillCrop(
@@ -473,15 +654,16 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             cropWidthPx: globalCrop.width,
             modelWidth: modelWidth
         )
-        let globalOutput: ModelDepthOutput = try autoreleasepool {
-            try Self.predictDepth(
-                model: model,
-                inputRGBHalf: globalHalf,
-                inputWidth: modelWidth,
-                inputHeight: modelHeight,
-                focalLengthPxModel: globalFocalPx
-            )
-        }
+        runtime.loadState = .inferring(tier: activeTier, function: function, step: "Global baseline")
+        publishRuntime()
+        let globalOutput = try await predictOnWorker(
+            model: loadedModel.model,
+            inputRGBHalf: globalHalf,
+            inputWidth: modelWidth,
+            inputHeight: modelHeight,
+            focalLengthPxModel: globalFocalPx,
+            timeoutSeconds: timeoutSeconds
+        )
 
         let workingScale = min(
             1.0,
@@ -500,16 +682,22 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             targetHeight: workingHeight
         )
 
-        // 10+ GB RAM standard plan: res_1280x720 single pass (2.25× more pixels per pass than
-        // 854×480 and 3–4× faster than 3×3 tiling). 6–8 GB safe tiering also lands here when
-        // available memory is tight. Ultra Export / 2×2 tiling runs Stages 2–5 below.
+        // iOS policy is always single-pass (`tileGridSide == 1`); Stages 2–5 remain available for
+        // non-iOS / future opt-in plans but are never auto-selected.
         guard plan.tileGridSide > 1 else {
-            return Self.metricMap(
+            let map = Self.metricMap(
                 fromDepthMeters: globalDepthWorking,
                 width: workingWidth,
                 height: workingHeight,
                 equivalentFocalMM: equivalentFocalMM,
                 source: .depthPro2Global
+            )
+            return finishInference(
+                map: map,
+                tier: activeTier,
+                function: function,
+                loadMs: loadMs,
+                inferenceStart: inferenceStart
             )
         }
 
@@ -530,7 +718,13 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             1
         )
 
-        for region in regions {
+        for (tileIndex, region) in regions.enumerated() {
+            runtime.loadState = .inferring(
+                tier: activeTier,
+                function: function,
+                step: "Tile \(tileIndex + 1)/\(regions.count)"
+            )
+            publishRuntime()
             // Each tile is its own independent prediction: aspect-fill crop, fresh MLState.
             let crop = Self.aspectFillCrop(
                 x0: region.x0,
@@ -554,16 +748,14 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 cropWidthPx: crop.width,
                 modelWidth: modelWidth
             )
-            // One tile at a time: feature providers and MLState are released at closure exit.
-            let tileOutput: ModelDepthOutput = try autoreleasepool {
-                try Self.predictDepth(
-                    model: model,
-                    inputRGBHalf: tileHalf,
-                    inputWidth: modelWidth,
-                    inputHeight: modelHeight,
-                    focalLengthPxModel: tileFocalPx
-                )
-            }
+            let tileOutput = try await predictOnWorker(
+                model: loadedModel.model,
+                inputRGBHalf: tileHalf,
+                inputWidth: modelWidth,
+                inputHeight: modelHeight,
+                focalLengthPxModel: tileFocalPx,
+                timeoutSeconds: timeoutSeconds
+            )
 
             let wx0 = max(
                 Int((Double(region.x0) * Double(workingWidth) / Double(input.width)).rounded()),
@@ -673,13 +865,153 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             height: workingHeight,
             sigmaPx: TiledDepthFusion.defaultFusionSigma(width: workingWidth)
         )
-        return Self.metricMap(
+        let fusedMap = Self.metricMap(
             fromDepthMeters: fusedDepth,
             width: workingWidth,
             height: workingHeight,
             equivalentFocalMM: equivalentFocalMM,
             source: .depthPro2Tiled
         )
+        return finishInference(
+            map: fusedMap,
+            tier: activeTier,
+            function: function,
+            loadMs: loadMs,
+            inferenceStart: inferenceStart
+        )
+    }
+
+    private func finishInference(
+        map: MetricDepthMap,
+        tier: DepthPro2ModelTier,
+        function: DepthPro2ResolutionFunction,
+        loadMs: Double,
+        inferenceStart: ContinuousClock.Instant
+    ) -> ModelInferenceResult {
+        let inferenceMs = Self.milliseconds(from: inferenceStart, to: ContinuousClock.now)
+        runtime.loadState = .loaded(tier: tier, function: function, loadMs: loadMs)
+        runtime.lastLoadMs = loadMs
+        runtime.lastInferenceMs = inferenceMs
+        runtime.lastDepthSource = map.source
+        runtime.lastOutputResolution = "\(map.width)×\(map.height)"
+        runtime.residentMemoryEstimateMB = DepthPro2TierPolicy.residentMemoryEstimateMB(
+            tier: tier,
+            function: function
+        )
+        publishRuntime()
+        return ModelInferenceResult(
+            map: map,
+            tier: tier,
+            function: function,
+            loadMs: loadMs,
+            inferenceMs: inferenceMs
+        )
+    }
+
+    /// Runs one CoreML prediction (`model.makeState()` + `prediction(from:using:)`) on the
+    /// dedicated blocking-CoreML worker queue with the effort-appropriate watchdog.
+    private func predictOnWorker(
+        model: MLModel,
+        inputRGBHalf: [Float16],
+        inputWidth: Int,
+        inputHeight: Int,
+        focalLengthPxModel: Double,
+        timeoutSeconds: Double
+    ) async throws -> ModelDepthOutput {
+        let modelBox = QueueConfinedBox(model)
+        let inputBox = QueueConfinedBox(inputRGBHalf)
+        return try await DepthInferenceWatchdog.run(timeoutSeconds: timeoutSeconds) { [worker] in
+            try await worker.run {
+                try autoreleasepool {
+                    try Self.predictDepth(
+                        model: modelBox.value,
+                        inputRGBHalf: inputBox.value,
+                        inputWidth: inputWidth,
+                        inputHeight: inputHeight,
+                        focalLengthPxModel: focalLengthPxModel
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Fallback status recording
+
+    /// Non-blocking status copy for a timeout or CoreML failure.
+    nonisolated static func fallbackMessage(for error: Error) -> String {
+        if let estimationError = error as? DepthEstimationError,
+           case .timedOut = estimationError {
+            return timeoutFallbackMessage
+        }
+        return failureFallbackMessage
+    }
+
+    private func recordFallback(
+        _ map: MetricDepthMap,
+        error: Error?,
+        elapsedMs: Double
+    ) {
+        if let error {
+            runtime.loadState = .failed(Self.fallbackMessage(for: error))
+            runtime.residentMemoryEstimateMB = nil
+            if let estimationError = error as? DepthEstimationError,
+               case .timedOut = estimationError,
+               loaded != nil {
+                clearLoadedModel()
+            }
+        }
+        runtime.lastInferenceMs = elapsedMs
+        runtime.lastDepthSource = map.source
+        runtime.lastOutputResolution = "\(map.width)×\(map.height)"
+        publishRuntime()
+    }
+
+    private func recordFailure(_ error: Error) {
+        runtime.loadState = .failed(Self.fallbackMessage(for: error))
+        runtime.residentMemoryEstimateMB = nil
+        publishRuntime()
+    }
+
+    // MARK: - Self-test fixture
+
+    /// Deterministic 320×240 linear-RGB synthetic scene with a horizon and checker texture so the
+    /// Depth Pro 2 network produces a non-degenerate metric depth range.
+    nonisolated static func makeSelfTestInput() -> DepthEstimationInput {
+        let width = 320
+        let height = 240
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            let fy = Float(y) / Float(max(height - 1, 1))
+            for x in 0..<width {
+                let fx = Float(x) / Float(max(width - 1, 1))
+                let horizon = fy < 0.55
+                    ? 0.72 - 0.25 * abs(fx - 0.5)
+                    : 0.12 + 0.18 * (1.0 - fy)
+                let checker: Float = ((x / 16) + (y / 16)) % 2 == 0 ? 0.06 : -0.04
+                let base = min(max(horizon + checker, 0.02), 0.92)
+                let index = (y * width + x) * 3
+                rgb[index] = base * 1.04
+                rgb[index + 1] = base * 0.98
+                rgb[index + 2] = base * 0.90
+            }
+        }
+        return DepthEstimationInput(
+            width: width,
+            height: height,
+            rgbLinear: rgb,
+            exifFocalLength35mm: 24.0
+        )
+    }
+
+    private static func milliseconds(
+        from start: ContinuousClock.Instant,
+        to end: ContinuousClock.Instant
+    ) -> Double {
+        let components = start.duration(to: end).components
+        let seconds = Double(components.seconds) * 1_000.0
+        let attoseconds = Double(components.attoseconds) / 1_000_000_000_000_000.0
+        let value = seconds + attoseconds
+        return value.isFinite ? max(value, 0) : 0
     }
 
     // MARK: - Tiling geometry
@@ -939,7 +1271,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
     }
 
-    // MARK: - CoreML inference
+    // MARK: - CoreML inference (runs only on DepthPro2WorkerQueue)
 
     private nonisolated static func predictDepth(
         model: MLModel,

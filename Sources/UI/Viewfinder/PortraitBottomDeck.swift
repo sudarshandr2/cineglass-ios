@@ -1,11 +1,13 @@
 import SwiftUI
 
-/// Portrait bottom thumb-zone deck: three crisp floating refractive-glass rows above the home
-/// indicator, strictly bounded by `ViewfinderLayoutMetrics`:
+/// Portrait bottom thumb-zone instrument deck: three crisp rows above the home indicator with
+/// at least 12 pt breathing room, strictly bounded by `ViewfinderLayoutMetrics`:
 ///
-/// 1. Centered six-stop focal / lens capsule with the glowing amber active halo.
+/// 1. Scrollable physical hardware focal-stop strip (`13 · 24 · 28 · 35 · 48 · 100 · 200`)
+///    with the glowing amber active ring + compact Cinema Glass pill (`Q 28` / `HC 80`).
 /// 2. `RAW` badge · unified `ISO | S | EV | WB` telemetry capsule · `AF`/`MF` bracket button.
-/// 3. Last-capture thumbnail · Optics drawer · crimson cinema shutter · Grid/Reset · golden Film Reel.
+/// 3. Last-capture thumbnail · Optics drawer · 72 pt crimson cinema shutter · Grid/Reset ·
+///    golden Film Reel.
 struct PortraitBottomDeck: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -13,9 +15,11 @@ struct PortraitBottomDeck: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            FocalLengthCapsule(appState: appState, height: layout.focalCapsule.height)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HardwareFocalStopsStrip(appState: appState, height: layout.focalCapsule.height)
                 .viewfinderPlacement(layout.focalCapsule)
+
+            CinemaGlassPill(appState: appState)
+                .viewfinderPlacement(layout.cinemaGlassPill)
 
             RAWBadgePill(
                 isRAWEnabled: appState.isRAWEnabled,

@@ -6,9 +6,11 @@ import UIKit
 ///
 /// No per-frame Metal / Core Image processing ever touches the live preview stream: the layer
 /// renders frames directly from the actor-owned `AVCaptureSession`. The only MainActor camera
-/// touch point is attaching the session and applying the interface `videoRotationAngle` to the
+/// touch points are attaching the session and applying the interface `videoRotationAngle` to the
 /// preview layer's connection (so Portrait, Landscape Left, and Landscape Right previews are
-/// always upright).
+/// always upright). Stage 9A.1: rotation is resolved inside `PreviewLayerView.layoutSubviews()`
+/// on the main thread and reported back through `onVideoRotationAngleChanged` so the photo output
+/// connection follows without ever reconfiguring or tearing down the capture session.
 struct PreviewViewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession
     let geometry: HardwareCameraGeometry
@@ -22,6 +24,9 @@ struct PreviewViewRepresentable: UIViewRepresentable {
     /// The memberwise initializer keeps its existing signature; callers that omit this get the
     /// Stage 1 `onTapToFocus` behavior.
     var onTapToFocusAtPoint: (@MainActor (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void)?
+    /// Called on the main thread when the preview layer resolves a new interface rotation angle
+    /// from its window scene; used only to sync the photo-output connection.
+    var onVideoRotationAngleChanged: (@MainActor (CGFloat) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -29,12 +34,12 @@ struct PreviewViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewLayerView {
         let view = PreviewLayerView()
-        view.backgroundColor = UIColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
         if let previewLayer = view.previewLayer {
             previewLayer.videoGravity = .resizeAspectFill
             previewLayer.session = session
-            Self.applyRotation(videoRotationAngle, to: previewLayer)
         }
+        view.updatePreferredRotationAngle(videoRotationAngle)
+        view.onRotationAngleResolved = onVideoRotationAngleChanged
         let tapRecognizer = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.handleTap(_:))
@@ -54,20 +59,9 @@ struct PreviewViewRepresentable: UIViewRepresentable {
             if previewLayer.session !== session {
                 previewLayer.session = session
             }
-            Self.applyRotation(videoRotationAngle, to: previewLayer)
         }
-    }
-
-    /// Applies the rotation to the preview layer's connection only (never touches the session or
-    /// any capture device). Skips unsupported angles so UIKit can never raise an exception.
-    @MainActor
-    private static func applyRotation(_ angle: CGFloat, to previewLayer: AVCaptureVideoPreviewLayer) {
-        guard let connection = previewLayer.connection else { return }
-        let normalized = CameraVideoRotation.normalizedAngle(angle)
-        guard connection.isVideoRotationAngleSupported(normalized) else { return }
-        if connection.videoRotationAngle != normalized {
-            connection.videoRotationAngle = normalized
-        }
+        uiView.onRotationAngleResolved = onVideoRotationAngleChanged
+        uiView.updatePreferredRotationAngle(videoRotationAngle)
     }
 
     @MainActor

@@ -5,27 +5,35 @@ import Foundation
 
 /// Dedicated non-`MainActor` serial actor that exclusively owns the AVFoundation capture stack.
 ///
-/// The actor's serial executor is the dedicated serial session queue required by
-/// `AVCaptureSession` — no GCD queues are used. Zero `AVCaptureSession` / device / output calls
-/// happen on `MainActor`; the only MainActor touch point is attaching `AVCaptureVideoPreviewLayer`
-/// through `PreviewSessionBox`.
-///
-/// Stage 9A — **Universal physical hardware discovery**:
-/// * The session binds directly to **physical** back cameras (Ultra Wide, Main Wide, Telephoto)
-///   discovered by `HardwareLensCatalog` — never the virtual multi-camera device — so
-///   `isExposureModeSupported(.custom)` is `true` and manual shutter / ISO / focus / WB work.
-/// * Switching between physical lenses swaps the `AVCaptureDeviceInput` cleanly inside
-///   `beginConfiguration()` / `commitConfiguration()` and refreshes RAW / depth capabilities.
-/// * Selecting a Virtual Cinema Glass profile (`HC 50`, `Q 28`, …) automatically selects the best
-///   matching physical lens + clean zoom factor; direct physical lens / crop selection is also
-///   supported at any time.
+/// Stage 9A.1 — **Resilient startup on physical iPhones (iPhone 17 Pro Max / iOS 27)**:
+/// * **Dedicated camera session queue.** Every blocking `AVCaptureSession` mutation
+///   (`beginConfiguration()`, `commitConfiguration()`, `startRunning()`, `stopRunning()`) runs on
+///   `CameraSessionQueue` (`com.cineglass.camera.session`) bridged through checked continuations,
+///   so Swift's cooperative pool and the MainActor are never starved while the camera starts or
+///   stops. Settings, Darkroom, Model Installer, and lens controls stay responsive.
+/// * **`.inputPriority` before `activeFormat`.** The session preset is set to `.inputPriority`
+///   before any physical `device.activeFormat` assignment (assigning a 48MP Pro format while
+///   `sessionPreset == .photo` can fail `startRunning()`).
+/// * **Safe ProRAW / dimension clamping.** `photoOutput.isAppleProRAWSupported` is only consulted
+///   after the device input + photo output are attached and a compatible format is committed;
+///   `photoOutput.maxPhotoDimensions` is clamped to an exact member of
+///   `device.activeFormat.supportedMaxPhotoDimensions`; `device.videoZoomFactor` is strictly
+///   clamped to `1.0...min(videoMaxZoomFactor, 15.0)`.
+/// * **Automatic safe fallback.** If an aggressive configuration or `startRunning()` still fails,
+///   the actor rolls back inside `beginConfiguration()` / `commitConfiguration()` to
+///   `sessionPreset = .photo` + the default Main Wide camera (`.builtInWideAngleCamera`) without
+///   the video-data tap and starts the session instead of surfacing `"Camera Unavailable"`.
+/// * **Guarded lifecycle.** `isStarting` prevents duplicate concurrent starts; background/foreground
+///   stop and restart reuse the already-configured session.
 actor CameraActor {
     /// Thread-safe box holding the actor-owned session for the preview layer.
     nonisolated let preview: PreviewSessionBox
     /// Low-resolution ~6 fps luminance tap feeding the live histogram (attached during configuration).
     nonisolated let histogramTap = LiveHistogramTap()
 
-    private let session: AVCaptureSession
+    private let sessionBox: QueueConfinedBox<AVCaptureSession>
+    private var session: AVCaptureSession { sessionBox.value }
+    private let sessionQueue = CameraSessionQueue.shared
     private let pipeline = CapturePipeline()
     private var device: AVCaptureDevice?
     private var deviceInput: AVCaptureDeviceInput?
@@ -37,6 +45,9 @@ actor CameraActor {
     private var flashMode: CameraFlashMode = .off
     private var isConfigured = false
     private var isRunning = false
+    private var isStarting = false
+    /// `true` when the session rolled back to `.photo` + built-in wide after an aggressive failure.
+    private(set) var didUseSafeFallback = false
 
     // MARK: Stage 9A physical hardware state
 
@@ -48,7 +59,7 @@ actor CameraActor {
 
     init() {
         let session = AVCaptureSession()
-        self.session = session
+        self.sessionBox = QueueConfinedBox(session)
         self.preview = PreviewSessionBox(session: session)
     }
 
@@ -56,45 +67,93 @@ actor CameraActor {
 
     /// Requests camera authorization, configures the session once on the default Main 24mm
     /// physical lens, and starts it immediately. Call as early as possible at app launch to hit
-    /// the < 400 ms first-frame budget.
+    /// the < 400 ms first-frame budget. If startup fails, automatically rolls back to the safe
+    /// `.photo` + built-in wide configuration and retries.
     func prepareAndStart() async throws {
         if isRunning { return }
+        if isStarting { return }
+        isStarting = true
+        defer { isStarting = false }
+
         let discovered = HardwareLensCatalog.discoverBackPhysicalDevices()
         // Check hardware presence first so the Simulator fails fast with `.cameraUnavailable`
         // instead of prompting for camera permission it cannot use.
         guard let initialDevice = discovered.first(where: { HardwareLensCatalog.kind(for: $0) == .wide }) ?? discovered.first else {
             throw CameraError.cameraUnavailable
         }
-        if !isConfigured {
-            try await ensureAuthorization()
-            try configureSession(initialDevice: initialDevice, discovered: discovered)
+        do {
+            if !isConfigured {
+                try await ensureAuthorization()
+                try await configureSession(initialDevice: initialDevice, discovered: discovered)
+            }
+            guard let device else { throw CameraError.cameraUnavailable }
+            try await startRunningOnSessionQueue()
+            isRunning = true
+            await applyCurrentStateToHardware(on: device)
+        } catch let error as CameraError {
+            switch error {
+            case .permissionDenied, .cameraUnavailable, .captureFailed, .unsupportedManualControl:
+                throw error
+            case .configurationFailed:
+                try await recoverAfterFailedStart(discovered: discovered)
+            }
+        } catch {
+            try await recoverAfterFailedStart(discovered: discovered)
         }
-        guard let device else { throw CameraError.cameraUnavailable }
-
-        session.startRunning()
-        isRunning = session.isRunning
-        guard isRunning else {
-            throw CameraError.configurationFailed("The capture session failed to start.")
-        }
-
-        applyCurrentStateToHardware(on: device)
     }
 
-    /// Stops the capture session (keeps the configured session for reuse).
-    func stop() {
-        histogramTap.finishStreams()
-        guard session.isRunning else {
+    /// Automatic safe fallback: `.photo` preset + default Main Wide (`.builtInWideAngleCamera`).
+    private func recoverAfterFailedStart(discovered: [AVCaptureDevice]) async throws {
+        do {
+            try await recoverWithSafeSession(discovered: discovered)
+            try await startRunningOnSessionQueue()
+            isRunning = true
+            if let device {
+                await applyCurrentStateToHardware(on: device)
+            }
+        } catch {
             isRunning = false
-            return
+            throw CameraError.configurationFailed("The capture session failed to start.")
         }
-        session.stopRunning()
+    }
+
+    /// Runs the blocking `startRunning()` call on the dedicated camera session queue.
+    private func startRunningOnSessionQueue() async throws {
+        let sessionBox = self.sessionBox
+        let running: Bool = try await sessionQueue.run {
+            let session = sessionBox.value
+            if !session.isRunning {
+                session.startRunning()
+            }
+            return session.isRunning
+        }
+        guard running else {
+            throw CameraError.configurationFailed("The capture session failed to start.")
+        }
+    }
+
+    /// Stops the capture session on the camera session queue (keeps the configured session for reuse).
+    func stop() async {
+        histogramTap.finishStreams()
+        let sessionBox = self.sessionBox
+        let wasActive = isRunning || session.isRunning
+        if wasActive {
+            _ = try? await sessionQueue.run {
+                let session = sessionBox.value
+                if session.isRunning {
+                    session.stopRunning()
+                }
+                return session.isRunning
+            }
+        }
         isRunning = false
     }
 
     // MARK: - Orientation, flash, live histogram, hardware catalog
 
     /// Updates the photo-output rotation for the active interface orientation
-    /// (Portrait `90°`, Landscape Left `180°`, Landscape Right `0°`).
+    /// (Portrait `90°`, Landscape Left `180°`, Landscape Right `0°`). This only touches the
+    /// `AVCapturePhotoOutput` connection — it never reconfigures the capture session.
     func setVideoRotationAngle(_ angle: CGFloat) {
         videoRotationAngle = pipeline.updateVideoRotationAngle(angle)
     }
@@ -139,14 +198,14 @@ actor CameraActor {
     func setCaptureMode(
         _ mode: CaptureProcessingMode,
         resolution: CaptureProcessingMode.Resolution? = nil
-    ) -> CaptureProcessingMode.Resolution? {
+    ) async -> CaptureProcessingMode.Resolution? {
         captureMode = mode
         let resolved = resolvedCaptureResolution(requested: resolution, mode: mode)
         captureResolution = resolved
         if isConfigured {
             // Pre-warm the RAW pipeline at mode selection so the shutter press does not pay the
             // Apple ProRAW ↔ Bayer RAW reconfiguration cost.
-            ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolved))
+            await ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolved))
         }
         return resolved
     }
@@ -162,31 +221,36 @@ actor CameraActor {
     }
 
     /// Toggles `AVCapturePhotoOutput.isAppleProRAWEnabled` when the physical lens only exposes
-    /// Bayer RAW formats while ProRAW is disabled (or vice versa), inside a configuration block.
-    private func ensureRawPipeline(prefersProRAW: Bool) {
+    /// Bayer RAW formats while ProRAW is disabled (or vice versa), inside a configuration block
+    /// executed on the dedicated camera session queue.
+    private func ensureRawPipeline(prefersProRAW: Bool) async {
         let wantsProRAW = prefersProRAW && pipeline.isAppleProRAWSupportedByOutput
         if wantsProRAW {
             guard !pipeline.capabilities.isAppleProRAWEnabled else { return }
-            session.beginConfiguration()
-            _ = pipeline.setAppleProRAWEnabled(true)
-            session.commitConfiguration()
-            _ = pipeline.refreshCapabilities()
-            updateActiveDescriptorCapabilities()
+            await setAppleProRAWEnabledOnSession(true)
             return
         }
         // Bayer-preferred path: if a Bayer RAW format is already offered, nothing to do.
         if pipeline.capabilities.supportsBayerRAW { return }
         guard pipeline.isAppleProRAWSupportedByOutput, pipeline.capabilities.isAppleProRAWEnabled else { return }
-        session.beginConfiguration()
-        _ = pipeline.setAppleProRAWEnabled(false)
-        session.commitConfiguration()
-        _ = pipeline.refreshCapabilities()
+        await setAppleProRAWEnabledOnSession(false)
         if !pipeline.capabilities.supportsBayerRAW {
             // This lens / format has no Bayer RAW at all: restore ProRAW so capture still gets RAW.
+            await setAppleProRAWEnabledOnSession(true)
+        }
+    }
+
+    private func setAppleProRAWEnabledOnSession(_ enabled: Bool) async {
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        _ = try? await sessionQueue.run {
+            let session = sessionBox.value
+            let pipeline = pipelineBox.value
             session.beginConfiguration()
-            _ = pipeline.setAppleProRAWEnabled(true)
+            _ = pipeline.setAppleProRAWEnabled(enabled)
             session.commitConfiguration()
             _ = pipeline.refreshCapabilities()
+            return true
         }
         updateActiveDescriptorCapabilities()
     }
@@ -197,7 +261,7 @@ actor CameraActor {
     /// and clean zoom factor for `lens.equivalentFocalLength35mm` (e.g. `HC 80` 51mm → Main 24mm
     /// @ 2.125×, `Q 28` → Main 24mm @ 1.17×, `HC 150` 93mm → Main 24mm @ 3.875×).
     @discardableResult
-    func selectLens(_ lens: LensProfile, autoZoom: Bool = true) throws -> CameraTelemetry {
+    func selectLens(_ lens: LensProfile, autoZoom: Bool = true) async throws -> CameraTelemetry {
         activeLens = lens
         controlState.lensID = lens.id
         controlState.aperture = lens.defaultAperture
@@ -205,7 +269,7 @@ actor CameraActor {
         controlState.targetFocalLength35mm = lens.equivalentFocalLength35mm
 
         if isConfigured, device != nil {
-            try aimHardware(
+            try await aimHardware(
                 atFocalLength35mm: lens.equivalentFocalLength35mm,
                 autoZoom: autoZoom,
                 preferredLensID: nil,
@@ -218,12 +282,12 @@ actor CameraActor {
     /// Manual focal override (`13...120mm`): routes to the best physical lens for the target and
     /// applies the exact zoom instantly for zero-latency scrubbing.
     @discardableResult
-    func setManualFocalLength(_ focalLength35mm: Double) throws -> CameraTelemetry {
+    func setManualFocalLength(_ focalLength35mm: Double) async throws -> CameraTelemetry {
         let clamped = FocalLengthMapper.clampFocalLength35mm(focalLength35mm)
         controlState.isFocalLengthManual = true
         controlState.targetFocalLength35mm = clamped
         if isConfigured, device != nil {
-            try aimHardware(
+            try await aimHardware(
                 atFocalLength35mm: clamped,
                 autoZoom: false,
                 preferredLensID: nil,
@@ -239,7 +303,7 @@ actor CameraActor {
     func selectPhysicalLens(
         _ descriptorID: String,
         cropFocalLength35mm: Double? = nil
-    ) throws -> CameraTelemetry {
+    ) async throws -> CameraTelemetry {
         guard let descriptor = catalog.first(where: { $0.id == descriptorID }),
               let targetDevice = devicesByID[descriptorID] else {
             throw CameraError.configurationFailed("That physical lens is not available on this device.")
@@ -256,7 +320,7 @@ actor CameraActor {
         controlState.targetFocalLength35mm = stop.focalLength35mm
         controlState.isFocalLengthManual = false
         if isConfigured {
-            try activatePhysicalDevice(targetDevice)
+            try await activatePhysicalDevice(targetDevice)
             if let device {
                 try ManualExposureController.setZoomImmediately(on: device, to: CGFloat(stop.zoomFactor))
             }
@@ -373,7 +437,7 @@ actor CameraActor {
         captureMode = mode
         let resolvedResolution = resolvedCaptureResolution(requested: resolution, mode: mode)
         captureResolution = resolvedResolution
-        ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolvedResolution))
+        await ensureRawPipeline(prefersProRAW: prefersProRAW(mode: mode, resolution: resolvedResolution))
         let activeDescriptor = activePhysicalLens() ?? descriptor
 
         let clampedTarget = FocalLengthMapper.clampFocalLength35mm(state.targetFocalLength35mm)
@@ -437,6 +501,11 @@ actor CameraActor {
         lastMapping
     }
 
+    /// `true` when the active session is configured and running.
+    func isSessionRunning() -> Bool {
+        isRunning
+    }
+
     // MARK: - Authorization
 
     private func ensureAuthorization() async throws {
@@ -453,41 +522,79 @@ actor CameraActor {
         }
     }
 
-    // MARK: - Session configuration
+    // MARK: - Session configuration (always on CameraSessionQueue)
 
-    private func configureSession(initialDevice: AVCaptureDevice, discovered: [AVCaptureDevice]) throws {
-        let input: AVCaptureDeviceInput
+    private struct ConfiguredSessionResult: Sendable {
+        let input: QueueConfinedBox<AVCaptureDeviceInput>
+    }
+
+    private func configureSession(initialDevice: AVCaptureDevice, discovered: [AVCaptureDevice]) async throws {
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let histogramTap = self.histogramTap
+        let rotation = videoRotationAngle
+        let initialBox = QueueConfinedBox(initialDevice)
+
+        let result: ConfiguredSessionResult
         do {
-            input = try AVCaptureDeviceInput(device: initialDevice)
-        } catch {
-            throw CameraError.configurationFailed("Unable to open the back camera input.")
-        }
+            result = try await sessionQueue.run {
+                let session = sessionBox.value
+                let pipeline = pipelineBox.value
+                let target = initialBox.value
+                let input: AVCaptureDeviceInput
+                do {
+                    input = try AVCaptureDeviceInput(device: target)
+                } catch {
+                    throw CameraError.configurationFailed("Unable to open the back camera input.")
+                }
 
-        session.beginConfiguration()
-        if session.canSetSessionPreset(.photo) {
-            session.sessionPreset = .photo
-        }
-        guard session.canAddInput(input) else {
-            session.commitConfiguration()
-            throw CameraError.configurationFailed("The capture session rejected the camera input.")
-        }
-        session.addInput(input)
+                session.beginConfiguration()
+                // Stage 9A.1: `.inputPriority` BEFORE any `device.activeFormat` assignment —
+                // assigning a 48MP Pro format while `sessionPreset == .photo` can fail startup.
+                if session.canSetSessionPreset(.inputPriority) {
+                    session.sessionPreset = .inputPriority
+                }
+                guard session.canAddInput(input) else {
+                    session.commitConfiguration()
+                    throw CameraError.configurationFailed("The capture session rejected the camera input.")
+                }
+                session.addInput(input)
+                do {
+                    try pipeline.attach(to: session)
+                } catch {
+                    session.commitConfiguration()
+                    throw error
+                }
+                Self.applyBestPhotoFormat(on: target)
+                // Clamp maxPhotoDimensions strictly to an exact member of the active format.
+                if let clamped = Self.clampedPhotoDimensions(of: target) {
+                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                }
+                pipeline.updateVideoRotationAngle(rotation)
+                histogramTap.configure(with: session)
+                session.commitConfiguration()
 
-        do {
-            try pipeline.attach(to: session)
-        } catch {
-            session.commitConfiguration()
+                // Probe RAW / depth capabilities after the commit, then enable depth delivery
+                // inside its own configuration block when the hardware reports support.
+                let caps = pipeline.refreshCapabilities()
+                if caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled {
+                    session.beginConfiguration()
+                    pipeline.setOutputDepthDeliveryEnabled(true)
+                    session.commitConfiguration()
+                    _ = pipeline.refreshCapabilities()
+                }
+                return ConfiguredSessionResult(input: QueueConfinedBox(input))
+            }
+        } catch let error as CameraError {
             throw error
+        } catch {
+            throw CameraError.configurationFailed(error.localizedDescription)
         }
-        Self.applyBestPhotoFormat(on: initialDevice)
-        pipeline.prepareForActiveFormat(maxPhotoDimensions: Self.largestPhotoDimension(of: initialDevice.activeFormat))
-        pipeline.updateVideoRotationAngle(videoRotationAngle)
-        histogramTap.configure(with: session)
-        session.commitConfiguration()
 
         device = initialDevice
-        deviceInput = input
+        deviceInput = result.input.value
         activePhysicalLensID = initialDevice.uniqueID
+        didUseSafeFallback = false
 
         // Build the physical catalog after the active format is known.
         var map: [String: AVCaptureDevice] = [:]
@@ -496,26 +603,111 @@ actor CameraActor {
             map[candidate.uniqueID] = candidate
             descriptors.append(HardwareLensCatalog.inspect(candidate))
         }
+        if map[initialDevice.uniqueID] == nil {
+            map[initialDevice.uniqueID] = initialDevice
+            descriptors.append(HardwareLensCatalog.inspect(initialDevice))
+        }
         devicesByID = map
         catalog = descriptors
-
-        // Probe RAW / depth capabilities for the initial physical lens and enable output depth
-        // delivery inside a configuration block when the hardware reports support.
-        var caps = pipeline.refreshCapabilities()
-        if caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled {
-            session.beginConfiguration()
-            pipeline.setOutputDepthDeliveryEnabled(true)
-            session.commitConfiguration()
-            caps = pipeline.refreshCapabilities()
-        }
+        sortCatalog()
         updateActiveDescriptorCapabilities()
-        let descriptor = activePhysicalLens()
-        geometry = makePhysicalGeometry(for: descriptor, device: initialDevice)
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: initialDevice)
+        isConfigured = true
+    }
+
+    /// Automatic safe fallback: `sessionPreset = .photo` + default Main Wide
+    /// (`.builtInWideAngleCamera`), ProRAW/depth reset, video-data histogram tap detached.
+    private func recoverWithSafeSession(discovered: [AVCaptureDevice]) async throws {
+        guard let fallbackDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            ?? discovered.first(where: { HardwareLensCatalog.kind(for: $0) == .wide })
+            ?? discovered.first else {
+            throw CameraError.cameraUnavailable
+        }
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let histogramTap = self.histogramTap
+        let rotation = videoRotationAngle
+        let fallbackBox = QueueConfinedBox(fallbackDevice)
+
+        let result: ConfiguredSessionResult
+        do {
+            result = try await sessionQueue.run {
+                let session = sessionBox.value
+                let pipeline = pipelineBox.value
+                let target = fallbackBox.value
+                let input: AVCaptureDeviceInput
+                do {
+                    input = try AVCaptureDeviceInput(device: target)
+                } catch {
+                    throw CameraError.configurationFailed("Unable to open the default Main Wide camera.")
+                }
+
+                session.beginConfiguration()
+                // Safe rollback preset: `.photo` lets AVFoundation pick a compatible format.
+                if session.canSetSessionPreset(.photo) {
+                    session.sessionPreset = .photo
+                }
+                // Detach the aggressive video-data tap and drop every previous input.
+                histogramTap.detach(from: session)
+                for existing in session.inputs {
+                    session.removeInput(existing)
+                }
+                if !session.outputs.contains(pipeline.photoOutput),
+                   session.canAddOutput(pipeline.photoOutput) {
+                    session.addOutput(pipeline.photoOutput)
+                }
+                pipeline.prepareForSafeFallback()
+                guard session.canAddInput(input) else {
+                    session.commitConfiguration()
+                    throw CameraError.configurationFailed("The fallback wide camera was rejected by the capture session.")
+                }
+                session.addInput(input)
+                pipeline.updateVideoRotationAngle(rotation)
+                session.commitConfiguration()
+
+                // Post-commit: the `.photo` preset has now chosen the device's compatible format.
+                // Check ProRAW support only now (after input + output + commit) and clamp
+                // maxPhotoDimensions to an exact member of the active format.
+                if let clamped = Self.clampedPhotoDimensions(of: target) {
+                    session.beginConfiguration()
+                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                    session.commitConfiguration()
+                }
+                _ = pipeline.refreshCapabilities()
+                return ConfiguredSessionResult(input: QueueConfinedBox(input))
+            }
+        } catch let error as CameraError {
+            throw error
+        } catch {
+            throw CameraError.configurationFailed(error.localizedDescription)
+        }
+
+        device = fallbackDevice
+        deviceInput = result.input.value
+        activePhysicalLensID = fallbackDevice.uniqueID
+        didUseSafeFallback = true
+
+        var map: [String: AVCaptureDevice] = [:]
+        var descriptors: [PhysicalLensDescriptor] = []
+        for candidate in discovered {
+            map[candidate.uniqueID] = candidate
+            descriptors.append(HardwareLensCatalog.inspect(candidate))
+        }
+        if map[fallbackDevice.uniqueID] == nil {
+            map[fallbackDevice.uniqueID] = fallbackDevice
+            descriptors.append(HardwareLensCatalog.inspect(fallbackDevice))
+        }
+        devicesByID = map
+        catalog = descriptors
+        sortCatalog()
+        updateActiveDescriptorCapabilities()
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: fallbackDevice)
         isConfigured = true
     }
 
     /// Chooses the highest photo-quality format (48MP-capable on modern Pro iPhones) from the
     /// device's format list when it offers more resolution than the preset-selected format.
+    /// Called with `sessionPreset == .inputPriority` so the format assignment is legal.
     private static func applyBestPhotoFormat(on target: AVCaptureDevice) {
         let currentDim = largestPhotoDimension(of: target.activeFormat)
         let candidates = target.formats.filter(\.isHighestPhotoQualitySupported)
@@ -532,64 +724,119 @@ actor CameraActor {
             target.activeFormat = best
             target.unlockForConfiguration()
         } catch {
-            // Keep the session preset's active format if the device rejects the switch.
+            // Keep the active format if the device rejects the switch; the session still starts.
+        }
+    }
+
+    /// Every valid frame size advertised by a format, as pure `PhotoDimensions`.
+    private static func photoDimensions(from dimensions: [CMVideoDimensions]) -> [PhotoDimensions] {
+        dimensions.compactMap { dimension in
+            let width = Int(dimension.width)
+            let height = Int(dimension.height)
+            return width > 0 && height > 0 ? PhotoDimensions(width: width, height: height) : nil
         }
     }
 
     private static func largestPhotoDimension(of format: AVCaptureDevice.Format) -> PhotoDimensions {
+        let supported = photoDimensions(from: format.supportedMaxPhotoDimensions)
         var best = PhotoDimensions(width: 0, height: 0)
-        for dimension in format.supportedMaxPhotoDimensions {
-            let candidate = PhotoDimensions(width: Int(dimension.width), height: Int(dimension.height))
-            if candidate.isValid, candidate.pixelCount > best.pixelCount {
-                best = candidate
-            }
+        for candidate in supported where candidate.isValid && candidate.pixelCount > best.pixelCount {
+            best = candidate
         }
         return best
     }
 
-    /// Switches the capture session to another physical lens inside a single configuration block.
-    private func activatePhysicalDevice(_ target: AVCaptureDevice) throws {
+    /// Clamps the largest supported photo frame to an exact member of
+    /// `device.activeFormat.supportedMaxPhotoDimensions` via `CameraSessionPolicy`.
+    private static func clampedPhotoDimensions(of device: AVCaptureDevice) -> PhotoDimensions? {
+        let supported = photoDimensions(from: device.activeFormat.supportedMaxPhotoDimensions)
+        return CameraSessionPolicy.clampedPhotoDimensions(nil, supported: supported)
+    }
+
+    private struct DeviceActivationResult: Sendable {
+        let input: QueueConfinedBox<AVCaptureDeviceInput>
+        let inspected: PhysicalLensDescriptor
+    }
+
+    /// Switches the capture session to another physical lens on the camera session queue.
+    private func activatePhysicalDevice(_ target: AVCaptureDevice) async throws {
         if target.uniqueID == device?.uniqueID {
             return
         }
-        let newInput: AVCaptureDeviceInput
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let targetBox = QueueConfinedBox(target)
+        let previousInputBox = deviceInput.map { QueueConfinedBox($0) }
+        let rotation = videoRotationAngle
+
+        let result: DeviceActivationResult
         do {
-            newInput = try AVCaptureDeviceInput(device: target)
-        } catch {
-            throw CameraError.configurationFailed(
-                "Unable to open the \(HardwareLensCatalog.kind(for: target).displayName) camera input."
-            )
-        }
-        let previousInput = deviceInput
-        session.beginConfiguration()
-        if let previousInput, session.inputs.contains(previousInput) {
-            session.removeInput(previousInput)
-        }
-        if session.canSetSessionPreset(.photo) {
-            session.sessionPreset = .photo
-        }
-        guard session.canAddInput(newInput) else {
-            if let previousInput, session.canAddInput(previousInput) {
-                session.addInput(previousInput)
+            result = try await sessionQueue.run {
+                let session = sessionBox.value
+                let pipeline = pipelineBox.value
+                let newDevice = targetBox.value
+                let previousInput = previousInputBox?.value
+                let newInput: AVCaptureDeviceInput
+                do {
+                    newInput = try AVCaptureDeviceInput(device: newDevice)
+                } catch {
+                    throw CameraError.configurationFailed(
+                        "Unable to open the \(HardwareLensCatalog.kind(for: newDevice).displayName) camera input."
+                    )
+                }
+
+                session.beginConfiguration()
+                // `.inputPriority` before assigning the new physical lens's activeFormat.
+                if session.canSetSessionPreset(.inputPriority) {
+                    session.sessionPreset = .inputPriority
+                }
+                if let previousInput, session.inputs.contains(previousInput) {
+                    session.removeInput(previousInput)
+                }
+                guard session.canAddInput(newInput) else {
+                    if let previousInput, session.canAddInput(previousInput) {
+                        session.addInput(previousInput)
+                    }
+                    session.commitConfiguration()
+                    throw CameraError.configurationFailed(
+                        "The capture session rejected the \(HardwareLensCatalog.kind(for: newDevice).displayName) camera input."
+                    )
+                }
+                session.addInput(newInput)
+                Self.applyBestPhotoFormat(on: newDevice)
+                if let clamped = Self.clampedPhotoDimensions(of: newDevice) {
+                    pipeline.prepareForActiveFormat(maxPhotoDimensions: clamped)
+                }
+                pipeline.updateVideoRotationAngle(rotation)
+                session.commitConfiguration()
+
+                let caps = pipeline.refreshCapabilities()
+                if caps.isDepthDataDeliverySupported != pipeline.isOutputDepthDeliveryEnabled {
+                    session.beginConfiguration()
+                    pipeline.setOutputDepthDeliveryEnabled(caps.isDepthDataDeliverySupported)
+                    session.commitConfiguration()
+                    _ = pipeline.refreshCapabilities()
+                }
+                let inspected = HardwareLensCatalog.inspect(newDevice)
+                return DeviceActivationResult(
+                    input: QueueConfinedBox(newInput),
+                    inspected: inspected
+                )
             }
-            session.commitConfiguration()
-            throw CameraError.configurationFailed(
-                "The capture session rejected the \(HardwareLensCatalog.kind(for: target).displayName) camera input."
-            )
+        } catch let error as CameraError {
+            throw error
+        } catch {
+            throw CameraError.configurationFailed(error.localizedDescription)
         }
-        session.addInput(newInput)
-        Self.applyBestPhotoFormat(on: target)
-        pipeline.prepareForActiveFormat(maxPhotoDimensions: Self.largestPhotoDimension(of: target.activeFormat))
-        session.commitConfiguration()
 
         device = target
-        deviceInput = newInput
+        deviceInput = result.input.value
         activePhysicalLensID = target.uniqueID
         pipeline.updateVideoRotationAngle(videoRotationAngle)
 
         // Re-inspect the now-active lens (its active format is authoritative for resolutions) and
         // refresh RAW / depth capabilities for the new physical input.
-        let refreshed = HardwareLensCatalog.inspect(target)
+        let refreshed = result.inspected
         if let index = catalog.firstIndex(where: { $0.id == target.uniqueID }) {
             catalog[index] = refreshed
         } else {
@@ -597,14 +844,6 @@ actor CameraActor {
         }
         devicesByID[target.uniqueID] = target
         sortCatalog()
-
-        let caps = pipeline.refreshCapabilities()
-        if caps.isDepthDataDeliverySupported != pipeline.isOutputDepthDeliveryEnabled {
-            session.beginConfiguration()
-            pipeline.setOutputDepthDeliveryEnabled(caps.isDepthDataDeliverySupported)
-            session.commitConfiguration()
-            _ = pipeline.refreshCapabilities()
-        }
         updateActiveDescriptorCapabilities()
         geometry = makePhysicalGeometry(for: activePhysicalLens(), device: target)
         // Manual exposure / focus / white balance are per-device: carry the actor's state over.
@@ -617,7 +856,7 @@ actor CameraActor {
         autoZoom: Bool,
         preferredLensID: String?,
         preferredZoom: Double?
-    ) throws {
+    ) async throws {
         let match = HardwareLensCatalog.bestMatch(targetFocalLength35mm: target, in: catalog)
         guard let lensID = preferredLensID ?? match?.lensID,
               let targetDevice = devicesByID[lensID] else {
@@ -635,7 +874,7 @@ actor CameraActor {
             return
         }
 
-        try activatePhysicalDevice(targetDevice)
+        try await activatePhysicalDevice(targetDevice)
         guard let activeDescriptor = activePhysicalLens() else { return }
         let desiredZoom: Double
         if let preferredZoom {
@@ -747,9 +986,9 @@ actor CameraActor {
         )
     }
 
-    private func applyCurrentStateToHardware(on device: AVCaptureDevice) {
+    private func applyCurrentStateToHardware(on device: AVCaptureDevice) async {
         if isConfigured {
-            try? aimHardware(
+            try? await aimHardware(
                 atFocalLength35mm: controlState.targetFocalLength35mm,
                 autoZoom: false,
                 preferredLensID: nil,

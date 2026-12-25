@@ -67,7 +67,9 @@ final class DarkroomState {
     private(set) var renderedImage: UIImage?
     private(set) var imageAspectRatio: CGFloat = 3.0 / 2.0
     private(set) var depthMap: MetricDepthMap?
-    private(set) var depthSourceLabel = "Pending"
+    private(set) var depthSourceLabel = "Preparing…"
+    /// Live Depth Pro 2 runtime snapshot (load state, ms, source, memory estimate).
+    private(set) var depthRuntime = DepthEngineRuntimeSnapshot.idle
     private(set) var fullPixelWidth = 0
     private(set) var fullPixelHeight = 0
 
@@ -127,6 +129,7 @@ final class DarkroomState {
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var exportPhaseTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var depthRuntimeTask: Task<Void, Never>?
     @ObservationIgnored private var hasStarted = false
     @ObservationIgnored private var openGeneration = 0
     @ObservationIgnored private var exportGeneration = 0
@@ -243,6 +246,16 @@ final class DarkroomState {
         if !hasStarted {
             hasStarted = true
             await modelInstaller.start()
+            let estimator = DepthPro2CoreMLEstimator.shared
+            let runtimeStream = await estimator.runtimeStream()
+            depthRuntimeTask?.cancel()
+            depthRuntimeTask = Task { [weak self] in
+                for await snapshot in runtimeStream {
+                    guard !Task.isCancelled, let self else { break }
+                    self.depthRuntime = snapshot
+                }
+            }
+            depthRuntime = await estimator.runtimeSnapshot()
             await refreshLibrary()
         }
         if let initialSessionId, sessions.contains(where: { $0.id == initialSessionId }) {
@@ -309,7 +322,7 @@ final class DarkroomState {
         sourcePreviewImage = nil
         renderedImage = nil
         depthMap = nil
-        depthSourceLabel = "Pending"
+        depthSourceLabel = "Preparing…"
         fullPixelWidth = 0
         fullPixelHeight = 0
         previewRenderMilliseconds = nil
@@ -351,7 +364,7 @@ final class DarkroomState {
             restoredDepth = nil
         }
         depthMap = restoredDepth
-        depthSourceLabel = restoredDepth.map { Self.depthSourceLabel(for: $0.source) } ?? "Pending"
+        depthSourceLabel = restoredDepth.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
         renderedImage = loaded.previewJPEGData.flatMap { UIImage(data: $0) }
         previewRenderMilliseconds = nil
         previewSource = nil
@@ -707,7 +720,7 @@ final class DarkroomState {
     private func absorbDepth(_ map: MetricDepthMap?, sessionId: UUID) {
         isEstimatingDepth = false
         guard let map else {
-            depthSourceLabel = depthMap.map { Self.depthSourceLabel(for: $0.source) } ?? "Pending"
+            depthSourceLabel = depthMap.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
             return
         }
         depthSourceLabel = Self.depthSourceLabel(for: map.source)
@@ -979,8 +992,46 @@ final class DarkroomState {
 
     // MARK: - Static formatting helpers
 
+    /// Live, actionable depth-engine chip copy for the Darkroom canvas:
+    /// `"Depth Pro 2 · Running…"` → `"Depth Pro 2 S · 410 ms"` or `"AVDepthData"` / `"Fallback"`.
+    var liveDepthStatusText: String {
+        switch depthRuntime.loadState {
+        case .loading(let tier, _):
+            return "Depth Pro 2 \(tier.shortName) · Running…"
+        case .inferring(let tier, _, _):
+            return "Depth Pro 2 \(tier.shortName) · Running…"
+        case .loaded(let tier, _, _):
+            if let ms = depthRuntime.lastInferenceMs, ms.isFinite, ms >= 0 {
+                return "Depth Pro 2 \(tier.shortName) · \(Int(ms.rounded())) ms"
+            }
+            return "Depth Pro 2 \(tier.shortName) · Ready"
+        case .failed:
+            return depthMap?.source == .avDepthData || depthRuntime.lastDepthSource == .avDepthData
+                ? "AVDepthData"
+                : "Fallback"
+        case .unloaded:
+            if isEstimatingDepth {
+                return "Depth Pro 2 · Running…"
+            }
+            if let source = depthMap?.source ?? depthRuntime.lastDepthSource {
+                switch source {
+                case .depthPro2Tiled, .depthPro2Global:
+                    if let ms = depthRuntime.lastInferenceMs, ms.isFinite, ms >= 0 {
+                        return "Depth Pro 2 · \(Int(ms.rounded())) ms"
+                    }
+                    return "Depth Pro 2 · Ready"
+                case .avDepthData:
+                    return "AVDepthData"
+                case .heuristicFallback:
+                    return "Fallback"
+                }
+            }
+            return "Preparing depth…"
+        }
+    }
+
     static func depthSourceLabel(for source: DepthSource?) -> String {
-        guard let source else { return "Pending" }
+        guard let source else { return "Preparing…" }
         switch source {
         case .depthPro2Tiled: return "Depth Pro 2 · Tiled 3×3"
         case .depthPro2Global: return "Depth Pro 2 · Global"
@@ -990,7 +1041,7 @@ final class DarkroomState {
     }
 
     static func depthSourceBadge(for source: DepthSource?) -> String {
-        guard let source else { return "PENDING" }
+        guard let source else { return "DEPTH" }
         switch source {
         case .depthPro2Tiled, .depthPro2Global: return "DEPTH PRO 2"
         case .avDepthData: return "AVDEPTHDATA"

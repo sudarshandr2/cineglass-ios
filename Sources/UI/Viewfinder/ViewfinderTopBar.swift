@@ -1,9 +1,14 @@
 import SwiftUI
 
-/// Shared top floating glass bar for both orientations: Settings / Depth Pro 2 gear, flash mode,
-/// live histogram pill, prominent Film Stock pill with the golden 35 mm canister, and the
-/// Aspect / Lens pill. Every control is positioned from `ViewfinderLayoutMetrics` so the row is
-/// strictly bounded to the 16 pt content region.
+/// Top instrument deck for the Stage 9A.1 viewfinder.
+///
+/// * **Portrait (two compact rows strictly below the status bar / Dynamic Island):**
+///   - Row A: Settings/Model gear (amber dot when Depth Pro 2 isn't installed), Flash toggle,
+///     compact Film Stock canister pill (`500T · 2383`), Aspect Ratio pill (`4:3` / `3:2`).
+///   - Row B: Mode menu (`NATIVE FILM` / `PROCESS 0` / `PRORAW MAX` / `APPLE MAX`), dynamic
+///     Resolution menu (`12MP` / `24MP` / `48MP`), tiny live Histogram sparkline.
+/// * **Landscape:** the original single glass row (settings, flash, histogram, film stock, aspect
+///   + lens caption). Every control is positioned from `ViewfinderLayoutMetrics`.
 struct ViewfinderTopBar: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -12,32 +17,24 @@ struct ViewfinderTopBar: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            GlassCircleButton(
-                label: "Settings and Depth Pro 2 model",
-                value: isDepthModelReady ? "Depth Pro 2 installed" : "Depth Pro 2 not installed, fallback active",
-                hint: "Opens the Depth Pro 2 model installer.",
-                diameter: layout.settingsButton.width,
-                showsAmberDot: !isDepthModelReady,
-                action: onOpenSettings
-            ) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: layout.settingsButton.width * 0.38, weight: .semibold))
-            }
-            .viewfinderPlacement(layout.settingsButton)
+            settingsButton
+                .viewfinderPlacement(layout.settingsButton)
 
-            GlassCircleButton(
-                label: "Flash",
-                value: appState.flashMode.accessibilityLabel,
-                hint: "Cycles flash off, auto, and on.",
-                diameter: layout.flashButton.width,
-                isActive: appState.flashMode.isActive,
-                action: { appState.cycleFlashMode() }
-            ) {
-                Image(systemName: appState.flashMode.symbolName)
-                    .font(.system(size: layout.flashButton.width * 0.38, weight: .semibold))
-                    .contentTransition(.symbolEffect(.replace))
+            flashButton
+                .viewfinderPlacement(layout.flashButton)
+
+            filmStockPill
+                .viewfinderPlacement(layout.filmStockPill)
+
+            aspectPill
+                .viewfinderPlacement(layout.aspectPill)
+
+            if layout.orientation == .portrait {
+                modeMenu
+                    .viewfinderPlacement(layout.modeMenuPill)
+                resolutionMenu
+                    .viewfinderPlacement(layout.resolutionMenuPill)
             }
-            .viewfinderPlacement(layout.flashButton)
 
             if layout.histogramPill.width > 0 {
                 LiveHistogramPill(
@@ -46,14 +43,39 @@ struct ViewfinderTopBar: View {
                 )
                 .viewfinderPlacement(layout.histogramPill)
             }
-
-            filmStockPill
-                .viewfinderPlacement(layout.filmStockPill)
-
-            aspectPill
-                .viewfinderPlacement(layout.aspectPill)
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
+    }
+
+    // MARK: - Row A circular controls
+
+    private var settingsButton: some View {
+        GlassCircleButton(
+            label: "Settings and Depth Pro 2 model",
+            value: isDepthModelReady ? "Depth Pro 2 installed" : "Depth Pro 2 not installed, fallback active",
+            hint: "Opens the Depth Pro 2 model installer.",
+            diameter: layout.settingsButton.width,
+            showsAmberDot: !isDepthModelReady,
+            action: onOpenSettings
+        ) {
+            Image(systemName: "gearshape")
+                .font(.system(size: layout.settingsButton.width * 0.38, weight: .semibold))
+        }
+    }
+
+    private var flashButton: some View {
+        GlassCircleButton(
+            label: "Flash",
+            value: appState.flashMode.accessibilityLabel,
+            hint: "Cycles flash off, auto, and on.",
+            diameter: layout.flashButton.width,
+            isActive: appState.flashMode.isActive,
+            action: { appState.cycleFlashMode() }
+        ) {
+            Image(systemName: appState.flashMode.symbolName)
+                .font(.system(size: layout.flashButton.width * 0.38, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
+        }
     }
 
     // MARK: - Film stock pill
@@ -86,7 +108,7 @@ struct ViewfinderTopBar: View {
         .accessibilityHint("Opens the film stock selector.")
     }
 
-    // MARK: - Aspect / lens pill
+    // MARK: - Aspect ratio pill
 
     private var aspectPill: some View {
         Button {
@@ -99,7 +121,7 @@ struct ViewfinderTopBar: View {
                 Text(aspectCaption)
                     .font(layout.orientation == .landscape
                         ? .footnote.weight(.semibold)
-                        : .caption.weight(.semibold))
+                        : .footnote.weight(.bold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.66)
@@ -111,13 +133,13 @@ struct ViewfinderTopBar: View {
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel("Aspect frame guide and lens")
+        .accessibilityLabel("Aspect frame guide")
         .accessibilityValue(aspectAccessibilityValue)
         .accessibilityHint("Cycles native, 4 by 3, 3 by 2, 1.85 to 1, and 2.39 to 1.")
     }
 
     private var isAspectHighlighted: Bool {
-        appState.controlState.isApertureManual || appState.selectedFrameGuide != .lensNative
+        appState.selectedFrameGuide != .lensNative
     }
 
     private var aspectCaption: String {
@@ -126,13 +148,7 @@ struct ViewfinderTopBar: View {
             let lensName = appState.selectedLens?.engravingLabel ?? "No lens"
             return "\(ratio) | \(lensName)"
         }
-        let lensToken: String
-        if appState.controlState.isApertureManual {
-            lensToken = ParameterScale.formatAperture(appState.controlState.aperture)
-        } else {
-            lensToken = appState.selectedLens?.dialName ?? "—"
-        }
-        return "\(ratio) · \(lensToken)"
+        return ratio
     }
 
     private var aspectAccessibilityValue: String {
@@ -142,5 +158,81 @@ struct ViewfinderTopBar: View {
         let lensName = appState.selectedLens?.engravingLabel ?? "No lens"
         let aperture = ParameterScale.formatAperture(appState.controlState.aperture)
         return "\(guide), \(lensName), \(aperture)"
+    }
+
+    // MARK: - Portrait Row B — capture mode menu
+
+    private var modeMenu: some View {
+        Menu {
+            ForEach(CaptureProcessingMode.allCases) { mode in
+                Button {
+                    appState.setCaptureMode(mode)
+                } label: {
+                    Text("\(appState.captureMode == mode ? "✓ " : "")\(mode.displayName) · \(mode.badgeLabel)")
+                }
+            }
+        } label: {
+            capturePillLabel(
+                title: appState.captureMode.shortLabel,
+                systemImage: "camera.filters",
+                highlighted: appState.captureMode != .nativeFilm
+            )
+        }
+        .accessibilityLabel("Capture mode")
+        .accessibilityValue("\(appState.captureMode.displayName). \(appState.captureMode.accessibilityDescription)")
+        .accessibilityHint("Opens the Process Zero, Native Film, ProRAW Max, and Apple Max capture modes.")
+    }
+
+    // MARK: - Portrait Row B — dynamic resolution menu
+
+    private var resolutionMenu: some View {
+        let available = appState.availableResolutionsForCaptureMode
+        return Menu {
+            if available.isEmpty {
+                Text("No resolution available for this mode on this lens")
+            } else {
+                ForEach(available) { resolution in
+                    Button {
+                        appState.setCaptureResolution(resolution)
+                    } label: {
+                        Text("\(appState.effectiveCaptureResolution == resolution ? "✓ " : "")\(resolution.label)")
+                    }
+                }
+            }
+        } label: {
+            capturePillLabel(
+                title: appState.effectiveCaptureResolutionLabel,
+                systemImage: "rectangle.and.text.magnifyingglass",
+                highlighted: appState.effectiveCaptureResolution != .mp12
+            )
+        }
+        .accessibilityLabel("Capture resolution")
+        .accessibilityValue(appState.effectiveCaptureResolutionLabel)
+        .accessibilityHint("Opens the 12, 24, and 48 megapixel choices supported by this mode and lens.")
+    }
+
+    private func capturePillLabel(
+        title: String,
+        systemImage: String,
+        highlighted: Bool
+    ) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .bold))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.62)
+            Spacer(minLength: 2)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .heavy))
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .cineGlassPill(isActive: highlighted, tone: .control)
+        .contentShape(Capsule())
     }
 }

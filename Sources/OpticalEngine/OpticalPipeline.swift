@@ -434,7 +434,7 @@ actor OpticalPipeline {
         self.psfBaker = baker
         self.cocEngine = coc
         self.lutGenerator = DistortionLUTGenerator()
-        self.depthEstimator = depthEstimator ?? DepthPro2CoreMLEstimator()
+        self.depthEstimator = depthEstimator ?? DepthPro2CoreMLEstimator.shared
         self.dummyLayerTexture = dummy
     }
 
@@ -482,8 +482,14 @@ actor OpticalPipeline {
                 exifFocalLength35mm: request.exifFocalLength35mm,
                 depthArchive: request.depthArchive
             )
+            let depthQuality: DepthPro2QualityMode = request.qualityTier == .interactivePreview
+                ? .standard
+                : .ultraExport
             do {
-                depthMap = try await depthEstimator.estimateMetricDepth(for: input)
+                depthMap = try await depthEstimator.estimateMetricDepth(
+                    for: input,
+                    qualityMode: depthQuality
+                )
             } catch {
                 throw OpticalPipelineError.depthEstimationFailed(error.localizedDescription)
             }

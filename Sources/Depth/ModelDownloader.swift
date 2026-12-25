@@ -385,6 +385,8 @@ actor ModelDownloader {
     private(set) var state: ModelAssetState
     /// Currently selected package tier (restored from disk or auto-picked from physical RAM).
     private(set) var activeTier: DepthPro2ModelTier
+    /// Persisted Depth Resolution picker preference (`Auto (Fast)` / `640×360` / `854×480` / `896×512`).
+    private(set) var resolutionPreference: DepthPro2ResolutionPreference
     /// Physical RAM used for the recommended tier (injectable for tests).
     private let physicalMemoryBytes: UInt64
     private var continuations: [UUID: AsyncStream<ModelAssetState>.Continuation] = [:]
@@ -401,6 +403,7 @@ actor ModelDownloader {
         let recommended = DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
         let tier = Self.resolveInitialTier(root: root, preferred: recommended)
         self.activeTier = tier
+        self.resolutionPreference = Self.resolveInitialResolutionPreference(root: root)
         let compiled = Self.compiledModelURL(in: root, manifest: .depthPro2(for: tier))
         if FileManager.default.fileExists(atPath: compiled.path) {
             self.state = .ready(compiledURL: compiled)
@@ -426,8 +429,21 @@ actor ModelDownloader {
         root.appendingPathComponent("\(manifest.modelID).mlmodelc", isDirectory: true)
     }
 
+    /// Persisted Depth Resolution preference (`auto` / `res_640x360` / `res_854x480` /
+    /// `res_896x512`), stored alongside the active tier in `model-selection.json`.
+    nonisolated static func resolveInitialResolutionPreference(root: URL) -> DepthPro2ResolutionPreference {
+        let selectionURL = root.appendingPathComponent(selectionSettingsFileName)
+        guard let data = try? Data(contentsOf: selectionURL),
+              let stored = try? JSONDecoder().decode([String: String].self, from: data),
+              let raw = stored["resolution"],
+              let saved = DepthPro2ResolutionPreference(rawValue: raw) else {
+            return .auto
+        }
+        return saved
+    }
+
     /// Initial tier: persisted user selection → recommended tier if installed → first installed
-    /// package → recommended tier for this device's physical RAM (B on 10+ GB, S otherwise).
+    /// package → recommended tier for this device's physical RAM (S on iPhones).
     nonisolated static func resolveInitialTier(root: URL, preferred: DepthPro2ModelTier) -> DepthPro2ModelTier {
         let selectionURL = root.appendingPathComponent(selectionSettingsFileName)
         if let data = try? Data(contentsOf: selectionURL),
@@ -447,10 +463,17 @@ actor ModelDownloader {
         return preferred
     }
 
-    private nonisolated static func persistSelection(_ tier: DepthPro2ModelTier, root: URL) {
+    private nonisolated static func persistSelection(
+        _ tier: DepthPro2ModelTier,
+        resolution: DepthPro2ResolutionPreference,
+        root: URL
+    ) {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(["tier": tier.rawValue])
+            let data = try JSONEncoder().encode([
+                "tier": tier.rawValue,
+                "resolution": resolution.rawValue
+            ])
             try data.write(to: root.appendingPathComponent(selectionSettingsFileName), options: .atomic)
         } catch {
             // Selection persistence is best-effort; the in-memory tier still drives this session.
@@ -465,6 +488,21 @@ actor ModelDownloader {
     /// Currently selected package tier.
     func currentTier() -> DepthPro2ModelTier {
         activeTier
+    }
+
+    /// Currently persisted Depth Resolution preference.
+    func currentResolutionPreference() -> DepthPro2ResolutionPreference {
+        resolutionPreference
+    }
+
+    /// Persists the Depth Resolution picker choice alongside the active tier.
+    @discardableResult
+    func selectResolutionPreference(
+        _ preference: DepthPro2ResolutionPreference
+    ) -> DepthPro2ResolutionPreference {
+        resolutionPreference = preference
+        Self.persistSelection(activeTier, resolution: preference, root: modelsRootDirectory)
+        return preference
     }
 
     /// Recommended package tier for this device's physical RAM (B on 10+ GB, S otherwise).
@@ -482,7 +520,7 @@ actor ModelDownloader {
     @discardableResult
     func selectTier(_ tier: DepthPro2ModelTier) -> ModelAssetState {
         activeTier = tier
-        Self.persistSelection(tier, root: modelsRootDirectory)
+        Self.persistSelection(tier, resolution: resolutionPreference, root: modelsRootDirectory)
         let compiled = compiledModelURL(for: tier)
         let newState: ModelAssetState = fileManager.fileExists(atPath: compiled.path)
             ? .ready(compiledURL: compiled)
@@ -724,7 +762,7 @@ actor ModelDownloader {
             let destination = try installPackage(at: stagedPackage, manifest: manifest)
             try? fileManager.removeItem(at: stagedPackage)
             activeTier = resolvedTier
-            Self.persistSelection(resolvedTier, root: modelsRootDirectory)
+            Self.persistSelection(resolvedTier, resolution: resolutionPreference, root: modelsRootDirectory)
             setState(.ready(compiledURL: destination))
             return destination
         } catch {
@@ -818,7 +856,7 @@ actor ModelDownloader {
             let destination = try installPackage(at: packageURL, manifest: manifest)
             if let tier = DepthPro2ModelTier.from(modelID: manifest.modelID) {
                 activeTier = tier
-                Self.persistSelection(tier, root: modelsRootDirectory)
+                Self.persistSelection(tier, resolution: resolutionPreference, root: modelsRootDirectory)
             }
             setState(.ready(compiledURL: destination))
             return destination
@@ -899,7 +937,7 @@ actor ModelDownloader {
 
             let destination = try installPackage(at: packageURL, manifest: manifest)
             activeTier = detectedTier
-            Self.persistSelection(detectedTier, root: modelsRootDirectory)
+            Self.persistSelection(detectedTier, resolution: resolutionPreference, root: modelsRootDirectory)
             setState(.ready(compiledURL: destination))
             return destination
         } catch {

@@ -1,11 +1,13 @@
 import Foundation
 import Observation
 
-/// MainActor view model for the Stage 7/8/9A Model Installer sheet and the Darkroom's Depth Pro 2
-/// status indicator. Subscribes to `ModelDownloader.stateStream()`, mirrors each lifecycle
-/// transition (download %, SHA-256 verification, CoreML compilation, ready, failure), and exposes
-/// the three official Apple packages (`S` fast / `B` pro recommended / `L` ultra) plus the active
-/// resolution function selected by `DepthPro2TierPolicy`.
+/// MainActor view model for the Stage 7/8/9A.1 Model Installer sheet and the Darkroom's
+/// Depth Pro 2 status indicator. Subscribes to `ModelDownloader.stateStream()` and the live
+/// `DepthPro2CoreMLEstimator.runtimeStream()`, mirrors each lifecycle transition (download %,
+/// SHA-256 verification, CoreML compilation, ready, failure) plus live engine load / inference
+/// telemetry, and exposes the three official Apple packages (`S` recommended / `B` pro / `L`
+/// experimental) plus the persisted Depth Resolution picker (`Auto` / `640×360` / `854×480` /
+/// `896×512`) and Speed Self-Test / Unload-from-RAM controls.
 @MainActor
 @Observable
 final class ModelInstallerModel {
@@ -19,12 +21,24 @@ final class ModelInstallerModel {
     var sha256Hex: String = ""
     /// Package tier currently selected in the installer (`S` / `B` / `L`).
     private(set) var selectedTier: DepthPro2ModelTier = .s
-    /// Tier recommended for this device's physical RAM (B on 10+ GB, S otherwise).
+    /// Tier recommended for this device's physical RAM (S — Recommended on iPhone).
     private(set) var recommendedTier: DepthPro2ModelTier = .s
+    /// Persisted Depth Resolution picker choice (saved alongside the active tier).
+    private(set) var selectedResolutionPreference: DepthPro2ResolutionPreference = .auto
     /// Tiers whose compiled `.mlmodelc` already exists on disk.
     private(set) var installedTiers: [DepthPro2ModelTier] = []
-    /// Resolution function the estimator will run for the selected tier on this device.
-    private(set) var activeResolutionLabel: String = DepthPro2ResolutionFunction.res854x480.label
+    /// Resolution function the estimator runs for Interactive Preview (`.standard`).
+    private(set) var activeResolutionLabel: String = DepthPro2ResolutionFunction.res640x360.label
+    /// Resolution function the estimator runs for Full Export (`.ultraExport`).
+    private(set) var exportResolutionLabel: String = DepthPro2ResolutionFunction.res854x480.label
+    /// Live Depth Pro 2 engine runtime snapshot (load state, ms, source, memory estimate).
+    private(set) var depthRuntime: DepthEngineRuntimeSnapshot = .idle
+    /// `true` while the one-shot Speed Self-Test is running inside the sheet.
+    private(set) var isRunningSelfTest = false
+    /// Exact self-test result (`Load: X ms · Inference: Y ms · Depth range: Z m`).
+    private(set) var selfTestResult: DepthEngineSelfTestResult?
+    /// Exact self-test failure text when the model isn't installed or inference throws.
+    private(set) var selfTestErrorMessage: String?
     private(set) var lastError: String?
     private(set) var infoMessage: String?
     private(set) var hasStarted = false
@@ -32,27 +46,38 @@ final class ModelInstallerModel {
     private(set) var hasUnsavedFieldEdits = false
 
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var runtimeTask: Task<Void, Never>?
     @ObservationIgnored private var hasLoadedFields = false
     private let downloader: ModelDownloader
+    private let estimator: DepthPro2CoreMLEstimator
     private let physicalMemoryBytes: UInt64
 
     init(
         downloader: ModelDownloader = .shared,
+        estimator: DepthPro2CoreMLEstimator = .shared,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
         self.downloader = downloader
+        self.estimator = estimator
         self.physicalMemoryBytes = physicalMemoryBytes
         let recommended = DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
         self.recommendedTier = recommended
         self.selectedTier = recommended
         self.activeResolutionLabel = DepthPro2TierPolicy.preferredFunction(
             forPhysicalMemoryBytes: physicalMemoryBytes,
-            tier: recommended
+            tier: recommended,
+            qualityMode: .standard
+        ).label
+        self.exportResolutionLabel = DepthPro2TierPolicy.preferredFunction(
+            forPhysicalMemoryBytes: physicalMemoryBytes,
+            tier: recommended,
+            qualityMode: .ultraExport
         ).label
     }
 
     deinit {
         streamTask?.cancel()
+        runtimeTask?.cancel()
     }
 
     // MARK: - Derived display state
@@ -88,12 +113,40 @@ final class ModelInstallerModel {
         case .verifying:
             "Hashing the downloaded files"
         case .compiling:
-            "MLModel.compileModel · \(activeResolutionLabel)"
+            "MLModel.compileModel · \(activeResolutionLabel) · CPU+GPU"
         case .ready:
-            "\(selectedTier.modelID) · \(activeResolutionLabel) · ANE + GPU (.all) · fresh MLState per pass"
+            "\(selectedTier.modelID) · \(activeResolutionLabel) preview / \(exportResolutionLabel) export · CPU+GPU · fresh MLState per pass"
         case .failed(let message):
             message
         }
+    }
+
+    /// Active tier + preview resolution + backend (`S · 640×360 · GPU`) shown on the runtime card.
+    var runtimePlanSummary: String {
+        let memoryTier = MemoryBudgetMonitor.current().tier
+        let plannedFunction = DepthPro2TierPolicy.preferredFunction(
+            forPhysicalMemoryBytes: physicalMemoryBytes,
+            tier: selectedTier,
+            qualityMode: .standard,
+            memoryTier: memoryTier,
+            preference: selectedResolutionPreference
+        )
+        return depthRuntime.summary(fallbackTier: selectedTier, fallbackFunction: plannedFunction)
+    }
+
+    /// Live badge title (`Loaded in RAM` / `Unloaded` / `Loading…` / `Inferring…` / `Failed`).
+    var runtimeBadgeTitle: String {
+        depthRuntime.loadState.badgeTitle
+    }
+
+    /// Self-test summary line shown in amber after a successful run.
+    var selfTestSummary: String? {
+        selfTestResult?.summary
+    }
+
+    /// `true` when an `MLModel` is reported resident and can be unloaded without deleting weights.
+    var canUnloadModelFromRAM: Bool {
+        depthRuntime.loadState.isResident
     }
 
     /// Short label for compact badges in the Darkroom top bar.
@@ -152,6 +205,7 @@ final class ModelInstallerModel {
             }
             recommendedTier = await downloader.recommendedTier()
             selectedTier = await downloader.currentTier()
+            selectedResolutionPreference = await downloader.currentResolutionPreference()
             refreshResolutionLabel()
             let stream = await downloader.stateStream()
             streamTask?.cancel()
@@ -161,17 +215,26 @@ final class ModelInstallerModel {
                     self.apply(state)
                 }
             }
+            let runtimeStream = await estimator.runtimeStream()
+            runtimeTask?.cancel()
+            runtimeTask = Task { [weak self] in
+                for await snapshot in runtimeStream {
+                    guard !Task.isCancelled, let self else { break }
+                    self.depthRuntime = snapshot
+                }
+            }
         }
         _ = await downloader.refreshActiveTierState()
         installedTiers = await downloader.installedTiers()
         refreshResolutionLabel()
+        depthRuntime = await estimator.runtimeSnapshot()
     }
 
-    // MARK: - Tier selection
+    // MARK: - Tier & resolution selection
 
-    /// Switches between the official `S` (51 MB), `B` (188 MB, Pro Recommended), and `L` (891 MB,
-    /// Ultra) packages. Installed tiers become `.ready` immediately; missing tiers show the
-    /// download CTA for that exact package.
+    /// Switches between the official `S` (51 MB, Recommended on iPhone), `B` (188 MB, Pro
+    /// Quality) and `L` (891 MB, Experimental) packages. Installed tiers become `.ready`
+    /// immediately; missing tiers show the download CTA for that exact package.
     func selectTier(_ tier: DepthPro2ModelTier) async {
         guard !isBusy, tier != selectedTier else { return }
         selectedTier = tier
@@ -180,6 +243,42 @@ final class ModelInstallerModel {
         refreshResolutionLabel()
         assetState = await downloader.selectTier(tier)
         installedTiers = await downloader.installedTiers()
+    }
+
+    /// Persists the Depth Resolution picker (`Auto (Fast)` / `640×360` / `854×480` / `896×512`)
+    /// alongside the active tier and updates the preview / export labels.
+    func selectResolutionPreference(_ preference: DepthPro2ResolutionPreference) async {
+        guard preference != selectedResolutionPreference else { return }
+        selectedResolutionPreference = preference
+        refreshResolutionLabel()
+        _ = await downloader.selectResolutionPreference(preference)
+    }
+
+    /// Runs one synthetic frame through the installed model and records the exact
+    /// `Load: X ms · Inference: Y ms · Depth range: Z m` (or the exact failure reason).
+    func runSpeedSelfTest() async {
+        guard !isRunningSelfTest else { return }
+        isRunningSelfTest = true
+        selfTestResult = nil
+        selfTestErrorMessage = nil
+        defer { isRunningSelfTest = false }
+        do {
+            let result = try await estimator.runSelfTest()
+            selfTestResult = result
+            depthRuntime = await estimator.runtimeSnapshot()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            selfTestErrorMessage = message
+            depthRuntime = await estimator.runtimeSnapshot()
+        }
+    }
+
+    /// Drops the resident `MLModel` from RAM without deleting downloaded weights from disk.
+    func unloadModelFromRAM() async {
+        await estimator.unloadModel()
+        depthRuntime = await estimator.runtimeSnapshot()
+        selfTestResult = nil
+        infoMessage = "Depth Pro 2 unloaded from RAM. Weights stay on disk and reload lazily next time."
     }
 
     // MARK: - Actions
@@ -264,6 +363,8 @@ final class ModelInstallerModel {
         infoMessage = nil
         do {
             try await downloader.deleteAllInstalledModels()
+            await estimator.unloadModel()
+            depthRuntime = await estimator.runtimeSnapshot()
             installedTiers = await downloader.installedTiers()
             infoMessage = "Model removed. CineGlass is using the AVDepthData / metric-plane fallback."
         } catch {
@@ -280,21 +381,37 @@ final class ModelInstallerModel {
         infoMessage = nil
     }
 
-    /// Short label for the resolution function the estimator will run for the selected tier.
+    /// Short label for the resolution function the estimator runs for Interactive Preview on the
+    /// given tier (honours the persisted Depth Resolution picker).
     func resolutionLabel(for tier: DepthPro2ModelTier) -> String {
         let memoryTier = MemoryBudgetMonitor.current().tier
         return DepthPro2TierPolicy.preferredFunction(
             forPhysicalMemoryBytes: physicalMemoryBytes,
             tier: tier,
             qualityMode: .standard,
-            memoryTier: memoryTier
+            memoryTier: memoryTier,
+            preference: selectedResolutionPreference
         ).label
     }
 
     // MARK: - Private
 
     private func refreshResolutionLabel() {
-        activeResolutionLabel = resolutionLabel(for: selectedTier)
+        let memoryTier = MemoryBudgetMonitor.current().tier
+        activeResolutionLabel = DepthPro2TierPolicy.preferredFunction(
+            forPhysicalMemoryBytes: physicalMemoryBytes,
+            tier: selectedTier,
+            qualityMode: .standard,
+            memoryTier: memoryTier,
+            preference: selectedResolutionPreference
+        ).label
+        exportResolutionLabel = DepthPro2TierPolicy.preferredFunction(
+            forPhysicalMemoryBytes: physicalMemoryBytes,
+            tier: selectedTier,
+            qualityMode: .ultraExport,
+            memoryTier: memoryTier,
+            preference: selectedResolutionPreference
+        ).label
     }
 
     private func apply(_ state: ModelAssetState) {

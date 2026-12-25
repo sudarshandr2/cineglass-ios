@@ -75,18 +75,18 @@ final class CapturePipeline {
 
     // MARK: - Session wiring
 
-    /// Adds the photo output and enables Apple ProRAW. Must run inside the session's
-    /// `beginConfiguration()` / `commitConfiguration()` block before `startRunning()`.
+    /// Adds the photo output. Must run inside the session's `beginConfiguration()` /
+    /// `commitConfiguration()` block before `startRunning()`.
+    ///
+    /// Stage 9A.1: **never** reads/enables `isAppleProRAWSupported` / `isAppleProRAWEnabled` here.
+    /// ProRAW is only enabled in `prepareForActiveFormat(maxPhotoDimensions:)`, after the device
+    /// input + photo output are attached and a compatible format has been committed.
     func attach(to session: AVCaptureSession) throws {
         guard !didAttachOutput else { return }
         guard session.canAddOutput(photoOutput) else {
             throw CameraError.configurationFailed("The capture session rejected the photo output.")
         }
         session.addOutput(photoOutput)
-        // Enable Apple ProRAW before the session starts running (avoids a lengthy reconfiguration).
-        if photoOutput.isAppleProRAWSupported {
-            photoOutput.isAppleProRAWEnabled = true
-        }
         if photoOutput.maxPhotoQualityPrioritization != .quality {
             photoOutput.maxPhotoQualityPrioritization = .quality
         }
@@ -97,9 +97,14 @@ final class CapturePipeline {
     /// `true` when the photo output currently allows depth data delivery (output-level flag).
     var isOutputDepthDeliveryEnabled: Bool { photoOutput.isDepthDataDeliveryEnabled }
 
-    /// Advertises the active format's largest photo dimensions so 12 / 24 / 48MP ProRAW and HEIF
-    /// captures are permitted. Call inside `session.beginConfiguration()` after the active format
-    /// has been selected.
+    /// Advertises the active format's clamped photo dimensions so 12 / 24 / 48MP ProRAW and HEIF
+    /// captures are permitted. Call inside `session.beginConfiguration()` /
+    /// `commitConfiguration()` after the device input + photo output are attached and the
+    /// compatible format has been committed.
+    ///
+    /// * `isAppleProRAWSupported` is only checked here (never during `attach`).
+    /// * `maxPhotoDimensions` must be an exact member of `device.activeFormat.supportedMaxPhotoDimensions`;
+    ///   `CameraSessionPolicy.clampedPhotoDimensions` performs that clamping at the call site.
     func prepareForActiveFormat(maxPhotoDimensions: PhotoDimensions) {
         if photoOutput.isAppleProRAWSupported, !photoOutput.isAppleProRAWEnabled {
             photoOutput.isAppleProRAWEnabled = true
@@ -111,6 +116,17 @@ final class CapturePipeline {
             if current.width != width || current.height != height {
                 photoOutput.maxPhotoDimensions = CMVideoDimensions(width: width, height: height)
             }
+        }
+    }
+
+    /// Rolls the photo output back to minimal safe flags inside the fallback configuration block
+    /// (`.photo` preset + built-in wide camera, no ProRAW / depth delivery).
+    func prepareForSafeFallback() {
+        if photoOutput.isAppleProRAWSupported, photoOutput.isAppleProRAWEnabled {
+            photoOutput.isAppleProRAWEnabled = false
+        }
+        if photoOutput.isDepthDataDeliveryEnabled {
+            photoOutput.isDepthDataDeliveryEnabled = false
         }
     }
 

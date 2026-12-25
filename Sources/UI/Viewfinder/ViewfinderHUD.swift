@@ -1,12 +1,16 @@
 import SwiftUI
 
-/// Complete Stage 8 floating refractive-glass HUD, shared by Portrait and Landscape layouts.
+/// Complete Stage 9A.1 floating refractive-glass HUD, shared by Portrait and Landscape layouts.
 ///
-/// Every control is placed from `ViewfinderLayoutMetrics` rects in full-screen coordinates, so
-/// the HUD is structurally incapable of pushing a control past the 16 pt side padding. Portrait:
-/// top bar + 3-row bottom thumb deck. Landscape: top bar + right vertical rail + bottom bar.
-/// Floating panels appear inside the bounded `panelRegion` (above the deck in Portrait, bottom-
-/// leading in Landscape); toasts float just below the top bar, clear of the Dynamic Island.
+/// Every control is placed from `ViewfinderLayoutMetrics` rects in full-screen coordinates so
+/// nothing can overflow the strict 16 pt side padding or collide with the status bar / Dynamic
+/// Island. Portrait: two-row top deck (Settings · Flash · Film Stock · Aspect / Mode · Resolution
+/// · Histogram), a bordered optical viewfinder window (rendered by `CameraRootView`), and the
+/// three-row bottom instrument deck. Landscape: single top row + right vertical rail + bottom bar.
+///
+/// Portrait auto-zoom toast is rendered inside the clipped viewfinder window by `CameraRootView`;
+/// this HUD keeps the transient status-notice toast and all floating glass panels bounded to
+/// `panelRegion`, which strictly respects leading/trailing safe-area insets (Dynamic Island clear).
 struct ViewfinderHUD: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -26,41 +30,27 @@ struct ViewfinderHUD: View {
             )
 
             if layout.orientation == .portrait {
-                PortraitBottomDeck(layout: layout, appState: appState, onOpenDarkroom: onOpenDarkroom)
+                PortraitBottomDeck(
+                    layout: layout,
+                    appState: appState,
+                    onOpenDarkroom: onOpenDarkroom
+                )
             } else {
                 LandscapeRightRail(layout: layout, appState: appState)
-                LandscapeBottomBar(layout: layout, appState: appState, onOpenDarkroom: onOpenDarkroom)
+                LandscapeBottomBar(
+                    layout: layout,
+                    appState: appState,
+                    onOpenDarkroom: onOpenDarkroom
+                )
             }
 
             toastStack
             panelHost
-
-            if showsCaptureBar {
-                Stage9ACaptureBar(
-                    appState: appState,
-                    width: captureBarWidth
-                )
-                .offset(x: layout.contentRect.minX, y: layout.toastTopY)
-            }
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
     }
 
-    // MARK: - Temporary Stage 9A capture bar (mode · resolution · physical lens)
-
-    /// The temporary bar is hidden while a floating glass panel is open (the panel owns the region).
-    private var showsCaptureBar: Bool {
-        appState.activePanel == nil
-    }
-
-    private var captureBarWidth: CGFloat {
-        if layout.orientation == .landscape {
-            return min(layout.contentRect.width, 420)
-        }
-        return layout.contentRect.width
-    }
-
-    // MARK: - Floating auto-zoom / notice toasts
+    // MARK: - Floating status notice / landscape auto-zoom toast
 
     private var toastStack: some View {
         VStack(spacing: ThemeTokens.Spacing.sm) {
@@ -68,7 +58,10 @@ struct ViewfinderHUD: View {
                 StatusNoticeToastView(message: notice)
                     .transition(toastTransition)
             }
-            if let toast = appState.autoZoomToast, appState.activePanel == nil {
+            // Portrait renders the auto-zoom toast inside the clipped optical viewfinder window.
+            if layout.orientation == .landscape,
+               let toast = appState.autoZoomToast,
+               appState.activePanel == nil {
                 AutoZoomToastView(toast: toast)
                     .transition(toastTransition)
             }
@@ -84,8 +77,7 @@ struct ViewfinderHUD: View {
             value: appState.statusNoticeMessage
         )
         .allowsHitTesting(false)
-        // When the temporary Stage 9A capture bar is visible, toasts stack just below it.
-        .offset(x: layout.contentRect.minX, y: layout.toastTopY + (showsCaptureBar ? 50 : 0))
+        .offset(x: layout.contentRect.minX, y: layout.toastTopY)
     }
 
     private var toastTransition: AnyTransition {

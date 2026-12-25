@@ -1,10 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Non-Simulator camera failure state (for example denied camera permission) with a clear,
-/// non-crashing explanation and an explicit way to open Settings.
+/// Non-Simulator camera failure state (for example denied camera permission or a startup
+/// configuration failure) with a clear, non-crashing explanation, a direct **Retry Camera**
+/// button below the title when startup fails, and an explicit path to Settings for permissions.
 struct CameraUnavailableView: View {
     let error: CameraError
+    var onRetry: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
 
@@ -26,6 +28,26 @@ struct CameraUnavailableView: View {
                 Text(isPermissionDenied ? "Camera Access Needed" : "Camera Unavailable")
                     .font(.headline)
                     .foregroundStyle(ThemeTokens.opticalWhite)
+
+                if !isPermissionDenied, let onRetry {
+                    Button(action: onRetry) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.footnote.weight(.bold))
+                                .accessibilityHidden(true)
+                            Text("Retry Camera")
+                                .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
+                        }
+                        .foregroundStyle(ThemeTokens.obsidian)
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+                        .background(ThemeTokens.tungstenAmber, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(CineGlassPressStyle())
+                    .accessibilityLabel("Retry Camera")
+                    .accessibilityHint("Restarts the capture session, automatically falling back to the safe photo preset and Main Wide camera.")
+                }
 
                 Text(error.errorDescription ?? "The camera could not be started.")
                     .font(.footnote)

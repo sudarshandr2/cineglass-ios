@@ -171,21 +171,31 @@ struct DarkroomCanvasView: View {
     }
 
     private var depthBadge: some View {
-        pill {
+        let statusText = darkroom.liveDepthStatusText
+        let isRunning = darkroom.depthRuntime.loadState.isRunning || darkroom.isEstimatingDepth
+        return pill {
             HStack(spacing: 5) {
-                Image(systemName: "cube.transparent")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .accessibilityHidden(true)
-                Text(DarkroomState.depthSourceBadge(for: darkroom.depthMap?.source))
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "cube.transparent")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                }
+                Text(statusText)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                     .foregroundStyle(ThemeTokens.opticalWhite)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Depth source")
-        .accessibilityValue(darkroom.depthSourceLabel)
+        .accessibilityLabel("Depth engine status")
+        .accessibilityValue(statusText)
     }
 
     @ViewBuilder

@@ -1,25 +1,47 @@
 import CoreGraphics
 import Foundation
 
-/// Pure, resolution-independent geometry for the Stage 8 floating refractive-glass viewfinder.
+/// Pure, resolution-independent geometry for the Stage 9A.1 viewfinder.
 ///
-/// Every control frame is resolved up front in full-screen coordinates (origin top-leading,
-/// including safe-area insets) so no child view can push another past the `16 pt` horizontal
-/// padding — at Portrait `375 / 393 / 430` or Landscape `852 / 932`. The HUD views place each
-/// control with `.frame(width:height:)` + `.position(...)` from these exact rects.
+/// **Portrait — three-zone instrument chassis on Matte Obsidian:**
+/// 1. **Top deck** (two compact rows strictly below the safe area / Dynamic Island):
+///    Row A — Settings gear, Flash, Film Stock canister pill, Aspect Ratio pill.
+///    Row B — Mode menu, dynamic Resolution menu, tiny live Histogram sparkline.
+/// 2. **Bordered optical viewfinder window** (`viewfinderRect`) centered between the top deck
+///    and bottom deck, clipped to the active aspect ratio with a 20 pt continuous radius and a
+///    1 pt `white.opacity(0.16)` precision border.
+/// 3. **Bottom instrument deck** (cleanly above the home indicator with 12 pt breathing room):
+///    Row 1 — Hardware focal-stop strip + compact Cinema Glass pill.
+///    Row 2 — `RAW` badge · unified `ISO | S | EV | WB` capsule · `AF`/`MF` bracket button.
+///    Row 3 — Darkroom thumbnail · Optics · 72 pt Crimson Cinema Shutter · Grid/Reset · Film Reel.
+///
+/// **Landscape** keeps the edge-to-edge preview with the right vertical rail + bottom bar; its
+/// floating panel region strictly respects the leading/trailing safe areas so panels never sit
+/// underneath the Dynamic Island.
 struct ViewfinderLayoutMetrics: Sendable, Equatable {
     // MARK: - Shared constants
 
     /// Strict horizontal safe padding from the safe-area edge on every screen.
     static let horizontalPadding: CGFloat = 16
-    static let topBarTopInset: CGFloat = 4
+    /// 6 pt top breathing room below the status bar / Dynamic Island safe area.
+    static let topBarTopInset: CGFloat = 6
     static let bottomInset: CGFloat = 4
+    /// At least 12 pt between the portrait bottom deck and the bottom safe area.
+    static let portraitBottomBreathing: CGFloat = 12
     static let topBarHeight: CGFloat = 44
     static let topBarHeightAccessibility: CGFloat = 50
     static let topButtonSize: CGFloat = 44
-    static let topButtonSizeAccessibility: CGFloat = 46
+    static let topButtonSizeAccessibility: CGFloat = 44
+    static let portraitTopRowSpacing: CGFloat = 6
+    static let portraitResolutionRowHeight: CGFloat = 44
+    static let portraitResolutionRowHeightAccessibility: CGFloat = 46
     static let portraitDeckButtonSize: CGFloat = 48
     static let portraitDeckButtonSizeAccessibility: CGFloat = 52
+    static let portraitCinemaGlassWidth: CGFloat = 76
+    static let portraitCinemaGlassWidthAccessibility: CGFloat = 84
+    static let viewfinderCornerRadius: CGFloat = 20
+    static let viewfinderBorderWidth: CGFloat = 1
+    static let viewfinderGap: CGFloat = 10
     static let shutterVisualDiameter: CGFloat = 72
     static let shutterTouchSize: CGFloat = 80
     static let shutterTouchSizeAccessibility: CGFloat = 84
@@ -32,7 +54,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let topLandscapeSpacing: CGFloat = 8
     static let railMaxSpacing: CGFloat = 8
     static let minimumTouchTarget: CGFloat = 44
-    static let minimumFilmStockWidth: CGFloat = 96
+    static let minimumFilmStockWidth: CGFloat = 88
     static let compactHistogramWidth: CGFloat = 34
     static let mediumHistogramWidth: CGFloat = 46
     static let fullHistogramWidth: CGFloat = 58
@@ -40,7 +62,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let landscapeFocalMinimumWidth: CGFloat = 276
     static let landscapeFocalMaximumWidth: CGFloat = 300
     static let landscapeAspectWidth: CGFloat = 164
-    static let portraitAspectWidth: CGFloat = 88
+    static let portraitAspectWidth: CGFloat = 84
     static let sidePillWidth: CGFloat = 54
     static let sidePillWidthAccessibility: CGFloat = 56
     static let panelGap: CGFloat = 8
@@ -52,26 +74,41 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     let safeArea: ViewfinderSafeInsets
     let isAccessibilitySize: Bool
     let orientation: ViewfinderOrientation
+    /// Active optical viewfinder aspect ratio (landscape `width:height`, e.g. `3:2`).
+    let viewfinderAspectRatio: Double
 
     // MARK: - Content region
 
     /// Safe-area rectangle after the strict `16 pt` horizontal padding. Every control lives here.
     let contentRect: CGRect
 
-    // MARK: - Shared top bar (one clean row below the safe area)
+    // MARK: - Shared top deck (Portrait: two rows · Landscape: one row)
 
+    /// Union of the portrait Row A + Row B top deck, or the single landscape top bar.
     let topBarRect: CGRect
     let settingsButton: CGRect
     let flashButton: CGRect
-    /// `.zero` when the histogram gently collapses (narrow AX sizes).
+    /// Tiny live histogram sparkline (Row B in Portrait, inline in Landscape).
     let histogramPill: CGRect
     let filmStockPill: CGRect
     let aspectPill: CGRect
+    // Portrait Row B capture strip
+    let modeMenuPill: CGRect
+    let resolutionMenuPill: CGRect
 
-    // MARK: - Portrait bottom thumb-zone deck
+    // MARK: - Zone 2: bordered optical viewfinder window (Portrait)
+
+    /// Dedicated centered optical frame; clipped to `viewfinderAspectRatio`, strictly between the
+    /// top deck and bottom deck. In Landscape this is the full-bleed preview rect.
+    let viewfinderRect: CGRect
+
+    // MARK: - Zone 3: Portrait bottom thumb-zone deck
 
     let portraitDeckRect: CGRect
+    /// Hardware physical focal-stop strip (`13 · 24 · 28 · 35 · 48 · 100 · 200`), scrollable.
     let focalCapsule: CGRect
+    /// Compact glass Cinema Glass virtual-lens pill (`Q 28` / `HC 80`) opening Lens & Aperture.
+    let cinemaGlassPill: CGRect
     let rawBadge: CGRect
     let telemetryCapsule: CGRect
     let focusModeButton: CGRect
@@ -104,7 +141,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     init(
         screenSize: CGSize,
         safeArea: ViewfinderSafeInsets = .zero,
-        isAccessibilitySize: Bool = false
+        isAccessibilitySize: Bool = false,
+        viewfinderAspectRatio: Double = 3.0 / 2.0
     ) {
         let width = screenSize.width.isFinite ? max(screenSize.width, 0) : 0
         let height = screenSize.height.isFinite ? max(screenSize.height, 0) : 0
@@ -115,16 +153,27 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         let contentWidth = max(right - left, 0)
         let contentHeight = max(height - clampedSafe.top - clampedSafe.bottom, 0)
         let topY = clampedSafe.top + Self.topBarTopInset
-        let topHeight: CGFloat = isAccessibilitySize ? Self.topBarHeightAccessibility : Self.topBarHeight
         let topButton: CGFloat = isAccessibilitySize ? Self.topButtonSizeAccessibility : Self.topButtonSize
+        let resolvedRatio: Double = {
+            if viewfinderAspectRatio.isFinite, viewfinderAspectRatio > 0.1, viewfinderAspectRatio < 10.0 {
+                return viewfinderAspectRatio
+            }
+            return 3.0 / 2.0
+        }()
 
         var settings = CGRect.zero
         var flash = CGRect.zero
         var histogram = CGRect.zero
         var filmStock = CGRect.zero
         var aspect = CGRect.zero
+        var modeMenu = CGRect.zero
+        var resolutionMenu = CGRect.zero
+        var topBar = CGRect.zero
+        var viewfinder = CGRect(x: 0, y: 0, width: width, height: height)
 
         if isLandscape {
+            // MARK: Landscape top bar (single row)
+            let topHeight: CGFloat = isAccessibilitySize ? Self.topBarHeightAccessibility : Self.topBarHeight
             let spacing = Self.topLandscapeSpacing
             let histogramWidth: CGFloat = isAccessibilitySize ? 0 : Self.landscapeHistogramWidth
             let leftClusterWidth = topButton * 2 + spacing + (histogramWidth > 0 ? histogramWidth + spacing : 0)
@@ -148,54 +197,76 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             }
             filmStock = CGRect(x: stockX, y: topY, width: stockWidth, height: topHeight)
             aspect = CGRect(x: aspectMinX, y: topY, width: aspectWidth, height: topHeight)
+            topBar = CGRect(x: left, y: topY, width: contentWidth, height: topHeight)
         } else {
+            // MARK: Portrait Row A — Settings gear · Flash · Film Stock · Aspect Ratio
+            let rowAHeight: CGFloat = isAccessibilitySize ? Self.topBarHeightAccessibility : Self.topBarHeight
             let spacing = Self.topPortraitSpacing
+            settings = CGRect(x: left, y: topY, width: topButton, height: rowAHeight)
+            flash = CGRect(x: settings.maxX + spacing, y: topY, width: topButton, height: rowAHeight)
+            let portraitAspectWidth: CGFloat = isAccessibilitySize ? 72 : Self.portraitAspectWidth
+            let resolvedAspectWidth = min(portraitAspectWidth, max(contentWidth - topButton * 2 - spacing * 2, 0))
+            aspect = CGRect(x: max(right - resolvedAspectWidth, flash.maxX + spacing), y: topY, width: resolvedAspectWidth, height: rowAHeight)
+            let filmX = flash.maxX + spacing
+            filmStock = CGRect(
+                x: filmX,
+                y: topY,
+                width: max(aspect.minX - spacing - filmX, 0),
+                height: rowAHeight
+            )
+
+            // MARK: Portrait Row B — Mode menu · Resolution menu · Live histogram sparkline
+            let rowBY = topY + rowAHeight + Self.portraitTopRowSpacing
+            let rowBHeight: CGFloat = isAccessibilitySize
+                ? Self.portraitResolutionRowHeightAccessibility
+                : Self.portraitResolutionRowHeight
             var histogramWidth: CGFloat = 0
             if !isAccessibilitySize {
                 if contentWidth < 350 {
-                    histogramWidth = Self.compactHistogramWidth
-                } else if contentWidth < 380 {
-                    histogramWidth = Self.mediumHistogramWidth
+                    histogramWidth = 36
+                } else if contentWidth < 400 {
+                    histogramWidth = 44
                 } else {
-                    histogramWidth = Self.fullHistogramWidth
+                    histogramWidth = 52
                 }
             }
-            var aspectWidth: CGFloat = isAccessibilitySize ? 72 : (contentWidth < 350 ? 78 : (contentWidth < 380 ? 84 : Self.portraitAspectWidth))
-            var gaps = histogramWidth > 0 ? 4 : 3
-            var stockWidth = contentWidth - topButton * 2 - histogramWidth - aspectWidth - CGFloat(gaps) * spacing
-            if stockWidth < Self.minimumFilmStockWidth {
-                histogramWidth = 0
-                gaps = 3
-                stockWidth = contentWidth - topButton * 2 - aspectWidth - CGFloat(gaps) * spacing
-            }
-            if stockWidth < Self.minimumFilmStockWidth {
-                aspectWidth = max(56, aspectWidth - (Self.minimumFilmStockWidth - stockWidth))
-                stockWidth = contentWidth - topButton * 2 - aspectWidth - CGFloat(gaps) * spacing
-            }
-            aspectWidth = min(max(aspectWidth, 0), max(contentWidth - topButton * 2, 0))
-
-            settings = CGRect(x: left, y: topY, width: topButton, height: topHeight)
-            flash = CGRect(x: settings.maxX + spacing, y: topY, width: topButton, height: topHeight)
-            var cursor = flash.maxX + spacing
+            let rowBSpacing: CGFloat = 6
+            let totalMenuWidth = max(contentWidth - (histogramWidth > 0 ? histogramWidth + rowBSpacing : 0), 0)
+            let idealModeWidth = (totalMenuWidth * 0.54).rounded()
+            let modeWidth = min(max(idealModeWidth, min(44, totalMenuWidth)), max(totalMenuWidth - rowBSpacing - 44, 44))
+            let resolutionWidth = max(totalMenuWidth - modeWidth - rowBSpacing, 0)
+            modeMenu = CGRect(x: left, y: rowBY, width: modeWidth, height: rowBHeight)
+            resolutionMenu = CGRect(
+                x: modeMenu.maxX + rowBSpacing,
+                y: rowBY,
+                width: resolutionWidth,
+                height: rowBHeight
+            )
             if histogramWidth > 0 {
-                histogram = CGRect(x: cursor, y: topY, width: histogramWidth, height: topHeight)
-                cursor = histogram.maxX + spacing
+                let remaining = max(right - resolutionMenu.maxX - rowBSpacing, 0)
+                let resolvedHistogram = min(histogramWidth, remaining)
+                if resolvedHistogram > 0 {
+                    histogram = CGRect(
+                        x: resolutionMenu.maxX + rowBSpacing,
+                        y: rowBY,
+                        width: resolvedHistogram,
+                        height: rowBHeight
+                    )
+                }
             }
-            let aspectMinX = max(right - aspectWidth, cursor)
-            let resolvedAspectWidth = min(aspectWidth, max(right - aspectMinX, 0))
-            aspect = CGRect(x: aspectMinX, y: topY, width: resolvedAspectWidth, height: topHeight)
-            filmStock = CGRect(
-                x: cursor,
+            topBar = CGRect(
+                x: left,
                 y: topY,
-                width: max(aspect.minX - spacing - cursor, 0),
-                height: topHeight
+                width: contentWidth,
+                height: rowAHeight + Self.portraitTopRowSpacing + rowBHeight
             )
         }
-        let topBar = CGRect(x: left, y: topY, width: contentWidth, height: topHeight)
 
-        // MARK: Portrait bottom deck
+        // MARK: - Zone 3: Portrait bottom deck (computed first so the viewfinder can center)
+
         var pDeck = CGRect.zero
         var focal = CGRect.zero
+        var cinemaGlass = CGRect.zero
         var raw = CGRect.zero
         var telemetry = CGRect.zero
         var focusMode = CGRect.zero
@@ -206,27 +277,41 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         var reel = CGRect.zero
 
         if !isLandscape {
-            let deckBottom = height - clampedSafe.bottom - Self.bottomInset
+            let deckBottom = height - clampedSafe.bottom - Self.portraitBottomBreathing
             let focalHeight: CGFloat = isAccessibilitySize ? 52 : 48
-            let telemetryHeight: CGFloat = isAccessibilitySize ? 52 : 46
+            let exposureHeight: CGFloat = isAccessibilitySize ? 52 : 46
             let actionHeight: CGFloat = isAccessibilitySize ? 84 : 80
-            let totalHeight = focalHeight + Self.rowSpacing + telemetryHeight + Self.rowSpacing + actionHeight
+            let totalHeight = focalHeight + Self.rowSpacing + exposureHeight + Self.rowSpacing + actionHeight
             let deckTop = max(deckBottom - totalHeight, 0)
             pDeck = CGRect(x: left, y: deckTop, width: contentWidth, height: totalHeight)
-            focal = CGRect(x: left, y: deckTop, width: contentWidth, height: focalHeight)
 
+            // Row 1: hardware focal stops + compact Cinema Glass pill
+            let cinemaWidth = min(
+                isAccessibilitySize ? Self.portraitCinemaGlassWidthAccessibility : Self.portraitCinemaGlassWidth,
+                contentWidth
+            )
+            cinemaGlass = CGRect(x: right - cinemaWidth, y: deckTop, width: cinemaWidth, height: focalHeight)
+            focal = CGRect(
+                x: left,
+                y: deckTop,
+                width: max(cinemaGlass.minX - Self.rowSpacing - left, 0),
+                height: focalHeight
+            )
+
+            // Row 2: RAW badge | unified telemetry | AF/MF bracket
             let row2Y = deckTop + focalHeight + Self.rowSpacing
             let sideWidth = min(isAccessibilitySize ? Self.sidePillWidthAccessibility : Self.sidePillWidth, contentWidth)
-            raw = CGRect(x: left, y: row2Y, width: sideWidth, height: telemetryHeight)
+            raw = CGRect(x: left, y: row2Y, width: sideWidth, height: exposureHeight)
             telemetry = CGRect(
                 x: raw.maxX + Self.rowSpacing,
                 y: row2Y,
                 width: max(contentWidth - (sideWidth + Self.rowSpacing) * 2, 0),
-                height: telemetryHeight
+                height: exposureHeight
             )
-            focusMode = CGRect(x: right - sideWidth, y: row2Y, width: sideWidth, height: telemetryHeight)
+            focusMode = CGRect(x: right - sideWidth, y: row2Y, width: sideWidth, height: exposureHeight)
 
-            let row3Y = row2Y + telemetryHeight + Self.rowSpacing
+            // Row 3: thumbnail · optics · 72 pt crimson shutter · grid/reset · film reel
+            let row3Y = row2Y + exposureHeight + Self.rowSpacing
             let deckButton: CGFloat = isAccessibilitySize ? Self.portraitDeckButtonSizeAccessibility : Self.portraitDeckButtonSize
             let shutterTouch: CGFloat = isAccessibilitySize ? Self.shutterTouchSizeAccessibility : Self.shutterTouchSize
             let buttonY = row3Y + (actionHeight - deckButton) / 2
@@ -242,9 +327,27 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             optics = CGRect(x: thumb.maxX + leftGap / 2, y: buttonY, width: deckButton, height: deckButton)
             let rightGap = max(reel.minX - shutter.maxX - deckButton, 0)
             grid = CGRect(x: shutter.maxX + rightGap / 2, y: buttonY, width: deckButton, height: deckButton)
+
+            // Zone 2: bordered optical viewfinder window centered between the decks
+            let regionTop = topBar.maxY + Self.viewfinderGap
+            let regionBottom = max(pDeck.minY - Self.viewfinderGap, regionTop)
+            let region = CGRect(
+                x: left,
+                y: regionTop,
+                width: contentWidth,
+                height: max(regionBottom - regionTop, 0)
+            )
+            let fit = FrameGuideGeometry.frameRect(in: region.size, aspectRatio: resolvedRatio)
+            viewfinder = CGRect(
+                x: region.minX + fit.minX,
+                y: region.minY + fit.minY,
+                width: fit.width,
+                height: fit.height
+            )
         }
 
         // MARK: Landscape right rail + bottom bar
+
         var rail = CGRect.zero
         var rReel = CGRect.zero
         var rISO = CGRect.zero
@@ -284,6 +387,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
 
             let railWidth = min(Self.landscapeRailWidth, contentWidth)
             let railX = max(right - railWidth, left)
+            let topHeight: CGFloat = isAccessibilitySize ? Self.topBarHeightAccessibility : Self.topBarHeight
             let railTop = topY + topHeight + 4
             let railBottom = bottomY - 4
             let railHeight = max(railBottom - railTop, 0)
@@ -314,6 +418,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         self.safeArea = clampedSafe
         self.isAccessibilitySize = isAccessibilitySize
         self.orientation = isLandscape ? .landscape : .portrait
+        self.viewfinderAspectRatio = resolvedRatio
         self.contentRect = CGRect(x: left, y: clampedSafe.top, width: contentWidth, height: contentHeight)
         self.topBarRect = topBar
         self.settingsButton = settings
@@ -321,8 +426,12 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         self.histogramPill = histogram
         self.filmStockPill = filmStock
         self.aspectPill = aspect
+        self.modeMenuPill = modeMenu
+        self.resolutionMenuPill = resolutionMenu
+        self.viewfinderRect = viewfinder
         self.portraitDeckRect = pDeck
         self.focalCapsule = focal
+        self.cinemaGlassPill = cinemaGlass
         self.rawBadge = raw
         self.telemetryCapsule = telemetry
         self.focusModeButton = focusMode
@@ -362,8 +471,14 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             frames[.histogramPill] = histogramPill
         }
         if orientation == .portrait {
+            frames[.modeMenuPill] = modeMenuPill
+            frames[.resolutionMenuPill] = resolutionMenuPill
+            if viewfinderRect.width > 0, viewfinderRect.height > 0 {
+                frames[.viewfinderWindow] = viewfinderRect
+            }
             frames[.portraitDeck] = portraitDeckRect
             frames[.focalCapsule] = focalCapsule
+            frames[.cinemaGlassPill] = cinemaGlassPill
             frames[.rawBadge] = rawBadge
             frames[.telemetryCapsule] = telemetryCapsule
             frames[.focusModeButton] = focusModeButton
@@ -389,8 +504,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         return frames
     }
 
-    /// Bounded region above the deck (Portrait) or on the leading side (Landscape) where floating
-    /// glass panels (scrubber, film stock picker, lens sheet, optics drawer, Film Lab) may appear.
+    /// Bounded region between the top deck and bottom deck where floating glass panels open.
+    /// Strictly inside the safe-area horizontal content bounds on both orientations.
     var panelRegion: CGRect {
         let top = topBarRect.maxY + Self.panelGap
         if orientation == .portrait {
@@ -412,7 +527,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         )
     }
 
-    /// Vertical anchor for the auto-zoom / status toast stack, just below the top bar.
+    /// Vertical anchor for the auto-zoom / status toast stack, just below the top deck.
     var toastTopY: CGFloat {
         topBarRect.maxY + Self.panelGap
     }

@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import CineGlass
 
-@Suite("Stage 8 viewfinder layout bounds, live histogram & Hugging Face tree parser")
+@Suite("Stage 9A.1 framed viewfinder layout bounds, live histogram & Hugging Face tree parser")
 struct ViewfinderLayoutBoundsTests {
     // MARK: - Fixtures
 
@@ -30,6 +30,11 @@ struct ViewfinderLayoutBoundsTests {
             name: "iPhone 16 Pro Max",
             size: CGSize(width: 430, height: 932),
             safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+        ),
+        ScreenFixture(
+            name: "iPhone 17 Pro Max",
+            size: CGSize(width: 440, height: 956),
+            safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
         )
     ]
 
@@ -47,8 +52,9 @@ struct ViewfinderLayoutBoundsTests {
     ]
 
     private static let portraitControlIDs: [ViewfinderElementID] = [
-        .settingsButton, .flashButton, .histogramPill, .filmStockPill, .aspectPill,
-        .focalCapsule, .rawBadge, .telemetryCapsule, .focusModeButton,
+        .settingsButton, .flashButton, .filmStockPill, .aspectPill,
+        .modeMenuPill, .resolutionMenuPill, .histogramPill,
+        .focalCapsule, .cinemaGlassPill, .rawBadge, .telemetryCapsule, .focusModeButton,
         .thumbnailButton, .opticsButton, .shutterButton, .gridButton, .reelButton
     ]
 
@@ -82,15 +88,21 @@ struct ViewfinderLayoutBoundsTests {
         #expect(!overlap, "\(label) overlaps: \(lhs) vs \(rhs)")
     }
 
-    // MARK: - Portrait layout
+    // MARK: - Portrait three-zone layout
 
-    @Test("Portrait viewfinder chrome fits 375, 393 and 430 pt screens inside strict 16 pt padding")
+    @Test("Portrait three-zone layout fits SE, 16 Pro, 16 Pro Max and 17 Pro Max inside the safe area")
     func portraitLayoutFitsEveryScreen() {
         for fixture in Self.portraitScreens {
             let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
             #expect(layout.orientation == .portrait, "\(fixture) orientation")
             #expect(layout.topBarRect.minX == fixture.safeArea.leading + 16)
             #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - 16)
+
+            // Zone 1: top deck sits strictly below the status bar / Dynamic Island safe area.
+            #expect(layout.topBarRect.minY >= fixture.safeArea.top - 0.001, "\(fixture) top deck breaches safe area")
+            #expect(layout.topBarRect.minY >= fixture.safeArea.top + 5.9, "\(fixture) top deck must keep 6 pt clearance below the Dynamic Island")
+            #expect(layout.settingsButton.minY >= fixture.safeArea.top + 5.9)
+            #expect(layout.modeMenuPill.minY >= layout.topBarRect.minY)
 
             let frames = layout.elementFrames
             for id in Self.portraitControlIDs {
@@ -100,40 +112,90 @@ struct ViewfinderLayoutBoundsTests {
                 }
                 Self.assertStrictlyInside(rect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) \(id.rawValue)")
             }
-            // Group frames never exceed the screen either.
             Self.assertStrictlyInside(layout.topBarRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) topBar")
             Self.assertStrictlyInside(layout.portraitDeckRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) portraitDeck")
 
-            // Single clean top-bar row: no overlaps, histogram stays a visible sparkline at every width.
+            // Row A: Settings · Flash · Film Stock · Aspect Ratio — zero overlap.
             Self.assertNoOverlap(layout.settingsButton, layout.flashButton, "\(fixture) settings/flash")
-            Self.assertNoOverlap(layout.flashButton, layout.histogramPill, "\(fixture) flash/histogram")
-            Self.assertNoOverlap(layout.histogramPill, layout.filmStockPill, "\(fixture) histogram/filmStock")
+            Self.assertNoOverlap(layout.flashButton, layout.filmStockPill, "\(fixture) flash/filmStock")
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
-            #expect(layout.histogramPill.width >= 30, "\(fixture) histogram should remain visible in portrait")
-            #expect(layout.filmStockPill.width >= 96, "\(fixture) film stock pill too narrow: \(layout.filmStockPill.width)")
+
+            // Row B sits strictly below Row A: Mode · Resolution · tiny live Histogram.
+            #expect(layout.modeMenuPill.minY >= layout.flashButton.maxY + 5.9, "\(fixture) Row B must clear Row A")
+            #expect(layout.resolutionMenuPill.minY >= layout.flashButton.maxY + 5.9)
+            Self.assertNoOverlap(layout.modeMenuPill, layout.resolutionMenuPill, "\(fixture) mode/resolution")
+            Self.assertNoOverlap(layout.resolutionMenuPill, layout.histogramPill, "\(fixture) resolution/histogram")
+            #expect(layout.histogramPill.width >= 30, "\(fixture) histogram sparkline must stay visible")
+            #expect(layout.filmStockPill.width >= 88, "\(fixture) film stock pill too narrow: \(layout.filmStockPill.width)")
+            #expect(layout.modeMenuPill.width >= 44 && layout.modeMenuPill.height >= 44)
+            #expect(layout.resolutionMenuPill.width >= 44 && layout.resolutionMenuPill.height >= 44)
             #expect(layout.settingsButton.width >= 44 && layout.settingsButton.height >= 44)
             #expect(layout.flashButton.width >= 44 && layout.flashButton.height >= 44)
 
-            // Deck row 1–3 geometry.
-            #expect(layout.focalCapsule.width >= 6 * 44 + 8, "\(fixture) six focal stops need 272 pt")
+            // Zone 2: bordered optical viewfinder strictly separated from top deck and bottom deck.
+            let viewfinder = layout.viewfinderRect
+            Self.assertStrictlyInside(viewfinder, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) viewfinderWindow")
+            #expect(viewfinder.width > 100 && viewfinder.height > 100, "\(fixture) viewfinder too small: \(viewfinder)")
+            #expect(!viewfinder.intersects(layout.topBarRect), "\(fixture) viewfinder intersects top deck")
+            #expect(!viewfinder.intersects(layout.portraitDeckRect), "\(fixture) viewfinder intersects bottom deck")
+            #expect(viewfinder.minY >= layout.topBarRect.maxY + 9.9, "\(fixture) viewfinder must clear top deck by 10 pt")
+            #expect(viewfinder.maxY <= layout.portraitDeckRect.minY - 9.9, "\(fixture) viewfinder must clear bottom deck by 10 pt")
+            let portraitRatio = Double(viewfinder.width / max(viewfinder.height, 1))
+            let expectedRatio = 1.0 / layout.viewfinderAspectRatio
+            #expect(abs(portraitRatio - expectedRatio) < 0.01, "\(fixture) viewfinder aspect mismatch: \(portraitRatio) vs \(expectedRatio)")
+            #expect(frames[.viewfinderWindow] == viewfinder)
+
+            // Zone 3: bottom instrument deck stays cleanly above the home indicator (≥ 12 pt breathing).
+            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom - 12 + 0.01,
+                    "\(fixture) bottom deck breaches 12 pt breathing room")
+            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom)
+            Self.assertNoOverlap(layout.focalCapsule, layout.cinemaGlassPill, "\(fixture) focal/cinemaGlass")
             #expect(layout.focalCapsule.height >= 44)
+            #expect(layout.focalCapsule.width >= 4 * 44, "\(fixture) focal strip too narrow: \(layout.focalCapsule.width)")
+            #expect(layout.cinemaGlassPill.width >= 64 && layout.cinemaGlassPill.height >= 44)
+            #expect(layout.rawBadge.minY >= layout.focalCapsule.maxY + 7.9, "\(fixture) exposure row must clear focal row")
+            Self.assertNoOverlap(layout.rawBadge, layout.telemetryCapsule, "\(fixture) raw/telemetry")
+            Self.assertNoOverlap(layout.telemetryCapsule, layout.focusModeButton, "\(fixture) telemetry/focusMode")
+            #expect(layout.shutterButton.minY >= layout.rawBadge.maxY + 7.9, "\(fixture) shutter row must clear exposure row")
             #expect(layout.shutterButton.width >= 72 && layout.shutterButton.height >= 72)
             #expect(layout.thumbnailButton.width >= 44 && layout.thumbnailButton.height >= 44)
             #expect(layout.opticsButton.width >= 44 && layout.gridButton.width >= 44 && layout.reelButton.width >= 44)
-            Self.assertNoOverlap(layout.rawBadge, layout.telemetryCapsule, "\(fixture) raw/telemetry")
-            Self.assertNoOverlap(layout.telemetryCapsule, layout.focusModeButton, "\(fixture) telemetry/focusMode")
             Self.assertNoOverlap(layout.thumbnailButton, layout.opticsButton, "\(fixture) thumb/optics")
             Self.assertNoOverlap(layout.opticsButton, layout.shutterButton, "\(fixture) optics/shutter")
             Self.assertNoOverlap(layout.shutterButton, layout.gridButton, "\(fixture) shutter/grid")
             Self.assertNoOverlap(layout.gridButton, layout.reelButton, "\(fixture) grid/reel")
-            Self.assertNoOverlap(layout.focalCapsule, layout.rawBadge, "\(fixture) row1/row2")
-            Self.assertNoOverlap(layout.rawBadge, layout.shutterButton, "\(fixture) row2/row3")
 
-            // Panel region sits between the top bar and the deck.
+            // Floating panel region sits between the top deck and the bottom deck.
             #expect(layout.panelRegion.minY >= layout.topBarRect.maxY)
             #expect(layout.panelRegion.maxY <= layout.portraitDeckRect.minY)
             #expect(layout.panelRegion.height > 180, "\(fixture) panel region too short: \(layout.panelRegion.height)")
         }
+    }
+
+    @Test("Portrait viewfinder window tracks 4:3, 3:2, 16:9 and 1:1 aspects without touching chrome")
+    func portraitViewfinderAspectVariants() {
+        let fixture = ScreenFixture(
+            name: "iPhone 17 Pro Max",
+            size: CGSize(width: 440, height: 956),
+            safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+        )
+        for ratio in [4.0 / 3.0, 3.0 / 2.0, 16.0 / 9.0, 1.0] {
+            let layout = ViewfinderLayoutMetrics(
+                screenSize: fixture.size,
+                safeArea: fixture.safeArea,
+                viewfinderAspectRatio: ratio
+            )
+            let viewfinder = layout.viewfinderRect
+            #expect(abs(layout.viewfinderAspectRatio - ratio) < 1e-9)
+            #expect(abs(Double(viewfinder.width / max(viewfinder.height, 1)) - (1.0 / ratio)) < 0.01)
+            #expect(!viewfinder.intersects(layout.topBarRect))
+            #expect(!viewfinder.intersects(layout.portraitDeckRect))
+            #expect(abs(viewfinder.midX - fixture.size.width / 2) < 1.0, "viewfinder stays horizontally centered")
+            #expect(abs(viewfinder.midY - (layout.topBarRect.maxY + layout.portraitDeckRect.minY) / 2) < 1.0)
+        }
+        // Invalid aspect ratios fall back to 3:2.
+        let invalid = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea, viewfinderAspectRatio: .nan)
+        #expect(abs(invalid.viewfinderAspectRatio - 1.5) < 1e-9)
     }
 
     @Test("Accessibility text sizes keep portrait controls in bounds and collapse the histogram")
@@ -150,15 +212,18 @@ struct ViewfinderLayoutBoundsTests {
             }
             Self.assertNoOverlap(layout.flashButton, layout.filmStockPill, "\(fixture) AX flash/filmStock")
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) AX filmStock/aspect")
+            Self.assertNoOverlap(layout.modeMenuPill, layout.resolutionMenuPill, "\(fixture) AX mode/resolution")
+            #expect(!layout.viewfinderRect.intersects(layout.topBarRect))
+            #expect(!layout.viewfinderRect.intersects(layout.portraitDeckRect))
             #expect(layout.shutterButton.width >= 72)
-            #expect(layout.filmStockPill.width >= 96)
-            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom)
+            #expect(layout.filmStockPill.width >= 88)
+            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom - 12 + 0.01)
         }
     }
 
     // MARK: - Landscape layout
 
-    @Test("Landscape viewfinder chrome fits 852x393 and 932x430 with Dynamic Island leading clearance")
+    @Test("Landscape viewfinder chrome fits 852x393 and 932x430 with Dynamic Island clearance for panels")
     func landscapeLayoutFitsEveryScreen() {
         for fixture in Self.landscapeScreens {
             let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
@@ -210,7 +275,11 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertNoOverlap(layout.landscapeRailRect, layout.landscapeBottomBarRect, "\(fixture) rail/bottomBar")
             Self.assertNoOverlap(layout.landscapeRailRect, layout.topBarRect, "\(fixture) rail/topBar")
 
-            // Panel region is bounded to the leading side above the bottom bar.
+            // Panel region is bounded to the leading side above the bottom bar and strictly clears
+            // both leading (Dynamic Island) and trailing safe-area insets + 16 pt padding.
+            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + 16 - 0.001,
+                    "\(fixture) panel region must clear the left Dynamic Island inset")
+            #expect(layout.panelRegion.maxX <= fixture.size.width - fixture.safeArea.trailing - 16 + 0.001)
             #expect(layout.panelRegion.maxX <= layout.landscapeRailRect.minX)
             #expect(layout.panelRegion.maxY <= layout.landscapeBottomBarRect.minY)
             #expect(layout.panelRegion.width >= 300 && layout.panelRegion.width <= 420)
@@ -234,6 +303,7 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertNoOverlap(layout.railWBPill, layout.railShutterButton, "\(fixture) AX rail WB/shutter")
             Self.assertNoOverlap(layout.railShutterButton, layout.railLensButton, "\(fixture) AX rail shutter/lens")
             Self.assertNoOverlap(layout.landscapeTelemetryCapsule, layout.landscapeFocalCapsule, "\(fixture) AX telemetry/focal")
+            #expect(layout.panelRegion.minX >= fixture.safeArea.leading + 16 - 0.001)
         }
     }
 
@@ -246,6 +316,7 @@ struct ViewfinderLayoutBoundsTests {
                 #expect(rect.width >= 0 && rect.height >= 0, "Negative frame for \(id.rawValue)")
             }
             #expect(!layout.shutterButton.width.isNaN)
+            #expect(!layout.viewfinderRect.width.isNaN && !layout.viewfinderRect.height.isNaN)
         }
     }
 
@@ -287,12 +358,9 @@ struct ViewfinderLayoutBoundsTests {
         // A two-level plane (quarter at luma 0, three quarters at luma 200) normalizes to 1.0 and 1/3.
         var mixed = [UInt8](repeating: 200, count: 64 * 48)
         let targetBin = 200 * 64 / 256
-        var darkCount = 0
         for index in 0..<mixed.count where index % 4 == 0 {
             mixed[index] = 0
-            darkCount += 1
         }
-        _ = darkCount
         let bins = LiveHistogramMath.histogram(yBytes: mixed, width: 64, height: 48)
         #expect(bins[0] > 0 && bins[targetBin] == 1.0)
         #expect(bins.filter { $0 > 0 && $0 < 1.0 }.allSatisfy { abs($0 - bins[0]) < 1e-6 })
@@ -341,7 +409,7 @@ struct ViewfinderLayoutBoundsTests {
 
     // MARK: - New control-state & formatting helpers
 
-    @Test("Exposure bias, manual focus scale, flash mode and Stage 8 HUD copy helpers")
+    @Test("Exposure bias, manual focus scale, flash mode and Stage 8/9A.1 HUD copy helpers")
     func stage8HelperMath() {
         // Exposure-bias scale: 19 third-stop detents from -3.0 to +3.0 with 0.0 at the midpoint.
         let ev = ParameterScale.exposureBias

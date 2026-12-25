@@ -45,6 +45,16 @@ final class LiveHistogramTap: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         isAttached = true
     }
 
+    /// Detaches the video-data output while rolling back to the safe `.photo` session.
+    /// Called only from `CameraActor` inside its `beginConfiguration()` / `commitConfiguration()` block.
+    func detach(from session: AVCaptureSession) {
+        if session.outputs.contains(output) {
+            session.removeOutput(output)
+        }
+        output.setSampleBufferDelegate(nil, queue: nil)
+        isAttached = false
+    }
+
     /// Finishes any open histogram stream while keeping the video data output attached to the
     /// session (so a later `stop()` / `start()` cycle reuses the configured session without
     /// mutating it outside a configuration block). `makeStream()` opens a fresh stream afterwards.
