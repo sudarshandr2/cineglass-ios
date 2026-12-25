@@ -893,7 +893,7 @@ final class AppState {
 
     /// Compact aspect caption (resolved lens-native ratio or explicit guide).
     var resolvedFrameGuideCaption: String {
-        if let explicit = selectedFrameGuide.aspectRatio {
+        if selectedFrameGuide.aspectRatio != nil {
             return selectedFrameGuide.shortLabel
         }
         let guide = selectedLens?.aspectRatioGuide ?? "3:2"

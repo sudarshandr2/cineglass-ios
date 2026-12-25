@@ -239,7 +239,7 @@ struct ViewfinderLayoutBoundsTests {
 
     @Test("Degenerate sizes never yield negative rects or NaN values")
     func degenerateLayoutSanitizesInputs() {
-        for size in [CGSize.zero, CGSize(width: 100, height: 100), CGSize(width: .nan, height: 400)] {
+        for size in [CGSize.zero, CGSize(width: 100, height: 100), CGSize(width: CGFloat.nan, height: 400)] {
             let layout = ViewfinderLayoutMetrics(screenSize: size, safeArea: ViewfinderSafeInsets(top: 999, leading: 999, bottom: -40, trailing: .infinity))
             for (id, rect) in layout.elementFrames {
                 #expect(!rect.width.isNaN && !rect.height.isNaN, "NaN frame for \(id.rawValue)")
