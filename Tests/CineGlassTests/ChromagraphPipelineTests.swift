@@ -534,7 +534,7 @@ struct ChromagraphPipelineTests {
     }
 
     @Test("Display P3 10-bit HEIC export embeds CineGlass EXIF and decodes upright")
-    func displayP3HEICExport() throws {
+    func displayP3HEICExport() async throws {
         let width = 96
         let height = 64
         var rgb = [Float]()
