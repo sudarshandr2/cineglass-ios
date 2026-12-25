@@ -271,9 +271,6 @@ actor PatentRayTracePSFBaker {
                 extras: SIMD4<UInt32>(UInt32(Self.channelCount), 0, 0, 0)
             )
 
-            if sign == .front {
-                print("STAGE9B_DEBUG swift uniforms camera=\(uniforms.camera) field=\(uniforms.field) character=\(uniforms.character) grid=\(uniforms.grid) atlas=\(uniforms.atlas) counts=\(uniforms.counts) surfaces=\(surfaces.count)")
-            }
             let atlas = try makeAtlasTexture()
             guard let commandBuffer = commandQueue.makeCommandBuffer() else {
                 throw PatentRayTraceError.commandBufferFailed
