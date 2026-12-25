@@ -18,6 +18,12 @@ jobs:
     name: Build, test & package unsigned IPA
     runs-on: macos-15
     timeout-minutes: 45
+    # GitHub does not allow the `secrets` context inside `if:` expressions, so the signing
+    # credentials are surfaced as job-level env vars and tested via `env.*` below.
+    env:
+      P12_BASE64: ${{ secrets.P12_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
 
     steps:
       - name: Checkout repository
@@ -129,5 +135,82 @@ jobs:
         with:
           name: CineGlass-unsigned-ipa
           path: build/CineGlass-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Sign Ad Hoc IPA (when signing secrets are configured)
+        if: ${{ env.P12_BASE64 != '' && env.MOBILEPROVISION_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/codesign"
+          rm -rf "$WORK" build/CineGlass-signed.ipa
+          mkdir -p "$WORK"
+
+          # Decode the base64 secrets, stripping CR/LF from secret tooling.
+          printf '%s' "$P12_BASE64" | tr -d '\r\n' | base64 -D > "$WORK/cert.p12"
+          printf '%s' "$MOBILEPROVISION_BASE64" | tr -d '\r\n' | base64 -D > "$WORK/profile.mobileprovision"
+
+          # Temporary keychain, always deleted on exit.
+          KEYCHAIN="$WORK/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          trap 'security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true' EXIT
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$WORK/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -A -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '$1 ~ /^[0-9]+\)$/ { print $2; exit }')"
+          test -n "$IDENTITY"
+
+          # Parse the provisioning profile's application/team identifiers.
+          security cms -D -i "$WORK/profile.mobileprovision" > "$WORK/profile.plist"
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$WORK/profile.plist")"
+          TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$WORK/profile.plist")"
+          BUNDLE_ID="${APP_ID#${TEAM_ID}.}"
+          test -n "$APP_ID"
+          test -n "$TEAM_ID"
+
+          cat > "$WORK/entitlements.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>${APP_ID}</string>
+            <key>com.apple.developer.team-identifier</key>
+            <string>${TEAM_ID}</string>
+            <key>get-task-allow</key>
+            <false/>
+            <key>keychain-access-groups</key>
+            <array>
+              <string>${TEAM_ID}.*</string>
+            </array>
+            <key>com.apple.developer.kernel.increased-memory-limit</key>
+            <true/>
+            <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Unpack, embed the profile, align the bundle id, sign ad hoc, verify, and repackage.
+          mkdir -p "$WORK/unpack"
+          unzip -q build/CineGlass-unsigned.ipa -d "$WORK/unpack"
+          APP="$WORK/unpack/Payload/CineGlass.app"
+          test -d "$APP"
+          cp "$WORK/profile.mobileprovision" "$APP/embedded.mobileprovision"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${BUNDLE_ID}" "$APP/Info.plist"
+          codesign --force --keychain "$KEYCHAIN" --sign "$IDENTITY" --entitlements "$WORK/entitlements.plist" --timestamp=none "$APP"
+          codesign --verify --deep --strict "$APP"
+          (cd "$WORK/unpack" && zip -qry "$GITHUB_WORKSPACE/build/CineGlass-signed.ipa" Payload)
+          ls -lh build/CineGlass-signed.ipa
+
+      - name: Upload CineGlass-signed.ipa
+        if: ${{ env.P12_BASE64 != '' && env.MOBILEPROVISION_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineGlass-signed-ipa
+          path: build/CineGlass-signed.ipa
           if-no-files-found: error
           retention-days: 30
