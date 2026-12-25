@@ -245,7 +245,15 @@ private final class OpticalTextureArena {
         descriptor.size = max(size, 1 << 20)
         descriptor.storageMode = .private
         descriptor.cpuCacheMode = .defaultCache
-        descriptor.hazardTrackingMode = .default
+        // Stage 9A.2: MTLHeapDescriptor defaults to untracked hazard tracking for heaps. Multiple
+        // optical stages encode dependent kernels into ONE command buffer (separable Gaussian H→V
+        // via a scratch heap texture, mip chains, pull-push levels, JFA passes, blur→MAP solve,
+        // glare blur→composite). Untracked heap textures have NO automatic barrier between those
+        // encoders, which produced nondeterministic garbage (neon blotches, bright rings, 3.99
+        // radiance spikes) in the final frame on real GPUs. Tracked heaps make Metal insert the
+        // required dependencies; explicit makeAliasable() calls still happen only after
+        // commitAndWait, so there is never an in-flight aliasing hazard.
+        descriptor.hazardTrackingMode = .tracked
         guard let heap = device.makeHeap(descriptor: descriptor) else { return nil }
         heaps.append(heap)
         return heap
