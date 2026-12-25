@@ -1,40 +1,70 @@
 import SwiftUI
+import UIKit
 
-/// Root CineGlass viewfinder (Stage 2).
+/// Root CineGlass viewfinder (Stage 8 — Full UI Redesign).
 ///
-/// Layout: full-bleed edge-to-edge live preview (with a clean Matte Obsidian Simulator fallback),
-/// top/bottom scrims, frame guides + focus reticle, safe-area top HUD, and the one-handed bottom
-/// thumb deck: `LensBarrelDial` → `ParameterControlStrip` → `ShutterActionBar`, with
-/// `ManualScrubberPopover` floating directly above the deck.
+/// An unobstructed edge-to-edge live `AVCaptureVideoPreviewLayer` (or cinematic Simulator
+/// fallback) under a floating refractive-glass HUD. All chrome is positioned from
+/// `ViewfinderLayoutMetrics` in full-screen coordinates so nothing can ever overflow past the
+/// 16 pt side padding in Portrait (`375 / 393 / 430`) or Landscape (`852 / 932`), with Dynamic
+/// Island / Home indicator safe-area clearance preserved. Portrait uses a three-row bottom thumb
+/// deck; Landscape switches automatically to a right vertical thumb rail + bottom bar.
 struct CameraRootView: View {
     @State private var appState = AppState()
+    @State private var installer = ModelInstallerModel.shared
     @State private var isDarkroomPresented = false
+    @State private var showsModelInstaller = false
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var popoverAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.18) : .spring(duration: 0.34, bounce: 0.14)
-    }
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        ZStack {
-            ThemeTokens.obsidian
-                .ignoresSafeArea()
+        GeometryReader { proxy in
+            let insets = proxy.safeAreaInsets
+            let layout = ViewfinderLayoutMetrics(
+                screenSize: proxy.size,
+                safeArea: ViewfinderSafeInsets(
+                    top: insets.top,
+                    leading: insets.leading,
+                    bottom: insets.bottom,
+                    trailing: insets.trailing
+                ),
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+            )
+            ZStack(alignment: .topLeading) {
+                ThemeTokens.obsidian
+                    .frame(width: proxy.size.width, height: proxy.size.height)
 
-            viewfinderCanvas
+                viewfinderCanvas(size: proxy.size)
 
-            if appState.activePopover != nil {
-                tapOutsideScrim
-            }
+                if appState.activePanel != nil {
+                    tapOutsideScrim
+                }
 
-            hudOverlay
+                ViewfinderHUD(
+                    layout: layout,
+                    appState: appState,
+                    isDepthModelReady: installer.isReady,
+                    onOpenSettings: { showsModelInstaller = true },
+                    onOpenDarkroom: { isDarkroomPresented = true }
+                )
                 .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            .clipped()
+            .onAppear {
+                syncOrientation(for: proxy.size)
+            }
+            .onChange(of: proxy.size) { _, newSize in
+                syncOrientation(for: newSize)
+            }
         }
-        .animation(popoverAnimation, value: appState.activePopover)
+        .ignoresSafeArea()
+        .background(ThemeTokens.obsidian)
         .preferredColorScheme(.dark)
         .task {
             await appState.start()
             HapticsEngine.shared.prepare()
+            await installer.start()
         }
         .onChange(of: scenePhase) { _, newPhase in
             HapticsEngine.shared.handleScenePhase(isActive: newPhase == .active)
@@ -42,29 +72,27 @@ struct CameraRootView: View {
         .fullScreenCover(isPresented: $isDarkroomPresented) {
             DarkroomEditorView(initialSessionId: appState.lastCaptureSessionId)
         }
+        .sheet(isPresented: $showsModelInstaller) {
+            ModelDownloadSheet(installer: installer)
+        }
     }
 
     // MARK: - Full-bleed viewfinder canvas (ignores safe areas; origin = screen top-leading)
 
-    private var viewfinderCanvas: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .topLeading) {
-                previewSurface(size: proxy.size)
+    private func viewfinderCanvas(size: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            previewSurface(size: size)
 
-                ViewfinderScrims()
-
-                FrameGuideOverlay(
-                    containerSize: proxy.size,
-                    selectedGuide: appState.selectedFrameGuide,
-                    lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2",
-                    digitalCropFactor: appState.mapping.digitalCropFactor,
-                    showsRuleOfThirds: appState.showsRuleOfThirds,
-                    reticle: appState.focusReticle
-                )
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            FrameGuideOverlay(
+                containerSize: size,
+                selectedGuide: appState.selectedFrameGuide,
+                lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2",
+                digitalCropFactor: appState.mapping.digitalCropFactor,
+                showsRuleOfThirds: appState.showsRuleOfThirds,
+                reticle: appState.focusReticle
+            )
         }
-        .ignoresSafeArea()
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -74,6 +102,7 @@ struct CameraRootView: View {
                 session: appState.camera.preview.session,
                 geometry: appState.geometry,
                 currentZoomFactor: appState.telemetry.zoomFactor,
+                videoRotationAngle: appState.videoRotationAngle,
                 onTapToFocus: { devicePoint in
                     appState.focus(at: devicePoint)
                 },
@@ -96,111 +125,39 @@ struct CameraRootView: View {
         }
     }
 
-    /// Tap-outside dismissal layer for the scrubber popover. Sits above the preview and below the
-    /// HUD, so pills, lens dial, shutter, and popover controls stay interactive while any tap on
-    /// the open viewfinder closes the popover.
+    /// Tap-outside dismissal layer for any floating glass panel. Sits above the preview and below
+    /// the HUD, so pills, deck controls, shutter, and panel controls stay interactive while any
+    /// tap on the open preview closes the panel.
     private var tapOutsideScrim: some View {
         Color.clear
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture {
-                appState.dismissPopover()
+                appState.dismissPanel()
             }
-            .ignoresSafeArea()
             .accessibilityHidden(true)
     }
 
-    // MARK: - Safe-area HUD
+    // MARK: - Orientation
 
-    private var hudOverlay: some View {
-        VStack(spacing: 0) {
-            TopStatusBarView(appState: appState)
-                .padding(.horizontal, ThemeTokens.Spacing.lg)
-                .padding(.top, 2)
-
-            ZStack(alignment: .bottom) {
-                Color.clear
-                    .allowsHitTesting(false)
-
-                if let popover = appState.activePopover {
-                    ManualScrubberPopover(appState: appState, parameter: popover)
-                        .padding(.horizontal, ThemeTokens.Spacing.md)
-                        .padding(.bottom, ThemeTokens.Spacing.sm)
-                        .transition(popoverTransition)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .top) {
-                toastStack
-            }
-
-            bottomDeck
-        }
+    /// Resolves the scene's interface orientation whenever the full-screen size changes (launch
+    /// and rotation) and forwards the matching `videoRotationAngle` to the preview + photo output.
+    private func syncOrientation(for size: CGSize) {
+        appState.updateInterfaceOrientation(Self.sceneInterfaceOrientation(), previewSize: size)
     }
 
-    private var bottomDeck: some View {
-        VStack(spacing: ThemeTokens.Spacing.sm) {
-            LensBarrelDial(appState: appState)
-                .padding(.horizontal, ThemeTokens.Spacing.lg)
-
-            ParameterControlStrip(appState: appState)
-
-            ShutterActionBar(appState: appState) {
-                isDarkroomPresented = true
-            }
-            .padding(.horizontal, ThemeTokens.Spacing.lg)
+    @MainActor
+    private static func sceneInterfaceOrientation() -> CameraInterfaceOrientation {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        switch scene?.interfaceOrientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown: return .portraitUpsideDown
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return .unknown
         }
-        .padding(.top, 6)
-        .padding(.bottom, 4)
-    }
-
-    // MARK: - Transitions
-
-    private var popoverTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-        return .asymmetric(
-            insertion: .opacity
-                .combined(with: .scale(scale: 0.96, anchor: .bottom))
-                .combined(with: .offset(y: 10)),
-            removal: .opacity
-                .combined(with: .scale(scale: 0.98, anchor: .bottom))
-                .combined(with: .offset(y: 6))
-        )
-    }
-
-    /// Floating toast slot at the top of the open preview area (auto-zoom confirmation + notices).
-    private var toastStack: some View {
-        VStack(spacing: ThemeTokens.Spacing.sm) {
-            if let notice = appState.statusNoticeMessage {
-                StatusNoticeToastView(message: notice)
-                    .transition(toastTransition)
-            }
-            if let toast = appState.autoZoomToast {
-                AutoZoomToastView(toast: toast)
-                    .transition(toastTransition)
-            }
-        }
-        .padding(.top, ThemeTokens.Spacing.sm)
-        .padding(.horizontal, ThemeTokens.Spacing.lg)
-        .animation(
-            reduceMotion ? Animation.easeOut(duration: 0.2) : Animation.spring(duration: 0.32, bounce: 0.16),
-            value: appState.autoZoomToast?.token
-        )
-        .animation(
-            reduceMotion ? Animation.easeOut(duration: 0.2) : Animation.spring(duration: 0.32, bounce: 0.10),
-            value: appState.statusNoticeMessage
-        )
-        .allowsHitTesting(false)
-    }
-
-    private var toastTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-        return .opacity
-            .combined(with: .scale(scale: 0.94, anchor: .top))
-            .combined(with: .offset(y: -6))
     }
 }

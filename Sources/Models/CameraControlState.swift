@@ -24,6 +24,8 @@ struct CameraControlState: Sendable, Codable, Equatable {
     static let maximumManualAperture = 16.0
     /// Slowest shutter offered by the manual scrubber.
     static let minimumManualShutterSeconds = 1.0 / 8000.0
+    /// Exposure-compensation range offered by the telemetry `EV` scrubber.
+    static let exposureBiasRange: ClosedRange<Double> = -3.0...3.0
 
     var lensID: String
     var isFocalLengthManual: Bool
@@ -161,6 +163,16 @@ struct CameraControlState: Sendable, Codable, Equatable {
         isExposureManual = false
         shutterSeconds = Self.defaultShutterSeconds
         iso = Self.defaultISO
+    }
+
+    /// Sets Auto-exposure compensation (`-3 ... +3 EV`), clamped and finite-sanitized.
+    @discardableResult
+    mutating func setExposureBias(_ ev: Double) -> Double {
+        let clamped = ev.isFinite
+            ? min(max(ev, Self.exposureBiasRange.lowerBound), Self.exposureBiasRange.upperBound)
+            : 0
+        exposureBiasEV = clamped
+        return clamped
     }
 
     @discardableResult

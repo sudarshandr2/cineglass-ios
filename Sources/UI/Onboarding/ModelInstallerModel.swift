@@ -62,9 +62,9 @@ final class ModelInstallerModel {
         case .notInstalled:
             "Depth Pro 2 (depthpro2-s_w4, 51 MB) is optional. Without it CineGlass stays fully usable offline with native AVDepthData or a smooth metric-plane fallback."
         case .downloading:
-            "Fetching depthpro2-s_w4.mlpackage.zip from the archive URL"
+            "Fetching depthpro2-s_w4.mlpackage from apple/DepthPro2-coreml on Hugging Face"
         case .verifying:
-            "Hashing the downloaded archive"
+            "Hashing the downloaded files"
         case .compiling:
             "MLModel.compileModel · res_854x480"
         case .ready:
@@ -124,6 +124,25 @@ final class ModelInstallerModel {
     }
 
     // MARK: - Actions
+
+    /// One-tap install straight from Apple's public `apple/DepthPro2-coreml` repository on
+    /// Hugging Face: tree listing → package files → Git LFS SHA-256 check → CoreML compile.
+    /// No archive mirror URL is involved, so there is no HTTP 404 path.
+    func downloadFromHuggingFace() async {
+        guard !isBusy else { return }
+        lastError = nil
+        infoMessage = nil
+        do {
+            _ = try await downloader.installFromHuggingFace()
+            infoMessage = "Installed depthpro2-s_w4 from Hugging Face. It is used for the next depth pass."
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            lastError = message
+            if !isBusy {
+                assetState = .failed(message)
+            }
+        }
+    }
 
     /// Persists the edited URL / SHA-256 fields without installing.
     func saveFields() async {

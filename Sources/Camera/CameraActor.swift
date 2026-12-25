@@ -12,6 +12,8 @@ import Foundation
 actor CameraActor {
     /// Thread-safe box holding the actor-owned session for the preview layer.
     nonisolated let preview: PreviewSessionBox
+    /// Low-resolution ~6 fps luminance tap feeding the live histogram (attached during configuration).
+    nonisolated let histogramTap = LiveHistogramTap()
 
     private let session: AVCaptureSession
     private let pipeline = CapturePipeline()
@@ -21,6 +23,8 @@ actor CameraActor {
     private var activeLens: LensProfile?
     private var controlState: CameraControlState = .neutral
     private var lastMapping: FocalMappingResult?
+    private var videoRotationAngle: CGFloat = 90
+    private var flashMode: CameraFlashMode = .off
     private var isConfigured = false
     private var isRunning = false
 
@@ -56,12 +60,32 @@ actor CameraActor {
 
     /// Stops the capture session (keeps the configured session for reuse).
     func stop() {
+        histogramTap.finishStreams()
         guard session.isRunning else {
             isRunning = false
             return
         }
         session.stopRunning()
         isRunning = false
+    }
+
+    // MARK: - Orientation, flash & live histogram
+
+    /// Updates the photo-output rotation for the active interface orientation
+    /// (Portrait `90°`, Landscape Left `180°`, Landscape Right `0°`). The preview layer applies
+    /// the same angle on MainActor; no pixels are rotated on the histogram stream.
+    func setVideoRotationAngle(_ angle: CGFloat) {
+        videoRotationAngle = pipeline.updateVideoRotationAngle(angle)
+    }
+
+    /// Stores the hardware flash preference (`off` / `auto` / `on`) for the next capture.
+    func setFlashMode(_ mode: CameraFlashMode) {
+        flashMode = mode
+    }
+
+    /// Stream of 64 normalized luminance bins (~6 fps max) sampled off the preview path.
+    nonisolated func liveHistogramStream() -> AsyncStream<[Float]> {
+        histogramTap.makeStream()
     }
 
     // MARK: - Lens & focal length
@@ -138,6 +162,28 @@ actor CameraActor {
         return makeTelemetry()
     }
 
+    /// Returns to continuous autofocus at the frame center (AF mode).
+    @discardableResult
+    func resetAutoFocus() throws -> CameraTelemetry {
+        guard let device else { throw CameraError.cameraUnavailable }
+        try ManualExposureController.focusAndExpose(on: device, at: CGPoint(x: 0.5, y: 0.5))
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
+        return makeTelemetry()
+    }
+
+    /// Sets exposure compensation (`-3 ... +3 EV`). In Auto exposure the device bias is applied
+    /// immediately; in Manual exposure the value is stored for when Auto resumes.
+    @discardableResult
+    func setExposureBias(_ biasEV: Double) throws -> CameraTelemetry {
+        let clamped = controlState.setExposureBias(biasEV)
+        if let device, !controlState.isExposureManual {
+            try ManualExposureController.configureAutoExposure(on: device, biasEV: clamped)
+        }
+        return makeTelemetry()
+    }
+
     @discardableResult
     func setManualFocus(lensPosition: Float) throws -> CameraTelemetry {
         guard let device else { throw CameraError.cameraUnavailable }
@@ -168,8 +214,9 @@ actor CameraActor {
 
     // MARK: - Capture
 
-    /// Captures a still frame: RAW DNG (ProRAW or Bayer) + companion HEIF + native depth when available.
-    func capturePhoto(state: CameraControlState) async throws -> CapturedFramePayload {
+    /// Captures a still frame: RAW DNG (ProRAW or Bayer, when `rawEnabled` is `true`) + companion
+    /// HEIF + native depth when available, rotated upright for the current interface orientation.
+    func capturePhoto(state: CameraControlState, rawEnabled: Bool = true) async throws -> CapturedFramePayload {
         guard let device, isConfigured, isRunning else {
             throw CameraError.cameraUnavailable
         }
@@ -204,7 +251,7 @@ actor CameraActor {
             timestamp: Date()
         )
 
-        return try await runCapture(metadata: metadata)
+        return try await runCapture(metadata: metadata, rawEnabled: rawEnabled)
     }
 
     // MARK: - Telemetry
@@ -285,6 +332,8 @@ actor CameraActor {
         session.addInput(input)
 
         try pipeline.configure(with: session)
+        pipeline.updateVideoRotationAngle(videoRotationAngle)
+        histogramTap.configure(with: session)
 
         let resolvedGeometry = HardwareCameraGeometry.geometry(for: selectedDevice)
         device = selectedDevice
@@ -310,10 +359,16 @@ actor CameraActor {
                 tint: controlState.whiteBalanceTint
             )
         }
+        if !controlState.isExposureManual {
+            _ = try? ManualExposureController.configureAutoExposure(
+                on: device,
+                biasEV: controlState.exposureBiasEV
+            )
+        }
     }
 
-    private func runCapture(metadata: CaptureMetadata) async throws -> CapturedFramePayload {
-        let settings = pipeline.makeSettings()
+    private func runCapture(metadata: CaptureMetadata, rawEnabled: Bool) async throws -> CapturedFramePayload {
+        let settings = pipeline.makeSettings(rawEnabled: rawEnabled, flashMode: flashMode)
         let captureID = settings.uniqueID
         defer { pipeline.releaseDelegate(for: captureID) }
 

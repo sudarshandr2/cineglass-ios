@@ -16,7 +16,7 @@ struct DarkroomToggleRow: View {
                 if let detail {
                     Text(detail)
                         .font(.caption2)
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.80))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

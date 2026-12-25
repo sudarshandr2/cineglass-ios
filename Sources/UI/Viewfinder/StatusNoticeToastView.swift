@@ -11,6 +11,7 @@ struct StatusNoticeToastView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(ThemeTokens.tungstenAmber)
+                .accessibilityHidden(true)
             Text(message)
                 .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
                 .foregroundStyle(ThemeTokens.opticalWhite)

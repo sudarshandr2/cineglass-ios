@@ -48,11 +48,11 @@ struct LensEditorPanel: View {
                     Spacer(minLength: 0)
                     Text(lens.formatTag)
                         .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.72) : ThemeTokens.secondaryInk)
+                        .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.72) : ThemeTokens.tungstenAmber)
                 }
                 Text(caption)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.secondaryInk)
+                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.opticalWhite.opacity(0.84))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -61,12 +61,12 @@ struct LensEditorPanel: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
             .background(
-                isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.subtleFill,
+                isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.07),
                 in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.hairline, lineWidth: 1)
+                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16), lineWidth: 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
         }
@@ -106,7 +106,7 @@ struct LensEditorPanel: View {
                 Text("f/16")
             }
             .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
             .accessibilityHidden(true)
         }
     }
@@ -139,11 +139,11 @@ struct LensEditorPanel: View {
                 .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
                 .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
                 .background(
-                    isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.subtleFill,
+                    isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.07),
                     in: Capsule()
                 )
                 .overlay {
-                    Capsule().strokeBorder(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.hairline, lineWidth: 1)
+                    Capsule().strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16), lineWidth: 1)
                 }
                 .contentShape(Capsule())
         }
@@ -156,7 +156,7 @@ struct LensEditorPanel: View {
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.tungstenAmber)
             .accessibilityAddTraits(.isHeader)
     }
 }

@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// Animated tap-to-focus reticle: optical corner brackets that spring-contract into place,
-/// turn Tungsten Amber when focus locks, and carry a live distance / EV micro-readout chip.
-///
-/// Brackets and center dot use a dual stroke (dark Obsidian under-stroke + white / amber
-/// over-stroke) so the reticle stays legible over a bright white sky as well as a dark scene.
+/// Minimal tap-to-focus reticle: a thin-stroke open-center crosshair (`+` with a clean center gap)
+/// that springs in to the tapped point, turns Tungsten Amber on focus lock, and carries a tiny
+/// translucent distance readout. Every stroke is dual-layered (Obsidian under-stroke + white /
+/// amber over-stroke) so it stays legible over bright sky and dark scenes alike.
 struct FocusReticleView: View {
     let state: FocusReticleState
     let readoutOffset: CGSize
@@ -12,36 +11,21 @@ struct FocusReticleView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isSettled = false
 
-    private var bracketColor: Color {
+    private var reticleColor: Color {
         state.isLocked ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite
     }
 
     var body: some View {
         ZStack {
             ZStack {
-                CornerBracketsShape(cornerLength: 16)
-                    .stroke(
-                        ThemeTokens.obsidian.opacity(0.62),
-                        style: StrokeStyle(lineWidth: 4.5, lineCap: .square, lineJoin: .miter)
-                    )
-                CornerBracketsShape(cornerLength: 16)
-                    .stroke(
-                        bracketColor,
-                        style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter)
-                    )
+                OpenCenterCrosshairShape(armLength: 24, centerGap: 6)
+                    .stroke(ThemeTokens.obsidian.opacity(0.60), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                OpenCenterCrosshairShape(armLength: 24, centerGap: 6)
+                    .stroke(reticleColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    .shadow(color: Color.black.opacity(0.35), radius: 2)
             }
-            .frame(width: ThemeTokens.Layout.reticleSize, height: ThemeTokens.Layout.reticleSize)
-            .scaleEffect(isSettled ? 1 : (reduceMotion ? 1 : 1.28))
-            .opacity(isSettled ? 1 : 0)
-
-            ZStack {
-                Circle()
-                    .fill(ThemeTokens.obsidian.opacity(0.62))
-                    .frame(width: 9, height: 9)
-                Circle()
-                    .fill(bracketColor)
-                    .frame(width: 5, height: 5)
-            }
+            .frame(width: 56, height: 56)
+            .scaleEffect(settledScale)
             .opacity(isSettled ? 1 : 0)
 
             FocusReticleReadoutChip(
@@ -55,12 +39,24 @@ struct FocusReticleView: View {
         .animation(
             reduceMotion
                 ? .easeOut(duration: 0.18)
-                : .spring(duration: 0.34, bounce: 0.20),
+                : .spring(duration: 0.34, bounce: 0.18),
             value: isSettled
         )
-        .animation(.easeOut(duration: 0.16), value: state.isLocked)
+        .animation(
+            reduceMotion
+                ? .easeOut(duration: 0.18)
+                : .spring(duration: 0.30, bounce: 0.10),
+            value: state.isLocked
+        )
         .onAppear {
             isSettled = true
         }
+    }
+
+    private var settledScale: CGFloat {
+        if !isSettled {
+            return reduceMotion ? 1 : 1.26
+        }
+        return state.isLocked && !reduceMotion ? 0.88 : 1
     }
 }

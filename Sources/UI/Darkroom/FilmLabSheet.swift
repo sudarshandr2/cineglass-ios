@@ -48,7 +48,7 @@ struct FilmLabSheet: View {
                     .minimumScaleFactor(0.8)
                 Text(stock.shortBadge)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.secondaryInk)
+                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.opticalWhite.opacity(0.84))
                     .lineLimit(1)
             }
             .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
@@ -56,12 +56,12 @@ struct FilmLabSheet: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             .background(
-                isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.subtleFill,
+                isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.07),
                 in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.hairline, lineWidth: 1)
+                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16), lineWidth: 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
         }
@@ -80,7 +80,7 @@ struct FilmLabSheet: View {
                 Spacer(minLength: 4)
                 Text(exposureReadout)
                     .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
-                    .foregroundStyle(darkroom.negativeExposureIsManual ? ThemeTokens.tungstenAmber : ThemeTokens.secondaryInk)
+                    .foregroundStyle(darkroom.negativeExposureIsManual ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Toggle("Manual negative exposure", isOn: $darkroom.negativeExposureIsManual)
@@ -106,7 +106,7 @@ struct FilmLabSheet: View {
                 Text("+3.0 EV")
             }
             .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
             .accessibilityHidden(true)
         }
     }
@@ -130,7 +130,7 @@ struct FilmLabSheet: View {
                     ? darkroom.printContrast.formatted(.number.precision(.fractionLength(2)).grouping(.never))
                     : "STOCK DEFAULT")
                     .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
-                    .foregroundStyle(darkroom.printContrastIsManual ? ThemeTokens.tungstenAmber : ThemeTokens.secondaryInk)
+                    .foregroundStyle(darkroom.printContrastIsManual ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Toggle("Manual print contrast", isOn: $darkroom.printContrastIsManual)
@@ -189,7 +189,7 @@ struct FilmLabSheet: View {
         HStack(spacing: ThemeTokens.Spacing.sm) {
             Text(title)
                 .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.tungstenAmber)
                 .frame(width: 64, alignment: .leading)
                 .accessibilityHidden(true)
             Slider(value: value, in: FilmLabSettings.effectScaleRange, step: 0.05)
@@ -237,7 +237,7 @@ struct FilmLabSheet: View {
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.tungstenAmber)
             .accessibilityAddTraits(.isHeader)
     }
 }

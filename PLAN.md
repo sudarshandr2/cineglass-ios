@@ -73,6 +73,9 @@ cineglass-ios/
 │   │   ├── FocalLengthMapper.swift           # 35mm-equiv <-> AVCaptureDevice.videoZoomFactor
 │   │   ├── ManualExposureController.swift    # Shutter, ISO, WB, Focus lock + EV100 telemetry
 │   │   ├── PreviewViewRepresentable.swift    # AVCaptureVideoPreviewLayer + tap/pinch gestures
+│   │   ├── CameraVideoRotation.swift         # Interface orientation -> preview/photo videoRotationAngle (P / LL / LR)
+│   │   ├── LiveHistogramTap.swift            # ~6 fps Y-plane luma tap (64 bins, off the 60 fps preview path)
+│   │   ├── LiveHistogramMath.swift           # Pure 64-bin normalization + 6 fps pacing math
 │   │   ├── CapturePipeline.swift             # ProRAW/Bayer RAW + HEIF + AVDepthData + EXIF
 │   │   └── CameraError.swift
 │   ├── Models/
@@ -88,6 +91,8 @@ cineglass-ios/
 │   │   ├── TiledDepthFusion.swift            # Stages 3–5: Huber IRLS + cosine blend + HF fusion
 │   │   ├── NativeDepthFallback.swift         # Offline AVDepthData / heuristic fallback
 │   │   └── ModelDownloader.swift             # URL / local Files install, compile, optional SHA-256, delete
+│   │   ├── HuggingFaceTreeParser.swift      # 1-tap apple/DepthPro2-coreml tree JSON -> files + resolve URLs
+│   │   ├── HuggingFaceTreeEntry.swift / HuggingFaceFile.swift / HuggingFaceTreeError.swift
 │   ├── OpticalEngine/                        # 23-Stage Physically-Based Lens Pipeline
 │   │   ├── OpticalPipeline.swift             # Metal graph + MTLHeap aliasing + memory tiering
 │   │   ├── PSFBaker.swift                    # Stage 7: Dual-sign RGBA16Float 13x8 PSF atlas baker
@@ -129,29 +134,35 @@ cineglass-ios/
 │   │   └── PresetStore.swift                 # recipes.json persistence
 │   └── UI/
 │       ├── DesignSystem/
-│       │   ├── ThemeTokens.swift             # Obsidian/Tungsten tokens, SF Mono tabular digits
-│       │   ├── GlassModifiers.swift          # Liquid Glass (iOS 26) + ultraThinMaterial (iOS 18)
+│       │   ├── ThemeTokens.swift             # Obsidian / Amber / Crimson tokens, refractive glass tints, SF Mono digits
+│       │   ├── GlassModifiers.swift          # Refractive Liquid Glass (iOS 26) + .ultraThinMaterial fallback (iOS 18)
+│       │   ├── AmberActiveRingModifier.swift # Glowing #F5A623 active halo
+│       │   ├── FilmCanisterIcon.swift / FilmReelIcon.swift / AutoFocusBracketIcon.swift
+│       │   ├── CinemaShutterButton.swift     # 72 pt silver bevel + glossy crimson core + amber progress ring
+│       │   ├── GlassCircleButton.swift / ViewfinderLayoutMetrics.swift # Pure layout metrics for 375-932 pt
 │       │   └── HapticsEngine.swift           # CoreHaptics mechanical barrel detents
 │       ├── Viewfinder/
-│       │   ├── CameraRootView.swift          # Fast-first-frame layout (<400ms)
-│       │   ├── TopStatusBarView.swift        # Lens engraving, AUTO/MAN focal pill, RAW/Film badges
-│       │   ├── FrameGuideOverlay.swift       # 4:3, 3:2, 1.85:1, 2.39:1, rangefinder crop, reticle
-│       │   ├── LensBarrelDial.swift          # Haptic horizontal barrel dial with auto-zoom toast
-│       │   ├── ParameterControlStrip.swift   # Aperture, Focal, Shutter, ISO, WB, Stock pills
-│       │   ├── ManualScrubberPopover.swift   # Precision thumb-zone slider + long-press reset
-│       │   └── ShutterActionBar.swift        # Darkroom thumb, mechanical shutter ring, Lab toggle
+│       │   ├── CameraRootView.swift          # Full-bleed preview + geometric HUD (Portrait & Landscape)
+│       │   ├── ViewfinderHUD.swift / ViewfinderTopBar.swift / ViewfinderPanelHost.swift
+│       │   ├── PortraitBottomDeck.swift / LandscapeRightRail.swift / LandscapeBottomBar.swift
+│       │   ├── FocalLengthCapsule.swift / FocalStopButton.swift / TelemetryCapsule.swift / TelemetrySegmentView.swift
+│       │   ├── LiveHistogramPill.swift / LiveHistogramWaveform.swift / RAWBadgePill.swift / FocusModeButton.swift
+│       │   ├── FilmStockPickerPopover.swift / LensApertureSheet.swift / OpticsDrawer.swift / FilmLabPopover.swift
+│       │   ├── ManualScrubberPopover.swift   # Precision thumb-zone ruler + long-press reset
+│       │   ├── FrameGuideOverlay.swift       # Curved corner brackets, guide ratios, rangefinder crop, reticle
+│       │   └── FocusReticleView.swift        # Open-center crosshair + translucent distance readout
 │       ├── Darkroom/
-│       │   ├── DarkroomEditorView.swift      # Saved sessions + PhotosPicker import, lens swap, tap-to-focus
+│       │   ├── DarkroomEditorView.swift      # ~65% canvas + floating glass top controls + glass editing dock
 │       │   ├── DarkroomTopBar.swift / DarkroomCanvasView.swift / DarkroomLibraryView.swift
 │       │   ├── DarkroomBottomPanel.swift / DarkroomTabBar.swift
 │       │   ├── LensEditorPanel.swift         # 6 lenses, virtual aperture, pipeline mode
 │       │   ├── FilmLabSheet.swift            # Film stocks, negative EV, printer lights RGB, contrast, halation, grain, fade
 │       │   ├── PrinterLightsEditor.swift / RecipesPanel.swift
 │       │   ├── CompareSplitView.swift        # Before/After swipe curtain
-│       │   ├── FocusTargetReticle.swift      # Retroactive focus reticle + metric distance readout
-│       │   └── RenderProgressHUD.swift       # Live stage readout ("Stage 15/23 · …") + depth badge
+│       │   ├── FocusTargetReticle.swift      # Retroactive amber open-center reticle + metric readout
+│       │   └── RenderProgressHUD.swift       # Refractive glass live stage readout + depth badge
 │       └── Onboarding/
-│           ├── ModelDownloadSheet.swift      # Depth Pro 2 URL / Files import, verification, remove UI
+│           ├── ModelDownloadSheet.swift      # 1-tap Hugging Face install + Files import + custom mirror + remove
 │           └── ModelInstallerModel.swift     # @Observable model installer state
 ├── Resources/
 │   ├── LensProfiles/
@@ -175,6 +186,7 @@ cineglass-ios/
     │   ├── FilmV2ColorMathTests.swift
     │   ├── LensProfileDecodingTests.swift
     │   └── DarkroomSessionTests.swift          # Stage 7 session store, presets, state, Depth Pro 2 alignment
+│   │   ├── ViewfinderLayoutBoundsTests.swift # Stage 8 layout bounds (375-932 pt), histogram math, HF tree parser
     └── PythonReference/                      # Local Windows verification suite
         ├── requirements.txt
         ├── render_psf_chart.py               # Renders 6x6 Front/Rear PSF sheets + 1/40 size strip
@@ -304,21 +316,23 @@ All 15 steps execute in floating-point linear, analytical density, and Oklab col
 
 ## 7. Camera UI/UX & Apple HIG Design System (`Sources/UI/`)
 
-- **Required Skills:**
-  - `dickwu/apple-design-skill` (`npx skills add dickwu/apple-design-skill`) — mandatory HIG, contrast (`≥ 4.5:1`), touch-target (`≥ 44×44 pt`), Dynamic Type, and Liquid Glass audit.
-  - `mobile-ios-design` + `.agents/skills/camera-avfoundation/SKILL.md`.
-- **Visual Language:** Matte Obsidian (`#09090B`) darkroom canvas, Optical White (`#F5F5F7`) typography, Warm Tungsten Amber (`#F5A623`) active manual overrides, SF Mono `.monospacedDigit()` for all live optical/exposure numerals, native iOS 26 Liquid Glass with iOS 18 `.ultraThinMaterial` fallback.
-- **One-Handed Bottom Thumb Deck:**
-  - **Top HUD (Safe Area):** Active lens engraving (`HC 80mm F2.8`), `51mm AUTO` / `MAN` focal pill, `RAW` & `2383` badges.
-  - **Center:** Edge-to-edge live `AVCaptureVideoPreviewLayer` with subtle aspect frame guides and tap-to-focus reticle (`1.8m`).
-  - **Bottom Thumb Zone:** Tactile haptic `LensBarrelDial` (auto-ramps camera zoom on lens select) → Parameter Pills (`f/2.8`, `51mm`, `1/125`, `ISO 100`, `2383`; tap = manual popover, long-press = reset to auto) → Action Bar (Darkroom Thumbnail | Mechanical Shutter Button with GPU progress ring | Film Lab Toggle).
-
----
+- **Required Skills:** `apple-design-hig` (`dickwu/apple-design-skill`) for HIG / contrast (`≥ 4.5:1`) / touch-target (`≥ 44×44 pt`) / Liquid Glass audits, `swiftui-pro` (`twostraws/SwiftUI-Agent-Skill`), and the native-craft allowlist of Emil Kowalski skills (design-engineering, apple-design, animate, choreograph, gestures, interrupt-ui, review-animations, break-ui).
+- **Visual Language (Stage 8 final):** unobstructed edge-to-edge live viewfinder over Matte Obsidian (`#09090B`) darkroom canvas, Optical White (`#F5F5F7`) typography, Warm Tungsten Amber (`#F5A623`) active rings/accents, the signature crimson cinema shutter (`#EF3329` / `#F0372C → #C91F18`), SF Mono `.monospacedDigit()` for every live optical/exposure numeral, and floating **refractive dark Liquid Glass** capsules (iOS 26 native `.glassEffect(.regular.interactive(), in:)` guarded with `#available(iOS 26, *)`; iOS 18 `.ultraThinMaterial` + dark tint + directional 1 pt specular rim + soft ambient shadow). Zero top/bottom scrim curtains.
+- **Portrait + Landscape:** `Info.plist` supports Portrait, Landscape Left, and Landscape Right. `CameraVideoRotation` maps the interface orientation to `AVCaptureConnection.videoRotationAngle` for both the preview layer and the photo output (upright previews and saved DNG/HEIF in every orientation).
+- **Portrait Layout (all chrome resolved from pure `ViewfinderLayoutMetrics`, 16 pt side padding):**
+  - **Top Floating Glass Bar:** Settings / Depth Pro 2 gear (amber dot until installed) + Flash (`off` / `auto` / `on`) + Live Histogram pill (64-bin luma waveform, ~6 fps Y-plane tap off the preview path; collapses gracefully at 375 pt / AX sizes) + prominent Film Stock pill (`FilmCanisterIcon` + amber stock label + chevron → floating Film Stock picker) + Aspect / Lens pill (`4:3 · HC 80`; tap cycles `Native → 4:3 → 3:2 → 1.85:1 → 2.39:1`).
+  - **Bottom Thumb-Zone Deck (3 crisp floating glass rows):**
+    - Row 1 — six-stop Focal / Lens capsule (`28`, `31`, `43`, `51`, `85`, `93`) with the glowing amber active halo. Tap = auto-zoom hardware + load optical profile; tap the active stop = Lens & Aperture glass sheet (engraved lenses, virtual aperture `f/0.95–f/16`, manual focal `13–120 mm`).
+    - Row 2 — `RAW` badge (amber when ProRAW / Bayer RAW enabled; tap toggles RAW/HEIF) · unified telemetry capsule `ISO | S | EV | WB` (tap = floating precision ruler; long-press = reset to Auto) · `AF` / `MF` corner-bracket focus button (manual focus ruler).
+    - Row 3 — Last Capture thumbnail (→ Darkroom) · Optics drawer (aperture, focal, pipeline mode) · **Crimson Cinema Shutter** (72 pt bevel ring, glossy crimson core, amber capture ring) · Grid / Reset-All · golden Film Reel (Film Lab popover: stock, printer lights R/G/B, halation, grain).
+- **Landscape Layout:** activates automatically when `width > height` (Dynamic Island leading clearance preserved): top glass bar (gear, flash, histogram | Film Stock capsule | `4:3 | HC 80mm F2.8`), right vertical thumb rail (golden Film Reel, circular `ISO`, circular `WB`, crimson shutter, Lens / Aperture button), bottom glass bar (thumbnail | `RAW` | telemetry capsule | six-stop focal capsule | `AF`/`MF`).
+- **Composition overlay:** delicate rounded corner brackets (curved L-arcs, dual-stroked), optional rule-of-thirds grid, rangefinder brightline crop, and a minimal open-center crosshair focus reticle with a translucent distance readout (`1.8m`) that fades after lock.
+- **Darkroom & Model Installer:** same Obsidian canvas + floating refractive glass cards + glowing amber accents + amber/crimson CTAs. `DarkroomEditorView` gives ~65% of height to the photo canvas with floating top controls (`×`, Compare Split, Model chip, `Export`), an interactive amber crosshair reticle, and a floating bottom glass dock (`Lens`, `Film Lab`, `Recipes`). `ModelDownloadSheet` ships a **1-tap Hugging Face installer** for `apple/DepthPro2-coreml` (`depthpro2-s_w4.mlpackage`, 51 MB, Git LFS SHA-256 verified, `MLModel.compileModel`) as the primary CTA, with Files import and a custom mirror URL tucked underneath as secondary glass options.
 
 ## 8. Memory (Jetsam), Licensing & Offline Resilience
 - **Peak RAM Target:** `< 1.8 GB` on 6 GB iPhones during Full Cinema Export via sequential 3×3 `autoreleasepool {}` depth tiles, `MTLHeap` private texture aliasing, and `MemoryBudgetMonitor` (`os_proc_available_memory() < 1.2 GB` automatically steps down to 2×2 tiling and 256/192 gather samples).
 - **Licensing Isolation:** `Depth Pro 2` (`depthpro2-s_w4.mlpackage`, 51 MB) is isolated behind `DepthEstimatorProtocol` (non-commercial research license for personal sideloaded builds; swappable to commercial models or native LiDAR/`AVDepthData`).
-- **On-Demand Model Download:** Never commit 51 MB model weights to git. `ModelDownloader` fetches `.mlpackage.zip`, verifies SHA-256, and compiles into `Application Support/Models/`; `NativeDepthFallback` keeps the app 100% usable offline before download finishes.
+- **On-Demand Model Download:** Never commit 51 MB model weights to git. `ModelDownloader` defaults to a **1-tap direct Hugging Face install** (public tree JSON for `apple/DepthPro2-coreml` → every file under `depthpro2-s_w4.mlpackage/` streamed with byte-level progress → Git LFS SHA-256 check → `MLModel.compileModel` into `Application Support/Models/DepthPro2/`), while keeping `.zip` URL mirrors and local Files import; `NativeDepthFallback` keeps the app 100% usable offline before download finishes.
 
 ---
 

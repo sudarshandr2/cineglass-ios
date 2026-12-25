@@ -29,7 +29,7 @@ struct DarkroomBannerView: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -42,12 +42,12 @@ struct DarkroomBannerView: View {
         .padding(.horizontal, ThemeTokens.Spacing.md)
         .padding(.vertical, onDismiss == nil ? ThemeTokens.Spacing.sm : 6)
         .background(
-            ThemeTokens.obsidianElevated,
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+            ThemeTokens.obsidianElevated.opacity(0.92),
+            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                .strokeBorder(accent.opacity(0.55), lineWidth: 1)
+            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
+                .strokeBorder(accent.opacity(0.60), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)
     }

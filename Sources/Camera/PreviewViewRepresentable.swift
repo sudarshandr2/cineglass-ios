@@ -5,11 +5,16 @@ import UIKit
 /// Hosts the native `AVCaptureVideoPreviewLayer` and forwards tap-to-focus + pinch-to-zoom.
 ///
 /// No per-frame Metal / Core Image processing ever touches the live preview stream: the layer
-/// renders frames directly from the actor-owned `AVCaptureSession`.
+/// renders frames directly from the actor-owned `AVCaptureSession`. The only MainActor camera
+/// touch point is attaching the session and applying the interface `videoRotationAngle` to the
+/// preview layer's connection (so Portrait, Landscape Left, and Landscape Right previews are
+/// always upright).
 struct PreviewViewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession
     let geometry: HardwareCameraGeometry
     let currentZoomFactor: Double
+    /// Rotation angle in degrees (`0` / `90` / `180` / `270`) matching the interface orientation.
+    var videoRotationAngle: CGFloat = 90
     let onTapToFocus: @MainActor (CGPoint) -> Void
     let onPinchFocalLength: @MainActor (Double) -> Void
     /// Optional richer tap callback receiving both the normalized device point and the tap
@@ -28,6 +33,7 @@ struct PreviewViewRepresentable: UIViewRepresentable {
         if let previewLayer = view.previewLayer {
             previewLayer.videoGravity = .resizeAspectFill
             previewLayer.session = session
+            Self.applyRotation(videoRotationAngle, to: previewLayer)
         }
         let tapRecognizer = UITapGestureRecognizer(
             target: context.coordinator,
@@ -44,8 +50,23 @@ struct PreviewViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewLayerView, context: Context) {
         context.coordinator.parent = self
-        if let previewLayer = uiView.previewLayer, previewLayer.session !== session {
-            previewLayer.session = session
+        if let previewLayer = uiView.previewLayer {
+            if previewLayer.session !== session {
+                previewLayer.session = session
+            }
+            Self.applyRotation(videoRotationAngle, to: previewLayer)
+        }
+    }
+
+    /// Applies the rotation to the preview layer's connection only (never touches the session or
+    /// any capture device). Skips unsupported angles so UIKit can never raise an exception.
+    @MainActor
+    private static func applyRotation(_ angle: CGFloat, to previewLayer: AVCaptureVideoPreviewLayer) {
+        guard let connection = previewLayer.connection else { return }
+        let normalized = CameraVideoRotation.normalizedAngle(angle)
+        guard connection.isVideoRotationAngleSupported(normalized) else { return }
+        if connection.videoRotationAngle != normalized {
+            connection.videoRotationAngle = normalized
         }
     }
 

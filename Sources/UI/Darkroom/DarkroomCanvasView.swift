@@ -4,12 +4,12 @@ import UIKit
 /// Interactive Darkroom image canvas.
 ///
 /// * Aspect-fit rendered preview (Optical 23 + Film V2 interactive tier) with the unrendered
-///   original as placeholder until the first preview arrives.
+///   original as placeholder until the first preview arrives; crisp rounded glass border.
 /// * Retroactive tap-to-focus: tapping anywhere on the photo converts the touch into a normalized
-///   `FocusPointRecord`, places the crisp `FocusTargetReticle`, samples the cached depth map, and
-///   re-renders optical bokeh around the new focal plane.
+///   `FocusPointRecord`, places the glowing amber open-center crosshair `FocusTargetReticle`,
+///   samples the cached depth map, and re-renders optical bokeh around the new focal plane.
 /// * Before/After `CompareSplitView` curtain when compare mode is enabled.
-/// * Floating Recents button (session browser), depth source badge, preview time chip.
+/// * Floating refractive-glass Recents button, depth source pill, render chip, and focus hint.
 struct DarkroomCanvasView: View {
     let darkroom: DarkroomState
     let renderedImage: UIImage?
@@ -24,6 +24,8 @@ struct DarkroomCanvasView: View {
     let onTapFocus: (FocusPointRecord) -> Void
     let onOpenLibrary: () -> Void
 
+    private let photoCornerRadius: CGFloat = 18
+
     var body: some View {
         GeometryReader { proxy in
             let fit = DarkroomCanvasGeometry.aspectFitRect(
@@ -33,32 +35,33 @@ struct DarkroomCanvasView: View {
             )
             let fitted = CGRect(x: fit.x, y: fit.y, width: fit.width, height: fit.height)
             ZStack {
-                ThemeTokens.obsidian
+                if fitted.width > 1, fitted.height > 1 {
+                    imageSurface(size: fitted.size)
+                        .frame(width: fitted.size.width, height: fitted.size.height)
+                        .overlay(alignment: .topLeading) {
+                            reticleOverlay(size: fitted.size)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: photoCornerRadius, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: photoCornerRadius, style: .continuous)
+                                .strokeBorder(ThemeTokens.specularRim, lineWidth: 1)
+                        }
+                        .shadow(color: Color.black.opacity(0.35), radius: 14, y: 6)
+                        .contentShape(RoundedRectangle(cornerRadius: photoCornerRadius, style: .continuous))
+                        .gesture(tapToFocusGesture(size: fitted.size))
+                        .position(x: fitted.midX, y: fitted.midY)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Darkroom canvas")
+                        .accessibilityValue(canvasAccessibilityValue)
+                        .accessibilityHint(isCompareEnabled
+                            ? "Drag the curtain to compare the original photo with the render"
+                            : "Tap the photo to move the optical focus plane; use the Focus center action to reset")
+                        .accessibilityAction(named: Text("Focus center")) {
+                            darkroom.clearFocusPoint()
+                        }
 
-                imageSurface(size: fitted.size)
-                    .frame(width: fitted.size.width, height: fitted.size.height)
-                    .overlay(alignment: .topLeading) {
-                        reticleOverlay(size: fitted.size)
-                    }
-                    .clipShape(.rect(cornerRadius: ThemeTokens.Radius.tile))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                            .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(tapToFocusGesture(size: fitted.size))
-                    .position(x: fitted.midX, y: fitted.midY)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Darkroom canvas")
-                    .accessibilityValue(canvasAccessibilityValue)
-                    .accessibilityHint(isCompareEnabled
-                        ? "Drag the curtain to compare the original photo with the render"
-                        : "Tap the photo to move the optical focus plane; use the Focus center action to reset")
-                    .accessibilityAction(named: Text("Focus center")) {
-                        darkroom.clearFocusPoint()
-                    }
-
-                canvasChrome(fitted: fitted)
+                    canvasChrome(fitted: fitted)
+                }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
@@ -92,10 +95,10 @@ struct DarkroomCanvasView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "camera.aperture")
                             .font(.largeTitle.weight(.light))
-                            .foregroundStyle(ThemeTokens.secondaryInk)
+                            .foregroundStyle(ThemeTokens.tungstenAmber.opacity(0.85))
                         Text("No preview yet")
                             .font(.footnote)
-                            .foregroundStyle(ThemeTokens.secondaryInk)
+                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.8))
                     }
                 }
             }
@@ -124,11 +127,13 @@ struct DarkroomCanvasView: View {
                     x: CGFloat(focusPoint.x) * size.width,
                     y: CGFloat(focusPoint.y) * size.height
                 )
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                .animation(.easeOut(duration: 0.22), value: focusPoint)
                 .allowsHitTesting(false)
         }
     }
 
-    // MARK: - Floating chrome
+    // MARK: - Floating glass chrome
 
     @ViewBuilder
     private func canvasChrome(fitted: CGRect) -> some View {
@@ -147,7 +152,7 @@ struct DarkroomCanvasView: View {
                 }
             }
         }
-        .padding(ThemeTokens.Spacing.sm)
+        .padding(10)
         .frame(width: fitted.width, height: fitted.height)
         .position(x: fitted.midX, y: fitted.midY)
     }
@@ -158,10 +163,7 @@ struct DarkroomCanvasView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.opticalWhite)
                 .frame(width: 44, height: 44)
-                .background(ThemeTokens.obsidian.opacity(0.78), in: Circle())
-                .overlay {
-                    Circle().strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-                }
+                .cineGlassPill(tone: .floating)
                 .contentShape(Circle())
         }
         .buttonStyle(CineGlassPressStyle())
@@ -169,20 +171,17 @@ struct DarkroomCanvasView: View {
     }
 
     private var depthBadge: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "cube.transparent")
-                .font(.caption2.weight(.semibold))
-                .accessibilityHidden(true)
-            Text(DarkroomState.depthSourceBadge(for: darkroom.depthMap?.source))
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(ThemeTokens.opticalWhite)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(ThemeTokens.obsidian.opacity(0.78), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+        pill {
+            HStack(spacing: 5) {
+                Image(systemName: "cube.transparent")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityHidden(true)
+                Text(DarkroomState.depthSourceBadge(for: darkroom.depthMap?.source))
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .lineLimit(1)
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Depth source")
@@ -192,50 +191,70 @@ struct DarkroomCanvasView: View {
     @ViewBuilder
     private var statusChip: some View {
         if isRendering {
-            chip(text: "Rendering preview…", systemImage: "bolt.fill", showsSpinner: true)
-                .accessibilityLabel("Rendering preview")
+            pill {
+                chipContent(text: "Rendering preview…", showsSpinner: true, showsBolt: false)
+            }
+            .accessibilityLabel("Rendering preview")
         } else if isEstimatingDepth {
-            chip(text: "Estimating depth…", systemImage: "cube.transparent", showsSpinner: true)
-                .accessibilityLabel("Estimating depth with Depth Pro 2")
+            pill {
+                chipContent(text: "Estimating depth…", showsSpinner: true, showsBolt: false)
+            }
+            .accessibilityLabel("Estimating depth with Depth Pro 2")
         } else if let milliseconds = darkroom.previewRenderMilliseconds {
             let text = "\(Int(milliseconds.rounded())) ms · \(darkroom.pipelineMode.displayName)"
-            chip(text: text, systemImage: "bolt.fill", showsSpinner: false)
-                .accessibilityLabel("Interactive preview rendered in \(Int(milliseconds.rounded())) milliseconds")
+            pill {
+                chipContent(text: text, showsSpinner: false, showsBolt: true)
+            }
+            .accessibilityLabel("Interactive preview rendered in \(Int(milliseconds.rounded())) milliseconds")
         }
     }
 
     @ViewBuilder
     private var focusHintChip: some View {
         if focusPoint == nil {
-            chip(text: "Tap photo to focus", systemImage: "scope", showsSpinner: false)
-                .accessibilityHidden(true)
+            pill {
+                HStack(spacing: 5) {
+                    Image(systemName: "scope")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                    Text("Tap photo to focus")
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+            }
+            .accessibilityHidden(true)
         }
     }
 
-    private func chip(text: String, systemImage: String, showsSpinner: Bool) -> some View {
+    private func chipContent(text: String, showsSpinner: Bool, showsBolt: Bool) -> some View {
         HStack(spacing: 5) {
             if showsSpinner {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(ThemeTokens.tungstenAmber)
-            } else {
-                Image(systemName: systemImage)
+            } else if showsBolt {
+                Image(systemName: "bolt.fill")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(ThemeTokens.tungstenAmber)
                     .accessibilityHidden(true)
             }
             Text(text)
                 .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                .foregroundStyle(ThemeTokens.opticalWhite)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
-        .foregroundStyle(ThemeTokens.opticalWhite)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(ThemeTokens.obsidian.opacity(0.78), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-        }
+    }
+
+    private func pill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .cineGlassPill(tone: .floating)
+            .fixedSize()
     }
 
     private var canvasAccessibilityValue: String {

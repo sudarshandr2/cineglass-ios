@@ -1,17 +1,21 @@
 import SwiftUI
 import UIKit
 
-/// Left action-bar button: shows a downsampled thumbnail of the last captured HEIF, or the
-/// darkroom aperture glyph when there is no capture yet. Opens the Stage 7 Darkroom editor.
+/// Rounded-square Last Capture thumbnail (48 × 48 pt default) with a crisp refractive glass
+/// border. Shows a downsampled thumbnail of the last captured HEIF or the aperture glyph when
+/// there is no capture yet. Opens the Darkroom editor.
 struct CaptureThumbnailButton: View {
     let thumbnailData: Data?
     /// Lightweight identity of the last capture (timestamp) so `.task(id:)` never compares
     /// multi-megabyte HEIF `Data` on unrelated view updates.
     let thumbnailToken: Date?
     let summaryText: String?
+    var diameter: CGFloat = ThemeTokens.Layout.glassButton
     let action: () -> Void
 
     @State private var thumbnailImage: UIImage?
+
+    private var cornerRadius: CGFloat { ThemeTokens.Radius.thumbnail }
 
     var body: some View {
         Button(action: action) {
@@ -20,19 +24,18 @@ struct CaptureThumbnailButton: View {
                     Image(uiImage: thumbnailImage)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 40, height: 40)
-                        .clipShape(.rect(cornerRadius: ThemeTokens.Radius.thumbnail))
+                        .frame(width: diameter, height: diameter)
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 } else {
                     Image(systemName: "camera.aperture")
-                        .font(.title3)
+                        .font(.system(size: diameter * 0.40, weight: .medium))
                         .foregroundStyle(ThemeTokens.opticalWhite)
-                        .frame(width: 40, height: 40)
+                        .frame(width: diameter, height: diameter)
                 }
             }
-            .padding(5)
-            .frame(width: 50, height: 50)
-            .cineGlassPill()
-            .contentShape(Capsule())
+            .frame(width: diameter, height: diameter)
+            .cineGlassSurface(outline: .rounded(cornerRadius: cornerRadius), tone: .control)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())
         .task(id: thumbnailToken) {

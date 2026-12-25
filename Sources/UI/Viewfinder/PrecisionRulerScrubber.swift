@@ -66,7 +66,7 @@ struct PrecisionRulerScrubber: View {
                 Text(scale.lastLabel)
             }
             .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .accessibilityHidden(true)

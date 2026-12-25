@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Darkroom top bar: Close, session title (lens engraving · aperture · film stock), Compare
-/// toggle, Depth Pro 2 model status button, and Export to Photos. Every control is ≥ 44 × 44 pt.
+/// Floating refractive-glass Darkroom top controls: Close (`×`), session title capsule, Compare
+/// Split toggle, Depth Pro 2 model chip (amber dot until installed), and the amber Export CTA.
+/// Every control is at least 44 × 44 pt and floats directly over the large photo canvas.
 struct DarkroomTopBar: View {
     let darkroom: DarkroomState
     let onClose: () -> Void
@@ -12,51 +13,83 @@ struct DarkroomTopBar: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(alignment: .center, spacing: ThemeTokens.Spacing.xs) {
-            iconButton(
-                systemImage: "xmark",
-                label: "Close Darkroom",
-                isActive: false,
-                action: onClose
-            )
+        HStack(alignment: .center, spacing: 6) {
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .frame(width: 44, height: 44)
+                    .cineGlassPill(tone: .floating)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Close Darkroom")
 
-            titleBlock
-                .frame(maxWidth: .infinity, alignment: .leading)
+            titleChip
+                .frame(maxWidth: .infinity)
 
-            iconButton(
-                systemImage: "rectangle.split.2x1",
-                label: "Compare before and after",
-                value: darkroom.isCompareEnabled ? "On" : "Off",
-                isActive: darkroom.isCompareEnabled,
-                isEnabled: darkroom.hasActiveSession,
-                action: onCompare
-            )
+            Button(action: onCompare) {
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(darkroom.isCompareEnabled ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+                    .frame(width: 44, height: 44)
+                    .cineGlassPill(isActive: darkroom.isCompareEnabled, tone: .floating)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(!darkroom.hasActiveSession)
+            .opacity(darkroom.hasActiveSession ? 1 : 0.45)
+            .accessibilityLabel("Compare before and after")
+            .accessibilityValue(darkroom.isCompareEnabled ? "On" : "Off")
 
-            modelStatusButton
+            Button(action: onModelStatus) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "cpu")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .frame(width: 44, height: 44)
+                        .cineGlassPill(tone: .floating)
+                    if !darkroom.modelInstaller.isReady {
+                        Circle()
+                            .fill(ThemeTokens.tungstenAmber)
+                            .frame(width: 9, height: 9)
+                            .overlay {
+                                Circle().strokeBorder(ThemeTokens.obsidian.opacity(0.85), lineWidth: 1.5)
+                            }
+                            .offset(x: -5, y: 5)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Depth model status")
+            .accessibilityValue(darkroom.modelInstaller.statusTitle)
 
             exportButton
         }
-        .padding(.horizontal, ThemeTokens.Spacing.md)
-        .padding(.vertical, ThemeTokens.Spacing.xs)
     }
 
     // MARK: - Title
 
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 1) {
+    private var titleChip: some View {
+        VStack(alignment: .leading, spacing: 0) {
             Text(titleText)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.opticalWhite)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.66)
             if !dynamicTypeSize.isAccessibilitySize {
                 Text(subtitleText)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.66)
             }
         }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .cineGlassPill(tone: .floating)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Darkroom session")
         .accessibilityValue("\(titleText). \(subtitleText)")
@@ -77,55 +110,11 @@ struct DarkroomTopBar: View {
         return "\(aperture) · \(stock) · \(mode)"
     }
 
-    // MARK: - Controls
-
-    private func iconButton(
-        systemImage: String,
-        label: String,
-        value: String? = nil,
-        isActive: Bool,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(iconColor(isActive: isActive, isEnabled: isEnabled))
-                .frame(width: 44, height: 44)
-                .cineGlassPill(isActive: isActive)
-                .contentShape(Circle())
-        }
-        .buttonStyle(CineGlassPressStyle())
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
-        .accessibilityLabel(label)
-        .accessibilityValue(value ?? "")
-    }
-
-    private var modelStatusButton: some View {
-        Button(action: onModelStatus) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "cpu")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(modelTint)
-                    .frame(width: 44, height: 44)
-                    .cineGlassPill(isActive: !darkroom.modelInstaller.isReady)
-                    .contentShape(Circle())
-                Circle()
-                    .fill(modelTint)
-                    .frame(width: 8, height: 8)
-                    .overlay { Circle().strokeBorder(ThemeTokens.obsidian, lineWidth: 1.5) }
-                    .offset(x: -5, y: 5)
-                    .accessibilityHidden(true)
-            }
-        }
-        .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel("Depth model status")
-        .accessibilityValue(darkroom.modelInstaller.statusTitle)
-    }
+    // MARK: - Export CTA
 
     private var exportButton: some View {
         let enabled = darkroom.canExport
+        let hidesLabel = dynamicTypeSize.isAccessibilitySize
         return Button(action: onExport) {
             HStack(spacing: 5) {
                 if darkroom.isExporting {
@@ -136,22 +125,33 @@ struct DarkroomTopBar: View {
                     Image(systemName: "square.and.arrow.up")
                         .font(.footnote.weight(.bold))
                 }
-                if !dynamicTypeSize.isAccessibilitySize {
+                if !hidesLabel {
                     Text("Export")
                         .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
                         .lineLimit(1)
                 }
             }
-            .foregroundStyle(enabled ? ThemeTokens.obsidian : ThemeTokens.secondaryInk)
-            .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 12 : 14)
+            .foregroundStyle(enabled ? ThemeTokens.obsidian : ThemeTokens.opticalWhite.opacity(0.62))
+            .padding(.horizontal, hidesLabel ? 12 : 14)
             .frame(minWidth: 44, minHeight: 44)
-            .background(
-                enabled ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.08),
-                in: Capsule()
-            )
+            .background {
+                if enabled {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [ThemeTokens.tungstenAmber, Color(red: 0.92, green: 0.60, blue: 0.11)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .shadow(color: ThemeTokens.tungstenAmber.opacity(0.35), radius: 8, y: 3)
+                } else {
+                    Capsule().fill(Color.white.opacity(0.08))
+                }
+            }
             .overlay {
                 Capsule().strokeBorder(
-                    enabled ? ThemeTokens.tungstenAmber : ThemeTokens.hairline,
+                    enabled ? Color.white.opacity(0.32) : Color.white.opacity(0.16),
                     lineWidth: 1
                 )
             }
@@ -159,16 +159,8 @@ struct DarkroomTopBar: View {
         }
         .buttonStyle(CineGlassPressStyle())
         .disabled(!enabled)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel(darkroom.isExporting ? "Exporting to Photos" : "Export to Photos")
         .accessibilityHint("Renders at full resolution through all 23 optical stages and Film V2, then saves to Photos")
-    }
-
-    private var modelTint: Color {
-        darkroom.modelInstaller.isReady ? ThemeTokens.success : ThemeTokens.tungstenAmber
-    }
-
-    private func iconColor(isActive: Bool, isEnabled: Bool) -> Color {
-        guard isEnabled else { return ThemeTokens.secondaryInk }
-        return isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite
     }
 }

@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// Live viewfinder frame guides: translucent cinema letterboxing outside the active aspect,
-/// hairline frame + optical corner brackets, optional rule-of-thirds grid, rangefinder brightline
-/// crop when the focal length exceeds optical reach, and the animated tap-to-focus reticle.
+/// Live viewfinder composition overlay: delicate rounded corner brackets (four curved L-arcs
+/// inset at the active frame corners, dual-stroked dark + translucent white), optional rule of
+/// thirds grid, rangefinder brightline crop when the focal length exceeds optical reach, and the
+/// animated open-center crosshair focus reticle.
 ///
-/// Purely an overlay above the preview layer — it never processes pixels and never intercepts
-/// touches (`allowsHitTesting(false)`).
+/// Purely an overlay above the preview layer — it never processes pixels, never draws heavy top or
+/// bottom curtains, and never intercepts touches (`allowsHitTesting(false)`).
 struct FrameGuideOverlay: View {
     let containerSize: CGSize
     let selectedGuide: FrameGuideMode
@@ -26,56 +27,42 @@ struct FrameGuideOverlay: View {
         let cropRect = FrameGuideGeometry.rangefinderCropRect(in: frameRect, digitalCropFactor: digitalCropFactor)
         let guideAnimation: Animation = reduceMotion
             ? .easeOut(duration: 0.16)
-            : .spring(duration: 0.36, bounce: 0.10)
+            : .spring(duration: 0.36, bounce: 0.08)
+        let bracketRect = insetBracketRect(for: frameRect)
 
         ZStack(alignment: .topLeading) {
             if frameRect.width > 0, frameRect.height > 0 {
-                FrameMatteShape(
-                    outerRect: CGRect(origin: .zero, size: containerSize),
-                    cutoutRect: frameRect
-                )
-                .fill(ThemeTokens.matteScrim, style: FillStyle(eoFill: true))
-
-                // Dual-stroke hairlines: a dark under-stroke keeps guides ≥ 3:1 over a bright sky,
-                // with the crisp Optical White hairline riding on top.
-                Path { path in
-                    path.addRect(frameRect)
-                }
-                .stroke(ThemeTokens.obsidian.opacity(0.55), lineWidth: 3)
-
-                Path { path in
-                    path.addRect(frameRect)
-                }
-                .stroke(ThemeTokens.opticalWhite.opacity(0.55), lineWidth: 1)
-
-                CornerBracketsShape(cornerLength: 12)
-                    .stroke(
-                        ThemeTokens.obsidian.opacity(0.60),
-                        style: StrokeStyle(lineWidth: 4, lineCap: .square, lineJoin: .miter)
-                    )
-                    .frame(width: frameRect.width, height: frameRect.height)
-                    .position(x: frameRect.midX, y: frameRect.midY)
-
-                CornerBracketsShape(cornerLength: 12)
-                    .stroke(
-                        ThemeTokens.opticalWhite.opacity(0.88),
-                        style: StrokeStyle(lineWidth: 1.5, lineCap: .square, lineJoin: .miter)
-                    )
-                    .frame(width: frameRect.width, height: frameRect.height)
-                    .position(x: frameRect.midX, y: frameRect.midY)
-
                 if showsRuleOfThirds {
                     RuleOfThirdsShape()
-                        .stroke(ThemeTokens.obsidian.opacity(0.45), lineWidth: 2.25)
+                        .stroke(ThemeTokens.obsidian.opacity(0.38), lineWidth: 2)
                         .frame(width: frameRect.width, height: frameRect.height)
                         .position(x: frameRect.midX, y: frameRect.midY)
                         .transition(.opacity)
 
                     RuleOfThirdsShape()
-                        .stroke(ThemeTokens.opticalWhite.opacity(0.42), lineWidth: 0.75)
+                        .stroke(ThemeTokens.opticalWhite.opacity(0.36), lineWidth: 0.75)
                         .frame(width: frameRect.width, height: frameRect.height)
                         .position(x: frameRect.midX, y: frameRect.midY)
                         .transition(.opacity)
+                }
+
+                if bracketRect.width > 24, bracketRect.height > 24 {
+                    CurvedCornerBracketsShape(cornerLength: 24, cornerRadius: 10)
+                        .stroke(
+                            ThemeTokens.obsidian.opacity(0.45),
+                            style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round)
+                        )
+                        .frame(width: bracketRect.width, height: bracketRect.height)
+                        .position(x: bracketRect.midX, y: bracketRect.midY)
+
+                    CurvedCornerBracketsShape(cornerLength: 24, cornerRadius: 10)
+                        .stroke(
+                            ThemeTokens.opticalWhite.opacity(0.86),
+                            style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)
+                        )
+                        .frame(width: bracketRect.width, height: bracketRect.height)
+                        .position(x: bracketRect.midX, y: bracketRect.midY)
+                        .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
                 }
 
                 if showsCrop {
@@ -103,32 +90,42 @@ struct FrameGuideOverlay: View {
         }
         .frame(width: containerSize.width, height: containerSize.height, alignment: .topLeading)
         .animation(guideAnimation, value: selectedGuide)
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.0), value: showsRuleOfThirds)
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.0),
+            value: showsRuleOfThirds
+        )
         .animation(.easeOut(duration: 0.18), value: showsCrop)
-        .animation(.easeOut(duration: 0.22), value: reticle?.token)
+        .animation(.easeOut(duration: 0.30), value: reticle?.token)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    /// Keeps the reticle brackets fully visible if the tap lands at the very edge of the frame.
+    /// Brackets sit a fixed breath inside the active frame so they never touch the screen edge.
+    private func insetBracketRect(for frameRect: CGRect) -> CGRect {
+        guard frameRect.width > 0, frameRect.height > 0 else { return .zero }
+        let inset = min(12, min(frameRect.width, frameRect.height) * 0.06)
+        return frameRect.insetBy(dx: inset, dy: inset)
+    }
+
+    /// Keeps the reticle fully visible if the tap lands at the very edge of the frame.
     private func clampedX(_ x: CGFloat, in size: CGSize) -> CGFloat {
-        let inset = min(ThemeTokens.Layout.reticleSize / 2, size.width / 2)
+        let inset = min(44, size.width / 2)
         return min(max(x, inset), max(inset, size.width - inset))
     }
 
     private func clampedY(_ y: CGFloat, in size: CGSize) -> CGFloat {
-        let inset = min(ThemeTokens.Layout.reticleSize / 2, size.height / 2)
+        let inset = min(44, size.height / 2)
         return min(max(y, inset), max(inset, size.height - inset))
     }
 
-    /// Places the distance / EV chip below the brackets, flipping above in the lower part of the
+    /// Places the distance readout below the reticle, flipping above in the lower part of the
     /// screen and clamping horizontally so it never leaves the display.
     private func readoutOffset(for location: CGPoint, in size: CGSize) -> CGSize {
-        let halfChipWidth: CGFloat = 136
+        let halfChipWidth: CGFloat = 44
         let chipY = min(halfChipWidth, size.width / 2)
         let clampedChipX = min(max(location.x, chipY), max(chipY, size.width - chipY))
         let below = location.y <= size.height * 0.62
-        let verticalOffset: CGFloat = below ? 58 : -58
+        let verticalOffset: CGFloat = below ? 44 : -44
         return CGSize(width: clampedChipX - location.x, height: verticalOffset)
     }
 }

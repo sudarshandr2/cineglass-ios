@@ -32,6 +32,16 @@ enum FilmStockOption: String, CaseIterable, Identifiable, Sendable, Hashable {
         }
     }
 
+    /// Compact label shown inside the top-center viewfinder film stock pill.
+    var pillLabel: String {
+        switch self {
+        case .vision3_500T_2383: "500T · 2383"
+        case .vision3_250D_2383: "250D · 2383"
+        case .vision3_500T_3513: "500T · 3513"
+        case .archivalFadedPrint: "Archival"
+        }
+    }
+
     /// Compact popover readout.
     var shortName: String {
         switch self {

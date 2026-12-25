@@ -44,12 +44,12 @@ struct DarkroomSessionRow: View {
         .padding(.trailing, ThemeTokens.Spacing.xxs)
         .padding(.vertical, ThemeTokens.Spacing.xs)
         .background(
-            ThemeTokens.obsidianElevated,
+            Color.white.opacity(0.06),
             in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         }
         .task(id: summary.previewURL) {
             await loadThumbnail()
@@ -68,14 +68,14 @@ struct DarkroomSessionRow: View {
             } else {
                 Image(systemName: "photo")
                     .font(.body.weight(.light))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
             }
         }
         .frame(width: 60, height: 60)
         .clipShape(.rect(cornerRadius: ThemeTokens.Radius.chip))
         .overlay {
             RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         }
         .accessibilityHidden(true)
     }
@@ -89,12 +89,12 @@ struct DarkroomSessionRow: View {
                 .minimumScaleFactor(0.75)
             Text(lookSummary)
                 .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
             Text(metaSummary)
                 .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }

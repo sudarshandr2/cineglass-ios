@@ -45,9 +45,15 @@ struct ModelManifest: Sendable, Equatable, Codable {
     /// Apple's published package (`depthpro2-s_w4.mlpackage`, 51 MB, research license `apple-amlr`).
     static let depthPro2PackageDirectoryName = "depthpro2-s_w4.mlpackage"
     static let depthPro2ArchiveFileName = "depthpro2-s_w4.mlpackage.zip"
-    /// Default archive mirror; users can override it in the Model Installer sheet.
-    static let depthPro2DefaultDownloadURLString =
-        "https://github.com/sudarshandr2/cineglass-ios/releases/download/depthpro2-s_w4-1.0.0/depthpro2-s_w4.mlpackage.zip"
+    /// Public Hugging Face repository hosting Apple's published CoreML package (no archive mirror needed).
+    static let depthPro2HFRepositoryID = "apple/DepthPro2-coreml"
+    static let depthPro2HFRevision = "main"
+    /// Recursive tree listing for the `.mlpackage` directory (public, unauthenticated JSON).
+    static let depthPro2HFTreeURLString =
+        "https://huggingface.co/api/models/apple/DepthPro2-coreml/tree/main/depthpro2-s_w4.mlpackage?recursive=true"
+    /// Default URL for the optional **Custom Mirror** field. Empty on purpose: there is no
+    /// pre-filled archive URL that could 404 — the 1-tap Hugging Face installer is the default path.
+    static let depthPro2DefaultDownloadURLString = ""
 
     /// CineGlass Depth Pro 2 (`depthpro2-s_w4`) research-licensed model manifest. No weights in git.
     static let depthPro2 = ModelManifest(
@@ -116,6 +122,18 @@ struct ModelInstallerSettings: Sendable, Codable, Equatable {
     init(downloadURLString: String, sha256Hex: String) {
         self.downloadURLString = downloadURLString
         self.sha256Hex = sha256Hex
+    }
+
+    /// Fragment of the retired Stage 7 pre-filled archive URL that returned HTTP 404.
+    static let retiredDefaultURLFragment = "github.com/sudarshandr2/cineglass-ios/releases/download/depthpro2"
+
+    /// Clears the retired 404 default while preserving every real custom mirror.
+    static func migratedDownloadURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(retiredDefaultURLFragment) {
+            return ""
+        }
+        return trimmed
     }
 }
 
@@ -258,6 +276,8 @@ private final class DownloadContinuationBox: @unchecked Sendable {
 /// reclaims it; every terminal path reports through the single-shot `onComplete` callback.
 private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destination: URL
+    /// Fallback byte count (from the Hugging Face tree listing) when the server omits `Content-Length`.
+    private let expectedTotalBytes: Int64
     private let onProgress: @Sendable (Double) -> Void
     private let onComplete: @Sendable (Result<URL, Error>) -> Void
     private let lock = NSLock()
@@ -265,10 +285,12 @@ private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDe
 
     init(
         destination: URL,
+        expectedTotalBytes: Int64 = 0,
         onProgress: @escaping @Sendable (Double) -> Void,
         onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
         self.destination = destination
+        self.expectedTotalBytes = expectedTotalBytes
         self.onProgress = onProgress
         self.onComplete = onComplete
     }
@@ -280,8 +302,9 @@ private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDe
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        let fraction = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedTotalBytes
+        guard expected > 0 else { return }
+        let fraction = min(max(Double(totalBytesWritten) / Double(expected), 0), 1)
         onProgress(fraction)
     }
 
@@ -410,7 +433,11 @@ actor ModelDownloader {
               let settings = try? JSONDecoder().decode(ModelInstallerSettings.self, from: data) else {
             return .default
         }
-        return settings
+        // Migrate the retired Stage 7 default archive URL (HTTP 404) to the empty Custom Mirror field.
+        return ModelInstallerSettings(
+            downloadURLString: ModelInstallerSettings.migratedDownloadURL(settings.downloadURLString),
+            sha256Hex: settings.sha256Hex
+        )
     }
 
     func saveInstallerSettings(_ settings: ModelInstallerSettings) {
@@ -434,6 +461,154 @@ actor ModelDownloader {
             sha256Hex: settings.sha256Hex
         )
         return try await install(manifest: manifest)
+    }
+
+    // MARK: - Direct Hugging Face install (1-tap, no archive mirror)
+
+    /// One-tap install of Apple's `apple/DepthPro2-coreml` package straight from the public
+    /// Hugging Face Hub.
+    ///
+    /// Queries the recursive tree JSON, downloads every regular file under
+    /// `depthpro2-s_w4.mlpackage/` into `Application Support/Models/DepthPro2/depthpro2-s_w4.mlpackage/`
+    /// while streaming combined byte-level progress (`0% → 100%`) to `.downloading(progress:)`,
+    /// verifies Git LFS SHA-256 digests when the Hub reports them, then compiles the package with
+    /// `MLModel.compileModel(at:)` and moves the compiled bundle into `depthpro2-s_w4.mlmodelc`.
+    ///
+    /// - Parameters:
+    ///   - repositoryID: Hugging Face repo id (`apple/DepthPro2-coreml`).
+    ///   - revision: Branch / commit / tag (`main`).
+    ///   - treeURL: Tree listing URL; when `nil` the failure is reported through `.failed`.
+    ///   - resolveBaseURL: Optional origin override for the `<repo>/resolve/<revision>/<path>` URLs
+    ///     (used by local integration fixtures; defaults to `https://huggingface.co`).
+    @discardableResult
+    func installFromHuggingFace(
+        repositoryID: String = ModelManifest.depthPro2HFRepositoryID,
+        revision: String = ModelManifest.depthPro2HFRevision,
+        treeURL: URL? = URL(string: ModelManifest.depthPro2HFTreeURLString),
+        resolveBaseURL: URL? = nil
+    ) async throws -> URL {
+        if isInstalling {
+            throw ModelDownloaderError.installInProgress
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+
+        let manifest = ModelManifest.depthPro2
+        let stagedPackage = modelsRootDirectory
+            .appendingPathComponent(manifest.packageDirectoryName, isDirectory: true)
+        do {
+            guard let treeURL else {
+                throw ModelDownloaderError.invalidManifest("No Hugging Face tree URL is configured.")
+            }
+            try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
+            setState(.downloading(progress: 0.0))
+
+            // --- 1. Tree JSON → resolved file roster ------------------------------
+            let treeData: Data
+            do {
+                treeData = try await fetchHuggingFaceTree(from: treeURL)
+            } catch let error as ModelDownloaderError {
+                throw error
+            } catch {
+                throw ModelDownloaderError.downloadFailed(
+                    "Hugging Face tree request failed: \(error.localizedDescription)"
+                )
+            }
+            let entries: [HuggingFaceTreeEntry]
+            do {
+                entries = try HuggingFaceTreeParser.parse(treeData)
+            } catch {
+                throw ModelDownloaderError.invalidManifest(
+                    (error as? LocalizedError)?.errorDescription ?? "Unreadable Hugging Face tree response."
+                )
+            }
+            let files: [HuggingFaceFile]
+            do {
+                files = try HuggingFaceTreeParser.files(
+                    in: entries,
+                    under: manifest.packageDirectoryName,
+                    repositoryID: repositoryID,
+                    revision: revision,
+                    baseURL: resolveBaseURL
+                )
+            } catch {
+                throw ModelDownloaderError.extractionFailed(
+                    (error as? LocalizedError)?.errorDescription ?? "The Hugging Face tree listed no package files."
+                )
+            }
+            guard HuggingFaceTreeParser.containsManifest(files) else {
+                throw ModelDownloaderError.extractionFailed(
+                    "The Hugging Face tree did not list \(manifest.packageDirectoryName)/Manifest.json."
+                )
+            }
+            let totalBytes = max(HuggingFaceTreeParser.totalBytes(files), 1)
+
+            // --- 2. Stage every file into Application Support/Models/DepthPro2/<package> ---
+            if fileManager.fileExists(atPath: stagedPackage.path) {
+                try fileManager.removeItem(at: stagedPackage)
+            }
+            try fileManager.createDirectory(at: stagedPackage, withIntermediateDirectories: true)
+
+            var completedBytes: Int64 = 0
+            for file in files {
+                try Task.checkCancellation()
+                let destination = stagedPackage.appendingPathComponent(file.relativePath, isDirectory: false)
+                try fileManager.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let baseFraction = Double(completedBytes) / Double(totalBytes)
+                let span = Double(file.size) / Double(totalBytes)
+                _ = try await downloadRemoteFile(
+                    from: file.downloadURL,
+                    to: destination,
+                    expectedBytes: file.size
+                ) { [weak self] fileFraction in
+                    let overall = min(max(baseFraction + span * fileFraction, 0), 1)
+                    Task { [weak self] in
+                        await self?.reportDownloadProgress(overall)
+                    }
+                }
+                if let expected = file.sha256 {
+                    let verification: (matches: Bool, actualHex: String, byteCount: Int64)
+                    do {
+                        verification = try SHA256Verifier.verify(fileAt: destination, expectedHex: expected)
+                    } catch {
+                        throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
+                    }
+                    guard verification.matches else {
+                        throw ModelDownloaderError.checksumMismatch(
+                            expected: expected,
+                            actual: verification.actualHex
+                        )
+                    }
+                    if file.size > 0, verification.byteCount != file.size {
+                        throw ModelDownloaderError.byteSizeMismatch(
+                            expected: file.size,
+                            actual: verification.byteCount
+                        )
+                    }
+                }
+                completedBytes += file.size
+            }
+            setState(.downloading(progress: 1.0))
+
+            // --- 3. Compile with CoreML and move the compiled bundle into place ----
+            guard isModelPackage(stagedPackage) else {
+                throw ModelDownloaderError.extractionFailed(
+                    "The downloaded \(manifest.packageDirectoryName) is missing its Manifest.json."
+                )
+            }
+            let destination = try installPackage(at: stagedPackage, manifest: manifest)
+            try? fileManager.removeItem(at: stagedPackage)
+            setState(.ready(compiledURL: destination))
+            return destination
+        } catch {
+            try? fileManager.removeItem(at: stagedPackage)
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            setState(.failed(message))
+            throw error
+        }
     }
 
     // MARK: - URL download install
@@ -626,12 +801,32 @@ actor ModelDownloader {
     // MARK: - Installation helpers
 
     private func downloadArchive(from url: URL, to destination: URL) async throws -> URL {
+        try await downloadRemoteFile(from: url, to: destination, expectedBytes: 0) { [weak self] fraction in
+            Task { [weak self] in
+                await self?.reportDownloadProgress(fraction)
+            }
+        }
+    }
+
+    /// Downloads one remote file with byte-level `URLSessionDownloadDelegate` progress (or copies
+    /// a local `file://` fixture). Used for both `.zip` archives and each Hugging Face package file.
+    private func downloadRemoteFile(
+        from url: URL,
+        to destination: URL,
+        expectedBytes: Int64,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
         if url.isFileURL {
             do {
+                try fileManager.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
                 if fileManager.fileExists(atPath: destination.path) {
                     try fileManager.removeItem(at: destination)
                 }
                 try fileManager.copyItem(at: url, to: destination)
+                onProgress(1.0)
                 return destination
             } catch {
                 throw ModelDownloaderError.downloadFailed(error.localizedDescription)
@@ -640,11 +835,8 @@ actor ModelDownloader {
         let box = DownloadContinuationBox()
         let delegate = ModelArchiveDownloadDelegate(
             destination: destination,
-            onProgress: { [weak self] fraction in
-                Task { [weak self] in
-                    await self?.reportDownloadProgress(fraction)
-                }
-            },
+            expectedTotalBytes: expectedBytes,
+            onProgress: onProgress,
             onComplete: { result in
                 box.resume(with: result)
             }
@@ -665,12 +857,32 @@ actor ModelDownloader {
         }
     }
 
+    /// Fetches the public Hugging Face tree JSON (or reads a local `file://` fixture).
+    private func fetchHuggingFaceTree(from url: URL) async throws -> Data {
+        if url.isFileURL {
+            return try Data(contentsOf: url)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 30
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw ModelDownloaderError.downloadFailed("Hugging Face tree request returned HTTP \(http.statusCode).")
+        }
+        return data
+    }
+
     private func reportDownloadProgress(_ fraction: Double) {
         let clamped = min(max(fraction, 0), 1)
-        if case .downloading(let current) = state, clamped < 1, abs(clamped - current) < 0.004 {
-            return
-        }
-        guard case .downloading = state else { return }
+        guard case .downloading(let current) = state else { return }
+        if clamped <= current { return }
+        if clamped < 1, clamped - current < 0.004 { return }
         setState(.downloading(progress: clamped))
     }
 

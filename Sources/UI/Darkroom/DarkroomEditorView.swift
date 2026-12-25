@@ -1,19 +1,19 @@
 import PhotosUI
 import SwiftUI
 
-/// Stage 7 Darkroom Re-Creation editor (PLAN.md §1.3).
+/// Stage 7/8 Darkroom Re-Creation editor (PLAN.md §1.3) in its Stage 8 refractive-glass redesign.
 ///
 /// Opens from the viewfinder's bottom-left thumbnail as a full-screen cover with the just-captured
-/// session loaded. Users can browse saved sessions (RAW DNG + cached depth map) or import any
-/// photo with `PhotosPicker`, swap among the 6 calibrated lenses, scrub the virtual aperture,
-/// tap anywhere to move the optical focus plane retroactively, re-grade with the Film Lab, save /
-/// apply recipes, compare Before/After with a swipable curtain, and export a full-resolution
-/// 10-bit render to Photos with live stage progress.
+/// session loaded. The screen is an Obsidian canvas dominated by a large photo canvas (~65% of
+/// height) with crisp floating glass top controls (`×`, title chip, Compare Split, Depth model
+/// chip, amber `Export`), an interactive tap-to-focus open-center crosshair reticle, and a sleek
+/// floating bottom glass editing dock (`Lens`, `Film Lab`, `Recipes`).
 struct DarkroomEditorView: View {
     let initialSessionId: UUID?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var darkroom = DarkroomState()
     @State private var installer = ModelInstallerModel.shared
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -26,10 +26,35 @@ struct DarkroomEditorView: View {
     }
 
     var body: some View {
-        ZStack {
-            ThemeTokens.obsidian.ignoresSafeArea()
+        GeometryReader { proxy in
+            let insets = proxy.safeAreaInsets
+            let availableHeight = max(proxy.size.height - insets.top - insets.bottom, 0)
+            let dockFraction: CGFloat = dynamicTypeSize.isAccessibilitySize ? 0.38 : 0.31
+            let dockHeight = min(dynamicTypeSize.isAccessibilitySize ? 320 : 296, max(204, availableHeight * dockFraction))
 
-            VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                obsidianCanvas
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+
+                VStack(spacing: 0) {
+                    if darkroom.hasActiveSession {
+                        editorContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        DarkroomBottomPanel(darkroom: darkroom)
+                            .frame(height: dockHeight)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 6)
+                    } else {
+                        libraryContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    bannerStack
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 4)
+                }
+                .padding(.top, insets.top + 4)
+                .padding(.bottom, insets.bottom)
+
                 DarkroomTopBar(
                     darkroom: darkroom,
                     onClose: { dismiss() },
@@ -37,16 +62,16 @@ struct DarkroomEditorView: View {
                     onModelStatus: { showsModelInstaller = true },
                     onExport: { Task { await darkroom.exportToPhotos() } }
                 )
-
-                bannerStack
-
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .top) {
-                        exportHUD
-                    }
+                .padding(.horizontal, 12)
+                .padding(.top, insets.top + 4)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            .overlay(alignment: .top) {
+                exportOverlay(topInset: insets.top)
             }
         }
+        .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .animation(hudAnimation, value: darkroom.exportProgress != nil)
@@ -84,62 +109,71 @@ struct DarkroomEditorView: View {
         }
     }
 
-    // MARK: - Content
+    // MARK: - Canvas backdrop
 
-    @ViewBuilder
-    private var content: some View {
-        if darkroom.hasActiveSession {
-            editorContent
-        } else {
-            DarkroomLibraryView(
-                darkroom: darkroom,
-                selectedPhotoItem: $selectedPhotoItem,
-                onSelect: { id in
-                    Task { await darkroom.openSession(id: id) }
-                },
-                title: "Darkroom"
+    private var obsidianCanvas: some View {
+        ZStack {
+            ThemeTokens.obsidian
+            RadialGradient(
+                colors: [
+                    Color(red: 0.10, green: 0.10, blue: 0.13),
+                    ThemeTokens.obsidian
+                ],
+                center: UnitPoint(x: 0.5, y: 0.34),
+                startRadius: 10,
+                endRadius: 520
             )
         }
     }
 
-    private var editorContent: some View {
-        VStack(spacing: 0) {
-            DarkroomCanvasView(
-                darkroom: darkroom,
-                renderedImage: darkroom.displayedRenderedImage,
-                originalImage: darkroom.sourcePreviewImage,
-                imageAspectRatio: darkroom.imageAspectRatio,
-                isCompareEnabled: darkroom.isCompareEnabled,
-                compareFraction: $compareFraction,
-                focusPoint: darkroom.focusPoint,
-                focusDistanceMeters: darkroom.resolvedFocusDistanceMeters,
-                isRendering: darkroom.isRendering,
-                isEstimatingDepth: darkroom.isEstimatingDepth && darkroom.depthMap == nil,
-                onTapFocus: { point in
-                    darkroom.tapToFocus(at: point)
-                },
-                onOpenLibrary: {
-                    showsLibrary = true
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // MARK: - Content
 
-            DarkroomBottomPanel(darkroom: darkroom)
-        }
+    @ViewBuilder
+    private var editorContent: some View {
+        DarkroomCanvasView(
+            darkroom: darkroom,
+            renderedImage: darkroom.displayedRenderedImage,
+            originalImage: darkroom.sourcePreviewImage,
+            imageAspectRatio: darkroom.imageAspectRatio,
+            isCompareEnabled: darkroom.isCompareEnabled,
+            compareFraction: $compareFraction,
+            focusPoint: darkroom.focusPoint,
+            focusDistanceMeters: darkroom.resolvedFocusDistanceMeters,
+            isRendering: darkroom.isRendering,
+            isEstimatingDepth: darkroom.isEstimatingDepth && darkroom.depthMap == nil,
+            onTapFocus: { point in
+                darkroom.tapToFocus(at: point)
+            },
+            onOpenLibrary: {
+                showsLibrary = true
+            }
+        )
+    }
+
+    private var libraryContent: some View {
+        DarkroomLibraryView(
+            darkroom: darkroom,
+            selectedPhotoItem: $selectedPhotoItem,
+            onSelect: { id in
+                Task { await darkroom.openSession(id: id) }
+            },
+            title: "Darkroom"
+        )
+        .padding(.top, 62)
     }
 
     // MARK: - Export HUD
 
     @ViewBuilder
-    private var exportHUD: some View {
+    private func exportOverlay(topInset: CGFloat) -> some View {
         if let progress = darkroom.exportProgress {
             RenderProgressHUD(
                 progress: progress,
                 depthSourceLabel: darkroom.depthSourceLabel,
                 depthSourceBadge: DarkroomState.depthSourceBadge(for: darkroom.depthMap?.source)
             )
-            .padding(.horizontal, ThemeTokens.Spacing.md)
-            .padding(.top, ThemeTokens.Spacing.xs)
+            .padding(.horizontal, 16)
+            .padding(.top, topInset + 62)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             .allowsHitTesting(false)
         }
@@ -166,8 +200,6 @@ struct DarkroomEditorView: View {
                     DarkroomBannerView(kind: .info, message: notice)
                 }
             }
-            .padding(.horizontal, ThemeTokens.Spacing.md)
-            .padding(.bottom, ThemeTokens.Spacing.xs)
             .transition(.opacity)
         }
     }

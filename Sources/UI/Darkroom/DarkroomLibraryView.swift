@@ -51,7 +51,7 @@ struct DarkroomLibraryView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Pick any saved capture or imported photo, then swap lenses, move the focus plane, and re-grade through Optical 23 + Film V2 without touching the original.")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,17 +101,17 @@ struct DarkroomLibraryView: View {
 
             Text("Supports ProRAW DNG, HEIF, and JPEG. CineGlass copies the photo into its own session store so the Photos library original is never modified.")
                 .font(.caption)
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(ThemeTokens.Spacing.md)
         .background(
-            ThemeTokens.obsidianElevated,
+            Color.white.opacity(0.06),
             in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         }
     }
 
@@ -133,12 +133,12 @@ struct DarkroomLibraryView: View {
             HStack(alignment: .firstTextBaseline, spacing: ThemeTokens.Spacing.sm) {
                 Text("SAVED SESSIONS")
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Text(storageSummary)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
@@ -165,26 +165,26 @@ struct DarkroomLibraryView: View {
         VStack(spacing: ThemeTokens.Spacing.sm) {
             Image(systemName: "camera.aperture")
                 .font(.title.weight(.light))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .accessibilityHidden(true)
             Text("No Saved Sessions Yet")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.opticalWhite)
             Text("Captures from the viewfinder appear here automatically with their RAW DNG, cached depth map, and preview. You can also import any photo from the Photos library above.")
                 .font(.caption)
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(ThemeTokens.Spacing.lg)
         .frame(maxWidth: .infinity)
         .background(
-            ThemeTokens.obsidianElevated,
+            Color.white.opacity(0.06),
             in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         }
     }
 

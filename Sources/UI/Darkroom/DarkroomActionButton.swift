@@ -1,7 +1,12 @@
 import SwiftUI
 
-/// Full-width capsule action button with Tungsten Amber / hairline / Safety Coral emphasis,
-/// shared by the Darkroom tabs and the Model Installer sheet. 48 pt tall (≥ 44 pt HIG target).
+/// Full-width capsule action button shared by the Darkroom panels and the Model Installer sheet.
+///
+/// * `.primary` — glowing Tungsten Amber gradient CTA with Obsidian text (9.8:1).
+/// * `.secondary` — refractive glass capsule with Tungsten Amber label / rim.
+/// * `.destructive` — crimson-tinted glass capsule with Optical White text (crimson rim).
+///
+/// 48 pt tall (≥ 44 pt HIG target); dims and disables cleanly.
 struct DarkroomActionButton: View {
     enum Emphasis {
         case primary
@@ -21,6 +26,7 @@ struct DarkroomActionButton: View {
                 if let systemImage {
                     Image(systemName: systemImage)
                         .font(.footnote.weight(.semibold))
+                        .accessibilityHidden(true)
                 }
                 Text(title)
                     .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
@@ -29,10 +35,11 @@ struct DarkroomActionButton: View {
             }
             .foregroundStyle(labelColor)
             .frame(maxWidth: .infinity, minHeight: 48)
-            .background(backgroundColor, in: Capsule())
+            .background(backgroundStyle, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(borderColor, lineWidth: 1)
             }
+            .shadow(color: glowColor, radius: emphasis == .primary && isEnabled ? 10 : 0, y: emphasis == .primary && isEnabled ? 4 : 0)
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
@@ -41,29 +48,44 @@ struct DarkroomActionButton: View {
     }
 
     private var labelColor: Color {
-        guard isEnabled else { return ThemeTokens.secondaryInk }
+        guard isEnabled else { return ThemeTokens.opticalWhite.opacity(0.55) }
         switch emphasis {
         case .primary: return ThemeTokens.obsidian
         case .secondary: return ThemeTokens.tungstenAmber
-        case .destructive: return ThemeTokens.danger
+        case .destructive: return ThemeTokens.opticalWhite
         }
     }
 
-    private var backgroundColor: Color {
-        guard isEnabled else { return ThemeTokens.opticalWhite.opacity(0.06) }
+    private var backgroundStyle: AnyShapeStyle {
+        guard isEnabled else {
+            return AnyShapeStyle(Color.white.opacity(0.07))
+        }
         switch emphasis {
-        case .primary: return ThemeTokens.tungstenAmber
-        case .secondary: return ThemeTokens.tungstenAmber.opacity(0.14)
-        case .destructive: return ThemeTokens.danger.opacity(0.14)
+        case .primary:
+            return AnyShapeStyle(
+                LinearGradient(
+                    colors: [ThemeTokens.tungstenAmber, Color(red: 0.92, green: 0.60, blue: 0.11)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        case .secondary:
+            return AnyShapeStyle(ThemeTokens.tungstenAmber.opacity(0.15))
+        case .destructive:
+            return AnyShapeStyle(ThemeTokens.cinemaCrimson.opacity(0.28))
         }
     }
 
     private var borderColor: Color {
-        guard isEnabled else { return ThemeTokens.hairline }
+        guard isEnabled else { return Color.white.opacity(0.14) }
         switch emphasis {
-        case .primary: return ThemeTokens.tungstenAmber
+        case .primary: return Color.white.opacity(0.34)
         case .secondary: return ThemeTokens.tungstenAmber.opacity(0.80)
-        case .destructive: return ThemeTokens.danger.opacity(0.70)
+        case .destructive: return ThemeTokens.cinemaCrimson.opacity(0.78)
         }
+    }
+
+    private var glowColor: Color {
+        emphasis == .primary && isEnabled ? ThemeTokens.tungstenAmber.opacity(0.32) : .clear
     }
 }

@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// Darkroom bottom editing deck: Lens / Film Lab / Recipes tab bar above the active tab's panel
-/// inside a bounded, scrollable card so Dynamic Type accessibility sizes never overflow.
+/// Sleek bottom refractive-glass editing dock: Lens / Film Lab / Recipes tab bar above the active
+/// tab's panel. The dock is a floating Liquid Glass card with a bounded, scrollable content area
+/// so Dynamic Type accessibility sizes never overflow and the photo canvas keeps ~65% of height.
 struct DarkroomBottomPanel: View {
     @Bindable var darkroom: DarkroomState
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        VStack(spacing: ThemeTokens.Spacing.sm) {
+        VStack(spacing: 8) {
             DarkroomTabBar(
                 selection: $darkroom.activeTab,
                 hasCustomFilmLab: darkroom.filmLabHasCustomTiming
@@ -24,27 +24,15 @@ struct DarkroomBottomPanel: View {
                         RecipesPanel(darkroom: darkroom)
                     }
                 }
-                .padding(.bottom, ThemeTokens.Spacing.xs)
+                .padding(.bottom, 6)
             }
             .scrollIndicators(.hidden)
-            .frame(maxHeight: panelMaxHeight)
             .scrollDismissesKeyboard(.interactively)
         }
-        .padding(.horizontal, ThemeTokens.Spacing.md)
-        .padding(.top, ThemeTokens.Spacing.sm)
-        .padding(.bottom, ThemeTokens.Spacing.xs)
-        .background {
-            ThemeTokens.obsidianElevated
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(ThemeTokens.hairline)
-                        .frame(height: 1)
-                }
-                .ignoresSafeArea(edges: .bottom)
-        }
-    }
-
-    private var panelMaxHeight: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 340 : 300
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .cineGlassDeck()
     }
 }

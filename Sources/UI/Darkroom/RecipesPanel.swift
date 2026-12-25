@@ -14,13 +14,13 @@ struct RecipesPanel: View {
             if darkroom.recipes.isEmpty {
                 Text("No saved recipes yet. Dial in a lens, aperture, film stock and Film Lab look, then save it here for one-tap recall on any capture or imported photo.")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
                     Text("SAVED RECIPES · \(darkroom.recipes.count)")
                         .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(darkroom.recipes) { recipe in
                         recipeRow(recipe)
@@ -36,7 +36,7 @@ struct RecipesPanel: View {
         VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
             Text("SAVE CURRENT LOOK")
                 .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.tungstenAmber)
                 .accessibilityAddTraits(.isHeader)
             HStack(spacing: ThemeTokens.Spacing.sm) {
                 TextField("Recipe name", text: $recipeName)
@@ -49,12 +49,12 @@ struct RecipesPanel: View {
                     .padding(.horizontal, 12)
                     .frame(minHeight: 46)
                     .background(
-                        ThemeTokens.subtleFill,
+                        Color.black.opacity(0.42),
                         in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                            .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                     }
                     .accessibilityLabel("New recipe name")
                 Button(action: save) {
@@ -74,7 +74,7 @@ struct RecipesPanel: View {
             }
             Text("Saving with an existing name updates that recipe in place. Recipes store lens, virtual aperture, film stock, Film Lab overrides, and pipeline mode.")
                 .font(.caption)
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -114,7 +114,7 @@ struct RecipesPanel: View {
                         .multilineTextAlignment(.leading)
                     Text(summary)
                         .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
@@ -142,12 +142,12 @@ struct RecipesPanel: View {
         .padding(.leading, ThemeTokens.Spacing.md)
         .padding(.trailing, ThemeTokens.Spacing.xxs)
         .background(
-            ThemeTokens.subtleFill,
+            Color.white.opacity(0.06),
             in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         }
     }
 }

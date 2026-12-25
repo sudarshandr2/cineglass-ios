@@ -1,11 +1,17 @@
 import SwiftUI
 
-/// CineGlass visual language tokens (PLAN.md §7).
+/// CineGlass visual language tokens (PLAN.md §7 + Stage 8 refractive glass redesign).
 ///
 /// Matte Obsidian canvas, Optical White typography, Tungsten Amber for active manual overrides
-/// and status accents, and SF Mono tabular digits for every live optical / exposure numeral.
-/// Contrast figures below are WCAG 2.x ratios computed from the sRGB hex values, with the scrims
-/// composited over a worst-case pure-white (#FFFFFF) live camera feed.
+/// and status accents, the signature Crimson cinema shutter, and SF Mono tabular digits for every
+/// live optical / exposure numeral.
+///
+/// **Glass contrast budget (worst case: pure-white live camera feed).** The iOS 18 fallback draws
+/// `.ultraThinMaterial` (dark scheme ≈ 0.55 sRGB over pure white) plus a black tint: `50 %` for
+/// control pills ⇒ ≈ 0.275 sRGB (relative luminance ≈ 0.062) ⇒ Optical White ≈ 8.7:1, Tungsten
+/// Amber ≈ 4.6:1, Secondary Ink ≈ 2.9:1 (secondary ink is never used for functional labels on
+/// live glass). Floating panels use `62 %` ⇒ ≈ 0.21 sRGB ⇒ Amber ≈ 6.0:1, Optical White ≈ 10.6:1.
+/// Reduce Transparency switches to opaque `#141418` (Amber 9.2:1, Optical White 18.0:1).
 enum ThemeTokens {
     // MARK: - Core palette
 
@@ -18,83 +24,83 @@ enum ThemeTokens {
     /// Optical White (#F5F5F7) — primary typography. 18.3:1 on Obsidian.
     static let opticalWhite = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
 
-    /// Secondary Ink (#A6A6AC) — captions and secondary labels. 8.2:1 on Obsidian;
-    /// ≥ 5.4:1 even over a pure-white feed behind the top scrim; ≥ 6.0:1 behind the bottom scrim.
+    /// Secondary Ink (#A6A6AC) — captions on solid Obsidian surfaces. 8.2:1 on Obsidian.
     static let secondaryInk = Color(red: 166.0 / 255.0, green: 166.0 / 255.0, blue: 172.0 / 255.0)
 
     /// Tungsten Amber (#F5A623) — active manual overrides and status accents. 9.8:1 on Obsidian,
-    /// and 9.8:1 for Obsidian text on an Amber fill.
+    /// 9.8:1 for Obsidian text on an Amber fill.
     static let tungstenAmber = Color(red: 245.0 / 255.0, green: 166.0 / 255.0, blue: 35.0 / 255.0)
 
-    /// Safety Coral (#FF736B) — destructive / error accents. 7.0:1 on Obsidian and 6.2:1 on
-    /// Elevated Obsidian (≥ 4.5:1 for footnote text).
+    /// Safety Coral (#FF736B) — destructive / error accents. 7.0:1 on Obsidian.
     static let danger = Color(red: 255.0 / 255.0, green: 115.0 / 255.0, blue: 107.0 / 255.0)
 
-    /// Confirmation Mint (#7BD88F) — success accents. 10.6:1 on Obsidian, 9.4:1 on Elevated Obsidian.
+    /// Confirmation Mint (#7BD88F) — success accents. 10.6:1 on Obsidian.
     static let success = Color(red: 123.0 / 255.0, green: 216.0 / 255.0, blue: 143.0 / 255.0)
 
-    // MARK: - Surfaces & hairlines
+    // MARK: - Crimson cinema shutter
 
-    /// 1 pt hairline stroke for glass surfaces (`white.opacity(0.14)`).
+    /// Signature crimson cinema shutter accent (#EF3329).
+    static let cinemaCrimson = Color(red: 239.0 / 255.0, green: 51.0 / 255.0, blue: 41.0 / 255.0)
+    /// Top specular rim of the glossy crimson shutter core (#F0372C).
+    static let shutterCrimsonTop = Color(red: 240.0 / 255.0, green: 55.0 / 255.0, blue: 44.0 / 255.0)
+    /// Bottom shade of the glossy crimson shutter core (#C91F18).
+    static let shutterCrimsonBottom = Color(red: 201.0 / 255.0, green: 31.0 / 255.0, blue: 24.0 / 255.0)
+    /// Machined silver-white bevel of the shutter outer ring.
+    static let shutterBevelTop = Color(red: 1.0, green: 1.0, blue: 1.0)
+    static let shutterBevelBottom = Color(red: 205.0 / 255.0, green: 208.0 / 255.0, blue: 214.0 / 255.0)
+
+    // MARK: - Refractive glass layer
+
+    /// 1 pt hairline stroke for solid cards (`white.opacity(0.14)`).
     static let hairline = Color.white.opacity(0.14)
 
-    /// Active hairline stroke for manually overridden controls.
+    /// Active amber hairline stroke for manually overridden controls.
     static let activeHairline = tungstenAmber.opacity(0.9)
 
-    /// Translucent cinema letterboxing outside the active aspect guide.
-    static let matteScrim = obsidian.opacity(0.52)
-
-    /// Dark-vibrancy tint over `.ultraThinMaterial` for controls seated on a HUD scrim.
-    /// Worst case over a pure-white feed + scrim: ≥ 6.8:1 Amber, ≥ 12.7:1 Optical White.
-    static let glassControlTint = obsidian.opacity(0.62)
-
-    /// Darker tint for floating surfaces (popover deck, toast) that sit directly over the live
-    /// preview: guarantees ≥ 4.5:1 Secondary Ink / ≥ 5.5:1 Amber even over pure white.
-    static let glassFloatingTint = obsidian.opacity(0.80)
-
-    /// Solid surface used when Reduce Transparency is enabled.
-    static let glassOpaque = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 24.0 / 255.0)
-
-    /// Subtle fill for capability badges and inactive chips.
+    /// Translucent fill for inactive chips on solid sheets.
     static let subtleFill = obsidian.opacity(0.58)
 
-    // MARK: - Viewfinder scrims (over a worst-case pure-white feed)
+    /// Solid surface used when Reduce Transparency is enabled (control pills).
+    static let glassOpaque = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 24.0 / 255.0)
 
-    /// Top HUD scrim (260 pt tall): ≥ 0.86 Obsidian through 215 pt from the top edge — enough for
-    /// the stacked accessibility top bar — keeping Optical White ≥ 12.9:1, Tungsten Amber ≥ 6.9:1
-    /// and Secondary Ink ≥ 5.8:1 over a pure-white feed. Fully transparent before the preview
-    /// centre so the live image stays clean.
-    static let topScrim = LinearGradient(
+    /// Solid elevated surface for floating panels when Reduce Transparency is enabled.
+    static let glassOpaqueElevated = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0)
+
+    /// Darkening tint layered over `.ultraThinMaterial` for control pills (see contrast budget).
+    static let glassTintControl = Color.black.opacity(0.50)
+
+    /// Darkening tint for floating panels, popovers, and glass decks directly over the preview.
+    static let glassTintFloating = Color.black.opacity(0.62)
+
+    /// Stronger opaque fill under Increase Contrast.
+    static let glassTintIncreasedContrast = Color.black.opacity(0.72)
+
+    /// Top inner sheen that gives every glass capsule its refractive lip.
+    static let glassInnerSheen = LinearGradient(
         stops: [
-            .init(color: obsidian.opacity(0.97), location: 0.00),
-            .init(color: obsidian.opacity(0.94), location: 0.36),
-            .init(color: obsidian.opacity(0.90), location: 0.62),
-            .init(color: obsidian.opacity(0.86), location: 0.83),
-            .init(color: obsidian.opacity(0.62), location: 0.91),
-            .init(color: obsidian.opacity(0.30), location: 0.96),
-            .init(color: obsidian.opacity(0.00), location: 1.00)
+            .init(color: Color.white.opacity(0.16), location: 0.0),
+            .init(color: Color.white.opacity(0.03), location: 0.42),
+            .init(color: Color.clear, location: 0.62)
         ],
         startPoint: .top,
         endPoint: .bottom
     )
 
-    /// Bottom thumb-deck scrim (360 pt tall, anchored to the bottom edge): reaches 0.875 Obsidian
-    /// at the deck's top edge on a 393 × 852 screen (0.895 on iPhone SE) and stays ≥ 0.88 below,
-    /// keeping Optical White ≥ 13.5:1, Tungsten Amber ≥ 7.2:1 and Secondary Ink ≥ 6.1:1 over a
-    /// pure-white feed while leaving the preview centre completely clear.
-    static let bottomScrim = LinearGradient(
+    /// Directional 1 pt specular rim border: bright top-leading, recessed middle, lit bottom-trailing.
+    static let specularRim = LinearGradient(
         stops: [
-            .init(color: obsidian.opacity(0.00), location: 0.000),
-            .init(color: obsidian.opacity(0.30), location: 0.080),
-            .init(color: obsidian.opacity(0.72), location: 0.170),
-            .init(color: obsidian.opacity(0.875), location: 0.233),
-            .init(color: obsidian.opacity(0.93), location: 0.500),
-            .init(color: obsidian.opacity(0.96), location: 0.800),
-            .init(color: obsidian.opacity(0.97), location: 1.000)
+            .init(color: Color.white.opacity(0.45), location: 0.0),
+            .init(color: Color.white.opacity(0.12), location: 0.50),
+            .init(color: Color.white.opacity(0.30), location: 1.0)
         ],
-        startPoint: .top,
-        endPoint: .bottom
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
     )
+
+    // MARK: - Photographic scrim (frame guides only)
+
+    /// Very light dimming outside a cropped aspect frame; never used as a top/bottom curtain.
+    static let matteScrim = obsidian.opacity(0.28)
 
     // MARK: - Scales
 
@@ -113,28 +119,29 @@ enum ThemeTokens {
     enum Radius {
         static let tag: CGFloat = 5
         static let chip: CGFloat = 8
-        static let tile: CGFloat = 14
         static let thumbnail: CGFloat = 12
+        static let tile: CGFloat = 14
         static let card: CGFloat = 16
+        static let glassCard: CGFloat = 22
+        static let sheet: CGFloat = 26
         static let deck: CGFloat = 28
     }
 
-    /// Layout metrics shared across the viewfinder.
+    /// Layout metrics shared across the viewfinder and darkroom chrome.
     enum Layout {
         /// Apple HIG minimum touch target (44 × 44 pt).
         static let minTouchTarget: CGFloat = 44
-        static let topScrimHeight: CGFloat = 260
-        static let bottomScrimHeight: CGFloat = 360
-        /// Precision mechanical shutter outer ring.
+        /// Strict horizontal safe padding for floating chrome.
+        static let screenPadding: CGFloat = 16
+        /// Circular glass action button in the bottom thumb deck.
+        static let glassButton: CGFloat = 48
+        /// Precision mechanical shutter outer ring (72 pt) and glossy crimson core (54 pt).
         static let shutterOuterDiameter: CGFloat = 72
-        static let shutterInnerDiameter: CGFloat = 54
+        static let shutterCoreDiameter: CGFloat = 54
         /// Full hit region of the shutter button (outer ring + progress ring clearance).
-        static let shutterTouchSize: CGFloat = 84
-        /// Optical corner-bracket square of the focus reticle.
+        static let shutterTouchSize: CGFloat = 80
+        /// Optical reticle bounding box.
         static let reticleSize: CGFloat = 64
-        /// Spacing between adjacent lens stations on the barrel dial.
-        static let dialStationSpacing: CGFloat = 84
-        static let dialMinHeight: CGFloat = 86
         /// Scrubber ruler geometry.
         static let rulerTickHeight: CGFloat = 22
         static let scrubberFillWidthThreshold: Int = 20

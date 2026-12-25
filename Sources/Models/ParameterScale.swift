@@ -91,6 +91,39 @@ extension ParameterScale {
         let number = kelvin.formatted(.number.precision(.fractionLength(0)).grouping(.never))
         return "\(number)K"
     }
+
+    /// Compact focal label without the unit (`"51"`), used by the six-stop focal capsule.
+    static func formatFocalShort(_ focalLength35mm: Double) -> String {
+        focalLength35mm.formatted(.number.precision(.fractionLength(0)).grouping(.never))
+    }
+
+    /// Formats exposure compensation with an explicit sign for positive values (`+0.3`, `0.0`, `-1.0`).
+    static func formatExposureBias(_ ev: Double) -> String {
+        let value = ev.isFinite ? ev : 0
+        let rounded = (value * 10).rounded() / 10
+        let magnitude = abs(rounded).formatted(.number.precision(.fractionLength(1)).grouping(.never))
+        if rounded > 0.0001 { return "+\(magnitude)" }
+        if rounded < -0.0001 { return "-\(magnitude)" }
+        return "0.0"
+    }
+
+    /// Approximate focus distance in meters for a normalized lens position (`nil` = infinity).
+    static func focusDistanceMeters(forLensPosition position: Double) -> Double? {
+        let clamped = min(max(position.isFinite ? position : 0, 0), 1)
+        guard clamped > 0.001 else { return nil }
+        return 1.0 / clamped
+    }
+
+    /// Formats a normalized manual-focus lens position (`0` = infinity, `1` = 1 m closest).
+    static func formatFocusPosition(_ position: Double) -> String {
+        guard let meters = focusDistanceMeters(forLensPosition: position) else { return "∞" }
+        if meters >= 10 {
+            let number = meters.formatted(.number.precision(.fractionLength(0)).grouping(.never))
+            return "\(number)m"
+        }
+        let number = meters.formatted(.number.precision(.fractionLength(1)).grouping(.never))
+        return "\(number)m"
+    }
 }
 
 // MARK: - Scales
@@ -160,6 +193,32 @@ extension ParameterScale {
             majorStride: 5,
             midStride: 1,
             defaultIndex: defaultIndex
+        )
+    }()
+
+    /// Third-stop exposure compensation across `-3.0 ... +3.0 EV` (19 detents, `0.0` default).
+    static let exposureBias: ParameterScale = {
+        let steps = 18
+        let values = (0...steps).map { Double($0 - steps / 2) / 3.0 }
+        return ParameterScale(
+            labels: values.map(formatExposureBias),
+            values: values,
+            majorStride: 3,
+            midStride: 1,
+            defaultIndex: steps / 2
+        )
+    }()
+
+    /// Manual focus lens position across `0.0` (infinity) ... `1.0` (closest focus), 2% detents.
+    static let manualFocus: ParameterScale = {
+        let count = 51
+        let values = (0..<count).map { Double($0) / Double(count - 1) }
+        return ParameterScale(
+            labels: values.map(formatFocusPosition),
+            values: values,
+            majorStride: 5,
+            midStride: 1,
+            defaultIndex: 0
         )
     }()
 

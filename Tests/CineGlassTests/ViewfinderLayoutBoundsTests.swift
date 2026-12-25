@@ -1,0 +1,517 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import CineGlass
+
+@Suite("Stage 8 viewfinder layout bounds, live histogram & Hugging Face tree parser")
+struct ViewfinderLayoutBoundsTests {
+    // MARK: - Fixtures
+
+    private struct ScreenFixture: Sendable, CustomStringConvertible {
+        let name: String
+        let size: CGSize
+        let safeArea: ViewfinderSafeInsets
+
+        var description: String { "\(name) \(Int(size.width))x\(Int(size.height))" }
+    }
+
+    private static let portraitScreens: [ScreenFixture] = [
+        ScreenFixture(
+            name: "iPhone SE 3",
+            size: CGSize(width: 375, height: 667),
+            safeArea: ViewfinderSafeInsets(top: 20, leading: 0, bottom: 0, trailing: 0)
+        ),
+        ScreenFixture(
+            name: "iPhone 16 Pro",
+            size: CGSize(width: 393, height: 852),
+            safeArea: ViewfinderSafeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        ),
+        ScreenFixture(
+            name: "iPhone 16 Pro Max",
+            size: CGSize(width: 430, height: 932),
+            safeArea: ViewfinderSafeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+        )
+    ]
+
+    private static let landscapeScreens: [ScreenFixture] = [
+        ScreenFixture(
+            name: "iPhone 16 Pro landscape left",
+            size: CGSize(width: 852, height: 393),
+            safeArea: ViewfinderSafeInsets(top: 0, leading: 59, bottom: 21, trailing: 59)
+        ),
+        ScreenFixture(
+            name: "iPhone 16 Pro Max landscape right",
+            size: CGSize(width: 932, height: 430),
+            safeArea: ViewfinderSafeInsets(top: 0, leading: 59, bottom: 21, trailing: 59)
+        )
+    ]
+
+    private static let portraitControlIDs: [ViewfinderElementID] = [
+        .settingsButton, .flashButton, .histogramPill, .filmStockPill, .aspectPill,
+        .focalCapsule, .rawBadge, .telemetryCapsule, .focusModeButton,
+        .thumbnailButton, .opticsButton, .shutterButton, .gridButton, .reelButton
+    ]
+
+    private static let landscapeControlIDs: [ViewfinderElementID] = [
+        .settingsButton, .flashButton, .histogramPill, .filmStockPill, .aspectPill,
+        .railReelButton, .railISOPill, .railWBPill, .railShutterButton, .railLensButton,
+        .landscapeThumbnailButton, .landscapeRawBadge, .landscapeTelemetryCapsule,
+        .landscapeFocalCapsule, .landscapeFocusModeButton
+    ]
+
+    private static func assertStrictlyInside(
+        _ rect: CGRect,
+        safeArea: ViewfinderSafeInsets,
+        screen: CGSize,
+        label: String
+    ) {
+        let eps: CGFloat = 0.001
+        let tolerance: CGFloat = 0.01
+        #expect(rect.width > 0 && rect.height > 0, "\(label) must have a positive size")
+        #expect(rect.minX >= safeArea.leading + 16 - eps, "\(label) breaches leading 16 pt padding: \(rect.minX)")
+        #expect(rect.maxX <= screen.width - safeArea.trailing - 16 + eps, "\(label) breaches trailing 16 pt padding: \(rect.maxX)")
+        #expect(rect.minY >= safeArea.top - eps, "\(label) breaches top safe area: \(rect.minY)")
+        #expect(rect.maxY <= screen.height - safeArea.bottom + eps, "\(label) breaches bottom safe area: \(rect.maxY)")
+        #expect(rect.minX >= -tolerance && rect.minY >= -tolerance, "\(label) has a negative origin")
+        #expect(rect.maxX <= screen.width + tolerance && rect.maxY <= screen.height + tolerance, "\(label) overflows the screen")
+        #expect(rect.width.isFinite && rect.height.isFinite && rect.width <= screen.width && rect.height <= screen.height, "\(label) has an invalid size")
+    }
+
+    private static func assertNoOverlap(_ lhs: CGRect, _ rhs: CGRect, _ label: String) {
+        let overlap = lhs.insetBy(dx: 0.25, dy: 0.25).intersects(rhs.insetBy(dx: 0.25, dy: 0.25))
+        #expect(!overlap, "\(label) overlaps: \(lhs) vs \(rhs)")
+    }
+
+    // MARK: - Portrait layout
+
+    @Test("Portrait viewfinder chrome fits 375, 393 and 430 pt screens inside strict 16 pt padding")
+    func portraitLayoutFitsEveryScreen() {
+        for fixture in Self.portraitScreens {
+            let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
+            #expect(layout.orientation == .portrait, "\(fixture) orientation")
+            #expect(layout.topBarRect.minX == fixture.safeArea.leading + 16)
+            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - 16)
+
+            let frames = layout.elementFrames
+            for id in Self.portraitControlIDs {
+                guard let rect = frames[id] else {
+                    Issue.record("\(fixture): missing frame for \(id.rawValue)")
+                    continue
+                }
+                Self.assertStrictlyInside(rect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) \(id.rawValue)")
+            }
+            // Group frames never exceed the screen either.
+            Self.assertStrictlyInside(layout.topBarRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) topBar")
+            Self.assertStrictlyInside(layout.portraitDeckRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) portraitDeck")
+
+            // Single clean top-bar row: no overlaps, histogram stays a visible sparkline at every width.
+            Self.assertNoOverlap(layout.settingsButton, layout.flashButton, "\(fixture) settings/flash")
+            Self.assertNoOverlap(layout.flashButton, layout.histogramPill, "\(fixture) flash/histogram")
+            Self.assertNoOverlap(layout.histogramPill, layout.filmStockPill, "\(fixture) histogram/filmStock")
+            Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
+            #expect(layout.histogramPill.width >= 30, "\(fixture) histogram should remain visible in portrait")
+            #expect(layout.filmStockPill.width >= 96, "\(fixture) film stock pill too narrow: \(layout.filmStockPill.width)")
+            #expect(layout.settingsButton.width >= 44 && layout.settingsButton.height >= 44)
+            #expect(layout.flashButton.width >= 44 && layout.flashButton.height >= 44)
+
+            // Deck row 1–3 geometry.
+            #expect(layout.focalCapsule.width >= 6 * 44 + 8, "\(fixture) six focal stops need 272 pt")
+            #expect(layout.focalCapsule.height >= 44)
+            #expect(layout.shutterButton.width >= 72 && layout.shutterButton.height >= 72)
+            #expect(layout.thumbnailButton.width >= 44 && layout.thumbnailButton.height >= 44)
+            #expect(layout.opticsButton.width >= 44 && layout.gridButton.width >= 44 && layout.reelButton.width >= 44)
+            Self.assertNoOverlap(layout.rawBadge, layout.telemetryCapsule, "\(fixture) raw/telemetry")
+            Self.assertNoOverlap(layout.telemetryCapsule, layout.focusModeButton, "\(fixture) telemetry/focusMode")
+            Self.assertNoOverlap(layout.thumbnailButton, layout.opticsButton, "\(fixture) thumb/optics")
+            Self.assertNoOverlap(layout.opticsButton, layout.shutterButton, "\(fixture) optics/shutter")
+            Self.assertNoOverlap(layout.shutterButton, layout.gridButton, "\(fixture) shutter/grid")
+            Self.assertNoOverlap(layout.gridButton, layout.reelButton, "\(fixture) grid/reel")
+            Self.assertNoOverlap(layout.focalCapsule, layout.rawBadge, "\(fixture) row1/row2")
+            Self.assertNoOverlap(layout.rawBadge, layout.shutterButton, "\(fixture) row2/row3")
+
+            // Panel region sits between the top bar and the deck.
+            #expect(layout.panelRegion.minY >= layout.topBarRect.maxY)
+            #expect(layout.panelRegion.maxY <= layout.portraitDeckRect.minY)
+            #expect(layout.panelRegion.height > 180, "\(fixture) panel region too short: \(layout.panelRegion.height)")
+        }
+    }
+
+    @Test("Accessibility text sizes keep portrait controls in bounds and collapse the histogram")
+    func portraitAccessibilityLayout() {
+        for fixture in Self.portraitScreens {
+            let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea, isAccessibilitySize: true)
+            #expect(layout.histogramPill == .zero, "\(fixture) histogram should collapse at accessibility sizes")
+            for id in Self.portraitControlIDs where id != .histogramPill {
+                guard let rect = layout.elementFrames[id] else {
+                    Issue.record("\(fixture) AX: missing frame for \(id.rawValue)")
+                    continue
+                }
+                Self.assertStrictlyInside(rect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) AX \(id.rawValue)")
+            }
+            Self.assertNoOverlap(layout.flashButton, layout.filmStockPill, "\(fixture) AX flash/filmStock")
+            Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) AX filmStock/aspect")
+            #expect(layout.shutterButton.width >= 72)
+            #expect(layout.filmStockPill.width >= 96)
+            #expect(layout.portraitDeckRect.maxY <= fixture.size.height - fixture.safeArea.bottom)
+        }
+    }
+
+    // MARK: - Landscape layout
+
+    @Test("Landscape viewfinder chrome fits 852x393 and 932x430 with Dynamic Island leading clearance")
+    func landscapeLayoutFitsEveryScreen() {
+        for fixture in Self.landscapeScreens {
+            let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea)
+            #expect(layout.orientation == .landscape, "\(fixture) orientation")
+            #expect(layout.topBarRect.minX == fixture.safeArea.leading + 16, "\(fixture) leading Dynamic Island clearance")
+            #expect(layout.topBarRect.maxX == fixture.size.width - fixture.safeArea.trailing - 16)
+
+            let frames = layout.elementFrames
+            for id in Self.landscapeControlIDs {
+                guard let rect = frames[id] else {
+                    Issue.record("\(fixture) landscape: missing frame for \(id.rawValue)")
+                    continue
+                }
+                Self.assertStrictlyInside(rect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) \(id.rawValue)")
+            }
+            Self.assertStrictlyInside(layout.landscapeRailRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) rail")
+            Self.assertStrictlyInside(layout.landscapeBottomBarRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) bottomBar")
+
+            // Top bar row order.
+            Self.assertNoOverlap(layout.settingsButton, layout.flashButton, "\(fixture) settings/flash")
+            Self.assertNoOverlap(layout.flashButton, layout.histogramPill, "\(fixture) flash/histogram")
+            Self.assertNoOverlap(layout.histogramPill, layout.filmStockPill, "\(fixture) histogram/filmStock")
+            Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
+            #expect(layout.histogramPill.width >= 44, "\(fixture) landscape histogram stays visible")
+            #expect(layout.aspectPill.width >= 140, "\(fixture) landscape aspect pill shows the full lens engraving")
+            #expect(layout.filmStockPill.width >= 150)
+
+            // Right vertical rail: five 44+ pt targets stacked without overlap, centered in the column.
+            Self.assertNoOverlap(layout.railReelButton, layout.railISOPill, "\(fixture) rail reel/ISO")
+            Self.assertNoOverlap(layout.railISOPill, layout.railWBPill, "\(fixture) rail ISO/WB")
+            Self.assertNoOverlap(layout.railWBPill, layout.railShutterButton, "\(fixture) rail WB/shutter")
+            Self.assertNoOverlap(layout.railShutterButton, layout.railLensButton, "\(fixture) rail shutter/lens")
+            #expect(layout.railShutterButton.width >= 72 && layout.railShutterButton.height >= 72)
+            for rect in [layout.railReelButton, layout.railISOPill, layout.railWBPill, layout.railLensButton] {
+                #expect(rect.width >= 44 && rect.height >= 44)
+                let rail = layout.landscapeRailRect
+                let insideRailColumn = rect.minX >= rail.minX - 0.01 && rect.maxX <= rail.maxX + 0.01
+                    && rect.minY >= rail.minY - 0.01 && rect.maxY <= rail.maxY + 0.01
+                #expect(insideRailColumn, "\(fixture) rail item outside rail column: \(rect)")
+            }
+
+            // Bottom bar row order and no overlaps with the rail.
+            Self.assertNoOverlap(layout.landscapeThumbnailButton, layout.landscapeRawBadge, "\(fixture) thumb/RAW")
+            Self.assertNoOverlap(layout.landscapeRawBadge, layout.landscapeTelemetryCapsule, "\(fixture) RAW/telemetry")
+            Self.assertNoOverlap(layout.landscapeTelemetryCapsule, layout.landscapeFocalCapsule, "\(fixture) telemetry/focal")
+            Self.assertNoOverlap(layout.landscapeFocalCapsule, layout.landscapeFocusModeButton, "\(fixture) focal/AF")
+            #expect(layout.landscapeFocalCapsule.width >= 6 * 44 + 8, "\(fixture) six focal stops in landscape")
+            #expect(layout.landscapeTelemetryCapsule.width >= 180, "\(fixture) telemetry capsule too narrow: \(layout.landscapeTelemetryCapsule.width)")
+            Self.assertNoOverlap(layout.landscapeRailRect, layout.landscapeBottomBarRect, "\(fixture) rail/bottomBar")
+            Self.assertNoOverlap(layout.landscapeRailRect, layout.topBarRect, "\(fixture) rail/topBar")
+
+            // Panel region is bounded to the leading side above the bottom bar.
+            #expect(layout.panelRegion.maxX <= layout.landscapeRailRect.minX)
+            #expect(layout.panelRegion.maxY <= layout.landscapeBottomBarRect.minY)
+            #expect(layout.panelRegion.width >= 300 && layout.panelRegion.width <= 420)
+            #expect(layout.panelRegion.height >= 200, "\(fixture) landscape panel region too short: \(layout.panelRegion.height)")
+        }
+    }
+
+    @Test("Landscape accessibility sizes still fit inside both landscape screens")
+    func landscapeAccessibilityLayout() {
+        for fixture in Self.landscapeScreens {
+            let layout = ViewfinderLayoutMetrics(screenSize: fixture.size, safeArea: fixture.safeArea, isAccessibilitySize: true)
+            #expect(layout.histogramPill == .zero)
+            for id in Self.landscapeControlIDs where id != .histogramPill {
+                guard let rect = layout.elementFrames[id] else {
+                    Issue.record("\(fixture) AX landscape: missing frame for \(id.rawValue)")
+                    continue
+                }
+                Self.assertStrictlyInside(rect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) AX \(id.rawValue)")
+            }
+            Self.assertNoOverlap(layout.railISOPill, layout.railWBPill, "\(fixture) AX rail ISO/WB")
+            Self.assertNoOverlap(layout.railWBPill, layout.railShutterButton, "\(fixture) AX rail WB/shutter")
+            Self.assertNoOverlap(layout.railShutterButton, layout.railLensButton, "\(fixture) AX rail shutter/lens")
+            Self.assertNoOverlap(layout.landscapeTelemetryCapsule, layout.landscapeFocalCapsule, "\(fixture) AX telemetry/focal")
+        }
+    }
+
+    @Test("Degenerate sizes never yield negative rects or NaN values")
+    func degenerateLayoutSanitizesInputs() {
+        for size in [CGSize.zero, CGSize(width: 100, height: 100), CGSize(width: .nan, height: 400)] {
+            let layout = ViewfinderLayoutMetrics(screenSize: size, safeArea: ViewfinderSafeInsets(top: 999, leading: 999, bottom: -40, trailing: .infinity))
+            for (id, rect) in layout.elementFrames {
+                #expect(!rect.width.isNaN && !rect.height.isNaN, "NaN frame for \(id.rawValue)")
+                #expect(rect.width >= 0 && rect.height >= 0, "Negative frame for \(id.rawValue)")
+            }
+            #expect(!layout.shutterButton.width.isNaN)
+        }
+    }
+
+    // MARK: - LiveHistogramMath
+
+    @Test("LiveHistogramMath produces 64 normalized bins from a strided Y plane")
+    func histogramNormalization() {
+        #expect(LiveHistogramMath.binCount == 64)
+
+        // Placeholder mountain curve: 64 finite bins, peak exactly 1.0, all within 0...1.
+        let placeholder = LiveHistogramMath.placeholderBins()
+        #expect(placeholder.count == 64)
+        #expect(placeholder.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+        #expect(abs((placeholder.max() ?? 0) - 1.0) < 1e-6)
+        #expect(LiveHistogramMath.peakBinIndex(placeholder) > 16 && LiveHistogramMath.peakBinIndex(placeholder) < 40)
+
+        // Mid-gray plane (luma 128) → single peak in bin 32 (128 * 64 / 256).
+        let width = 160
+        let height = 120
+        let bytesPerRow = width + 24
+        var plane = [UInt8](repeating: 7, count: bytesPerRow * height) // padding bytes must be ignored
+        for row in 0..<height {
+            for column in 0..<width {
+                plane[row * bytesPerRow + column] = 128
+            }
+        }
+        let gray = LiveHistogramMath.histogram(yBytes: plane, width: width, height: height, bytesPerRow: bytesPerRow)
+        #expect(gray.count == 64)
+        #expect(gray[32] == 1.0)
+        #expect(gray.filter { $0 > 0 }.count == 1)
+        #expect(abs(gray.reduce(0, +) - 1.0) < 1e-5)
+
+        // Black plane → bin 0 dominates; white plane → bin 63 dominates.
+        let black = LiveHistogramMath.histogram(yBytes: [UInt8](repeating: 0, count: 64 * 48), width: 64, height: 48)
+        #expect(black[0] == 1.0 && black[63] == 0)
+        let white = LiveHistogramMath.histogram(yBytes: [UInt8](repeating: 255, count: 64 * 48), width: 64, height: 48)
+        #expect(white[63] == 1.0 && white[0] == 0)
+
+        // A two-level plane (quarter at luma 0, three quarters at luma 200) normalizes to 1.0 and 1/3.
+        var mixed = [UInt8](repeating: 200, count: 64 * 48)
+        let targetBin = 200 * 64 / 256
+        var darkCount = 0
+        for index in 0..<mixed.count where index % 4 == 0 {
+            mixed[index] = 0
+            darkCount += 1
+        }
+        _ = darkCount
+        let bins = LiveHistogramMath.histogram(yBytes: mixed, width: 64, height: 48)
+        #expect(bins[0] > 0 && bins[targetBin] == 1.0)
+        #expect(bins.filter { $0 > 0 && $0 < 1.0 }.allSatisfy { abs($0 - bins[0]) < 1e-6 })
+
+        // Malformed inputs fall back to the placeholder instead of crashing.
+        #expect(LiveHistogramMath.histogram(yBytes: [], width: 0, height: 10) == placeholder)
+        #expect(LiveHistogramMath.histogram(yBytes: [1, 2, 3], width: 10, height: 10) == placeholder)
+        #expect(LiveHistogramMath.normalized([0, 0, 0]).allSatisfy { $0 == 0 })
+    }
+
+    @Test("LiveHistogramMath frame pacing caps sampling at 6 fps")
+    func histogramFramePacing() {
+        #expect(abs(LiveHistogramMath.maximumFramesPerSecond - 6.0) < 1e-9)
+        #expect(abs(LiveHistogramMath.minimumSampleInterval - 1.0 / 6.0) < 1e-9)
+
+        #expect(LiveHistogramMath.shouldSample(now: 100, lastSampleTime: 0))
+        #expect(!LiveHistogramMath.shouldSample(now: 100.10, lastSampleTime: 100))
+        #expect(!LiveHistogramMath.shouldSample(now: 100.16, lastSampleTime: 100))
+        #expect(LiveHistogramMath.shouldSample(now: 100.167, lastSampleTime: 100))
+        #expect(!LiveHistogramMath.shouldSample(now: .nan, lastSampleTime: 0))
+    }
+
+    // MARK: - Camera rotation
+
+    @Test("Video rotation angles keep portrait and both landscape orientations upright")
+    func cameraVideoRotationMapping() {
+        #expect(CameraVideoRotation.rotationAngle(for: .portrait) == 90)
+        #expect(CameraVideoRotation.rotationAngle(for: .portraitUpsideDown) == 270)
+        #expect(CameraVideoRotation.rotationAngle(for: .landscapeLeft) == 180)
+        #expect(CameraVideoRotation.rotationAngle(for: .landscapeRight) == 0)
+        #expect(CameraVideoRotation.rotationAngle(for: .unknown) == 90)
+
+        #expect(CameraVideoRotation.resolvedOrientation(for: CGSize(width: 393, height: 852), reported: .unknown) == .portrait)
+        #expect(CameraVideoRotation.resolvedOrientation(for: CGSize(width: 852, height: 393), reported: .unknown) == .landscapeRight)
+        #expect(CameraVideoRotation.resolvedOrientation(for: CGSize(width: 393, height: 852), reported: .landscapeLeft) == .landscapeLeft)
+
+        #expect(CameraVideoRotation.normalizedAngle(0) == 0)
+        #expect(CameraVideoRotation.normalizedAngle(89) == 90)
+        #expect(CameraVideoRotation.normalizedAngle(181) == 180)
+        #expect(CameraVideoRotation.normalizedAngle(-90) == 270)
+        #expect(CameraVideoRotation.normalizedAngle(450) == 90)
+        #expect(CameraVideoRotation.normalizedAngle(.nan) == 90)
+        #expect(CameraVideoRotation.isLandscapePreview(size: CGSize(width: 852, height: 393)))
+        #expect(!CameraVideoRotation.isLandscapePreview(size: CGSize(width: 393, height: 852)))
+    }
+
+    // MARK: - New control-state & formatting helpers
+
+    @Test("Exposure bias, manual focus scale, flash mode and Stage 8 HUD copy helpers")
+    func stage8HelperMath() {
+        // Exposure-bias scale: 19 third-stop detents from -3.0 to +3.0 with 0.0 at the midpoint.
+        let ev = ParameterScale.exposureBias
+        #expect(ev.count == 19)
+        #expect(abs(ev.values[0] + 3.0) < 1e-9)
+        #expect(abs(ev.values[ev.defaultIndex]) < 1e-9)
+        #expect(abs(ev.values[18] - 3.0) < 1e-9)
+        #expect(ParameterScale.formatExposureBias(0) == "0.0")
+        #expect(ParameterScale.formatExposureBias(0.3333) == "+0.3")
+        #expect(ParameterScale.formatExposureBias(-1.0) == "-1.0")
+
+        // Clamping + finite sanitizing on CameraControlState.
+        var state = CameraControlState.neutral
+        #expect(state.setExposureBias(5.0) == 3.0)
+        #expect(state.exposureBiasEV == 3.0)
+        #expect(state.setExposureBias(-12.0) == -3.0)
+        #expect(state.setExposureBias(.nan) == 0.0)
+        #expect(state.exposureBiasEV == 0.0)
+        // Exposure compensation alone is not part of the legacy `hasManualOverrides` flag.
+        _ = state.setExposureBias(1.0)
+        #expect(!state.hasManualOverrides)
+
+        // Manual-focus scale: 51 detents from infinity (0.0) to closest focus (1.0).
+        let focus = ParameterScale.manualFocus
+        #expect(focus.count == 51)
+        #expect(focus.values.first == 0.0 && focus.values.last == 1.0)
+        #expect(ParameterScale.formatFocusPosition(0.0) == "∞")
+        #expect(ParameterScale.formatFocusPosition(0.5) == "2.0m")
+        #expect(ParameterScale.formatFocusPosition(1.0) == "1.0m")
+        #expect(ParameterScale.focusDistanceMeters(forLensPosition: 0.0) == nil)
+
+        // Flash mode cycles off → auto → on → off.
+        #expect(CameraFlashMode.off.next == .auto)
+        #expect(CameraFlashMode.auto.next == .on)
+        #expect(CameraFlashMode.on.next == .off)
+        #expect(!CameraFlashMode.off.isActive && CameraFlashMode.auto.isActive && CameraFlashMode.on.isActive)
+
+        // Auto-zoom toast keeps the legacy copy and adds the compact Stage 8 title.
+        let toast = AutoZoomToast(token: 4, focalLength35mm: 51, lensName: "HC 80")
+        #expect(toast.message == "51mm · AUTO ZOOM")
+        #expect(toast.hudTitle == "HC 80 · 51mm AUTO")
+        #expect(AutoZoomToast(token: 5, focalLength35mm: 93).hudTitle == "93mm · AUTO")
+
+        // Film stock pill labels.
+        #expect(FilmStockOption.allCases.map(\.pillLabel) == ["500T · 2383", "250D · 2383", "500T · 3513", "Archival"])
+
+        // Visual shutter rect stays centered in its touch frame.
+        let touch = CGRect(x: 100, y: 200, width: 80, height: 80)
+        let visual = ViewfinderLayoutMetrics.visualShutterRect(in: touch)
+        #expect(visual.width == 72 && visual.height == 72)
+        #expect(abs(visual.midX - touch.midX) < 1e-9 && abs(visual.midY - touch.midY) < 1e-9)
+    }
+
+    // MARK: - Hugging Face tree parser
+
+    /// Shape of the real `apple/DepthPro2-coreml` recursive tree response (directories + files,
+    /// Git LFS metadata on the large weight blob).
+    private static let sampleTreeJSON = """
+    [
+      {"type":"directory","oid":"30cba0390a592b2cd282b77eb4991ccd4c8cab42","size":0,"path":"depthpro2-s_w4.mlpackage/Data"},
+      {"type":"directory","oid":"3800bfbf0d4f3c896796eeeb5a9ab1cdbac935ff","size":0,"path":"depthpro2-s_w4.mlpackage/Data/com.apple.CoreML"},
+      {"type":"directory","oid":"3e0f55722a1722d7091170be4ca5ce6364cc8017","size":0,"path":"depthpro2-s_w4.mlpackage/Data/com.apple.CoreML/weights"},
+      {"type":"file","oid":"66cfe83c3d4b2a830364d7a771213fd1b8ab6173","size":1515717,"path":"depthpro2-s_w4.mlpackage/Data/com.apple.CoreML/model.mlmodel"},
+      {"type":"file","oid":"4bd4749798a7fb064bb919a2960c5c216b599a62","size":51437056,"lfs":{"oid":"24b741e5608cbdd99bc2b26d4925c410b2d415637c36b1c0b51050af9c9be1db","size":51437056,"pointerSize":133},"path":"depthpro2-s_w4.mlpackage/Data/com.apple.CoreML/weights/weight.bin"},
+      {"type":"file","oid":"27ba0911a129054e9804ae104869034d6817360f","size":617,"path":"depthpro2-s_w4.mlpackage/Manifest.json"}
+    ]
+    """
+
+    @Test("HuggingFaceTreeParser resolves every package file, byte total and resolve URL without network")
+    func huggingFaceTreeParsing() throws {
+        #expect(ModelManifest.depthPro2HFRepositoryID == "apple/DepthPro2-coreml")
+        #expect(ModelManifest.depthPro2HFTreeURLString == "https://huggingface.co/api/models/apple/DepthPro2-coreml/tree/main/depthpro2-s_w4.mlpackage?recursive=true")
+        #expect(ModelManifest.depthPro2DefaultDownloadURLString.isEmpty, "no pre-filled mirror URL that could 404")
+
+        let data = Data(Self.sampleTreeJSON.utf8)
+        let entries = try HuggingFaceTreeParser.parse(data)
+        #expect(entries.count == 6)
+        #expect(entries.filter { $0.type == "directory" }.count == 3)
+        #expect(entries.filter { $0.type == "file" }.count == 3)
+
+        let files = try HuggingFaceTreeParser.files(
+            in: entries,
+            under: "depthpro2-s_w4.mlpackage",
+            repositoryID: ModelManifest.depthPro2HFRepositoryID,
+            revision: "main"
+        )
+        #expect(files.count == 3)
+        #expect(files.map(\.relativePath) == [
+            "Data/com.apple.CoreML/model.mlmodel",
+            "Data/com.apple.CoreML/weights/weight.bin",
+            "Manifest.json"
+        ])
+        #expect(files.allSatisfy { $0.path.hasPrefix("depthpro2-s_w4.mlpackage/") })
+        #expect(HuggingFaceTreeParser.totalBytes(files) == 52_953_390)
+        #expect(HuggingFaceTreeParser.containsManifest(files))
+
+        let manifest = try #require(files.first { $0.relativePath == "Manifest.json" })
+        #expect(manifest.size == 617)
+        #expect(manifest.sha256 == nil, "non-LFS git oid is a SHA-1 blob id, not a SHA-256 digest")
+        #expect(manifest.downloadURL.absoluteString == "https://huggingface.co/apple/DepthPro2-coreml/resolve/main/depthpro2-s_w4.mlpackage/Manifest.json")
+
+        let weight = try #require(files.first { $0.relativePath.hasSuffix("weight.bin") })
+        #expect(weight.size == 51_437_056)
+        #expect(weight.sha256 == "24b741e5608cbdd99bc2b26d4925c410b2d415637c36b1c0b51050af9c9be1db")
+        #expect(weight.downloadURL.absoluteString == "https://huggingface.co/apple/DepthPro2-coreml/resolve/main/depthpro2-s_w4.mlpackage/Data/com.apple.CoreML/weights/weight.bin")
+
+        // Percent-encoding and alternate mirror origin (local integration fixtures).
+        let encoded = try #require(HuggingFaceTreeParser.resolveURL(
+            repositoryID: "apple/DepthPro2-coreml",
+            revision: "main",
+            path: "depthpro2-s_w4.mlpackage/Data/my file+name.bin"
+        ))
+        #expect(encoded.absoluteString == "https://huggingface.co/apple/DepthPro2-coreml/resolve/main/depthpro2-s_w4.mlpackage/Data/my%20file+name.bin")
+
+        let local = try #require(HuggingFaceTreeParser.resolveURL(
+            repositoryID: "apple/DepthPro2-coreml",
+            revision: "main",
+            path: "depthpro2-s_w4.mlpackage/Manifest.json",
+            baseURL: URL(string: "http://127.0.0.1:8765")
+        ))
+        #expect(local.absoluteString == "http://127.0.0.1:8765/apple/DepthPro2-coreml/resolve/main/depthpro2-s_w4.mlpackage/Manifest.json")
+    }
+
+    @Test("HuggingFaceTreeParser rejects invalid JSON, unsafe paths and empty package listings")
+    func huggingFaceTreeValidation() throws {
+        #expect(throws: HuggingFaceTreeError.self) {
+            _ = try HuggingFaceTreeParser.parse(Data("not json".utf8))
+        }
+        #expect(throws: HuggingFaceTreeError.self) {
+            _ = try HuggingFaceTreeParser.parse(Data())
+        }
+        #expect(throws: HuggingFaceTreeError.self) {
+            _ = try HuggingFaceTreeParser.parse(Data("{\"error\":\"Repository not found\"}".utf8))
+        }
+
+        // Path traversal inside the package is rejected before anything touches the file system.
+        let traversal = """
+        [{"type":"file","size":10,"path":"depthpro2-s_w4.mlpackage/../../evil.bin"}]
+        """
+        let traversalEntries = try HuggingFaceTreeParser.parse(Data(traversal.utf8))
+        #expect(throws: HuggingFaceTreeError.self) {
+            _ = try HuggingFaceTreeParser.files(in: traversalEntries, under: "depthpro2-s_w4.mlpackage", repositoryID: "apple/DepthPro2-coreml")
+        }
+
+        // Backslash / absolute paths are unsafe.
+        #expect(!HuggingFaceTreeParser.isSafeRelativePath("/etc/passwd"))
+        #expect(!HuggingFaceTreeParser.isSafeRelativePath("C:/Windows/system32"))
+        #expect(!HuggingFaceTreeParser.isSafeRelativePath("a\\b"))
+        #expect(!HuggingFaceTreeParser.isSafeRelativePath("a//b"))
+        #expect(!HuggingFaceTreeParser.isSafeRelativePath("a/./b"))
+        #expect(HuggingFaceTreeParser.isSafeRelativePath("Data/com.apple.CoreML/model.mlmodel"))
+
+        // Entries outside the requested directory are ignored; an empty result throws `.emptyTree`.
+        let outside = """
+        [{"type":"file","size":12,"path":"other/Manifest.json"}]
+        """
+        let outsideEntries = try HuggingFaceTreeParser.parse(Data(outside.utf8))
+        #expect(throws: HuggingFaceTreeError.self) {
+            _ = try HuggingFaceTreeParser.files(in: outsideEntries, under: "depthpro2-s_w4.mlpackage", repositoryID: "apple/DepthPro2-coreml")
+        }
+        #expect(!HuggingFaceTreeParser.isHexDigest64("abc"))
+        #expect(HuggingFaceTreeParser.isHexDigest64(String(repeating: "a", count: 64)))
+    }
+
+    @Test("Retired Stage 7 GitHub mirror URL is migrated away while custom mirrors survive")
+    func retiredMirrorMigration() {
+        #expect(ModelInstallerSettings.default.downloadURLString.isEmpty)
+        #expect(ModelInstallerSettings.migratedDownloadURL("https://github.com/sudarshandr2/cineglass-ios/releases/download/depthpro2-s_w4-1.0.0/depthpro2-s_w4.mlpackage.zip").isEmpty)
+        #expect(ModelInstallerSettings.migratedDownloadURL("https://mirror.example.org/depthpro2.zip") == "https://mirror.example.org/depthpro2.zip")
+        #expect(ModelInstallerSettings.migratedDownloadURL("  https://mirror.example.org/archive.zip  ") == "https://mirror.example.org/archive.zip")
+        #expect(ModelInstallerSettings(downloadURLString: "", sha256Hex: "") == .default)
+    }
+}

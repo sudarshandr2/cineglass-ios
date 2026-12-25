@@ -16,6 +16,8 @@ final class CapturePipeline {
     private(set) var rawPixelFormatType: OSType = 0
     private(set) var isDepthEnabled = false
     private(set) var processedCodec: AVVideoCodecType = .jpeg
+    /// Last rotation angle applied to the photo output connection (Portrait `90` by default).
+    private(set) var videoRotationAngle: CGFloat = 90
     private var inFlightDelegates: [Int64: PhotoCaptureDelegate] = [:]
 
     var hasRawSupport: Bool { rawMode != .none }
@@ -53,13 +55,40 @@ final class CapturePipeline {
         } else {
             isDepthEnabled = false
         }
+
+        updateVideoRotationAngle(videoRotationAngle)
     }
 
+    // MARK: - Orientation
+
+    /// Applies the interface rotation to the photo output connection so saved DNG / HEIF photos
+    /// are always upright in Portrait, Landscape Left, and Landscape Right (EXIF + pixel rotation
+    /// are handled by AVFoundation; no buffers are rotated on the preview stream).
+    @discardableResult
+    func updateVideoRotationAngle(_ angle: CGFloat) -> CGFloat {
+        let normalized = CameraVideoRotation.normalizedAngle(angle)
+        videoRotationAngle = normalized
+        guard let connection = photoOutput.connection(with: .video) else { return normalized }
+        guard connection.isVideoRotationAngleSupported(normalized) else { return normalized }
+        if connection.videoRotationAngle != normalized {
+            connection.videoRotationAngle = normalized
+        }
+        return normalized
+    }
+
+    // MARK: - Settings
+
     /// Builds fresh single-use photo settings for the next capture.
-    func makeSettings() -> AVCapturePhotoSettings {
+    ///
+    /// - Parameters:
+    ///   - rawEnabled: user preference from the viewfinder's `RAW` badge; when `false` (or when the
+    ///     device has no RAW support) a processed HEIF/JPEG is captured alone.
+    ///   - flashMode: hardware flash preference (`off` / `auto` / `on`), applied only when the
+    ///     photo output explicitly supports it.
+    func makeSettings(rawEnabled: Bool = true, flashMode: CameraFlashMode = .off) -> AVCapturePhotoSettings {
         let processedFormat: [String: Any] = [AVVideoCodecKey: processedCodec]
         let settings: AVCapturePhotoSettings
-        if rawMode != .none, rawPixelFormatType != 0 {
+        if rawEnabled, rawMode != .none, rawPixelFormatType != 0 {
             settings = AVCapturePhotoSettings(rawPixelFormatType: rawPixelFormatType, processedFormat: processedFormat)
         } else {
             settings = AVCapturePhotoSettings(format: processedFormat)
@@ -69,7 +98,20 @@ final class CapturePipeline {
             settings.embedsDepthDataInPhoto = true
             settings.isDepthDataFiltered = true
         }
+        let avFlashMode = Self.avFlashMode(for: flashMode)
+        if photoOutput.supportedFlashModes.contains(avFlashMode) {
+            settings.flashMode = avFlashMode
+        }
+        updateVideoRotationAngle(videoRotationAngle)
         return settings
+    }
+
+    private static func avFlashMode(for mode: CameraFlashMode) -> AVCaptureDevice.FlashMode {
+        switch mode {
+        case .off: .off
+        case .auto: .auto
+        case .on: .on
+        }
     }
 
     /// Starts a capture and retains its one-shot delegate until the continuation resumes.

@@ -6,9 +6,10 @@ import UIKit
 
 /// MainActor coordinator for the CineGlass viewfinder.
 ///
-/// Owns the lens roster, Auto / Manual control state, viewfinder UI state (popover, frame guide,
-/// focus reticle, auto-zoom toast, film stock), telemetry, and last capture summary, and bridges
-/// UI intent to the non-`MainActor` `CameraActor`.
+/// Owns the lens roster, Auto / Manual control state, viewfinder UI state (floating glass panel,
+/// frame guide, focus reticle, auto-zoom toast, film stock, flash, RAW, pipeline mode, Film Lab
+/// look), live histogram bins, telemetry, and last capture summary, and bridges UI intent to the
+/// non-`MainActor` `CameraActor`.
 @MainActor
 @Observable
 final class AppState {
@@ -41,19 +42,33 @@ final class AppState {
     /// Transient non-blocking PhotoKit notice (e.g. add-only Photos permission denied).
     var photoSaveNotice: String?
 
-    // MARK: Stage 2 viewfinder UI state
+    // MARK: Stage 8 viewfinder state
 
-    /// Non-`nil` while a `ManualScrubberPopover` is open above the thumb deck.
-    var activePopover: ActiveParameterPopover?
+    /// Floating glass panel / precision ruler currently presented above the deck (single source of truth).
+    var activePanel: ViewfinderPanel?
     var selectedFrameGuide: FrameGuideMode = .lensNative
     var showsRuleOfThirds = false
     var focusReticle: FocusReticleState?
-    /// Floating `51mm · AUTO ZOOM` pill; token-based so rapid lens switches stay cancellation-safe.
+    /// Floating `HC 80 · 51mm AUTO` pill; token-based so rapid lens switches stay cancellation-safe.
     var autoZoomToast: AutoZoomToast?
     var selectedFilmStock: FilmStockOption = .default
+    /// 64 normalized luminance bins (placeholder mountain curve on Simulator / before first frame).
+    var liveHistogramBins: [Float] = LiveHistogramMath.placeholderBins()
+    /// `AVCaptureConnection.videoRotationAngle` shared by the preview layer and photo output.
+    var videoRotationAngle: CGFloat = 90
+    /// Last resolved interface orientation.
+    var interfaceOrientation: CameraInterfaceOrientation = .portrait
+    var flashMode: CameraFlashMode = .off
+    /// User preference for RAW capture; tap the `RAW` badge to toggle RAW ↔ HEIF.
+    var isRAWEnabled = true
+    /// Capture render pipeline (`Cinema Full` / `Optical Only` / `Film Only`).
+    var pipelineMode: PipelineMode = .cinemaFull
+    /// Quick Film Lab look applied to captures (printer lights, halation, grain, fades, exposure offset).
+    var filmLab = FilmLabSettings()
 
     @ObservationIgnored private var hasStarted = false
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var histogramTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomDismissTask: Task<Void, Never>?
     @ObservationIgnored private var focusLifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var photoSaveNoticeTask: Task<Void, Never>?
@@ -105,7 +120,8 @@ final class AppState {
 
     // MARK: - Lifecycle
 
-    /// Starts the capture session immediately (fast-first-frame) and begins telemetry polling.
+    /// Starts the capture session immediately (fast-first-frame), applies the current rotation,
+    /// and begins telemetry + live histogram consumption.
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
@@ -118,6 +134,8 @@ final class AppState {
             if let liveGeometry = await camera.currentGeometry() {
                 geometry = liveGeometry
             }
+            await camera.setVideoRotationAngle(videoRotationAngle)
+            await camera.setFlashMode(flashMode)
             if let lens = selectedLens {
                 mapping = FocalLengthMapper(geometry: geometry)
                     .map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
@@ -125,16 +143,20 @@ final class AppState {
             }
             await refreshTelemetry()
             startTelemetryPolling()
+            startLiveHistogram()
         } catch {
             isCameraAvailable = false
             cameraError = (error as? CameraError) ?? .cameraUnavailable
             telemetry = simulatedTelemetry()
+            liveHistogramBins = LiveHistogramMath.placeholderBins()
         }
     }
 
     func stop() async {
         telemetryTask?.cancel()
         telemetryTask = nil
+        histogramTask?.cancel()
+        histogramTask = nil
         autoZoomDismissTask?.cancel()
         focusLifecycleTask?.cancel()
         photoSaveNoticeTask?.cancel()
@@ -143,11 +165,59 @@ final class AppState {
         await camera.stop()
         isCameraAvailable = false
         telemetry = simulatedTelemetry()
+        liveHistogramBins = LiveHistogramMath.placeholderBins()
+    }
+
+    // MARK: - Orientation, flash, RAW, pipeline
+
+    /// Resolves the interface orientation (falling back to the preview aspect ratio) and
+    /// propagates the matching `videoRotationAngle` to the photo output on `CameraActor`.
+    func updateInterfaceOrientation(_ orientation: CameraInterfaceOrientation, previewSize: CGSize) {
+        let resolved = CameraVideoRotation.resolvedOrientation(for: previewSize, reported: orientation)
+        let angle = CameraVideoRotation.rotationAngle(for: resolved)
+        interfaceOrientation = resolved
+        guard angle != videoRotationAngle else { return }
+        videoRotationAngle = angle
+        Task { [camera, angle] in
+            await camera.setVideoRotationAngle(angle)
+        }
+    }
+
+    /// Cycles the hardware flash `off → auto → on → off`.
+    func cycleFlashMode() {
+        flashMode = flashMode.next
+        haptics.play(.manualTick)
+        let mode = flashMode
+        Task { [camera, mode] in
+            await camera.setFlashMode(mode)
+        }
+    }
+
+    /// Toggles RAW capture (ProRAW / Bayer DNG + companion HEIF) versus HEIF/JPEG only.
+    func toggleRAW() {
+        isRAWEnabled.toggle()
+        haptics.play(.manualTick)
+    }
+
+    func setPipelineMode(_ mode: PipelineMode) {
+        guard pipelineMode != mode else { return }
+        pipelineMode = mode
+        haptics.play(.manualTick)
     }
 
     // MARK: - Derived display state
 
-    var hasManualOverrides: Bool { controlState.hasManualOverrides }
+    /// `true` when any lens/exposure/WB/focus/EV override is active (drives the amber Grid/Reset button).
+    var hasManualOverrides: Bool {
+        controlState.hasManualOverrides
+            || controlState.focusMode == .manual
+            || abs(controlState.exposureBiasEV) > 1e-6
+    }
+
+    /// `true` when the RAW badge should glow amber (RAW preference on and hardware RAW available).
+    var isRAWActive: Bool {
+        isRAWEnabled && telemetry.rawAvailable
+    }
 
     /// Shutter shown in the HUD: manual value when locked, otherwise live hardware AE.
     var displayedShutterSeconds: Double {
@@ -174,6 +244,16 @@ final class AppState {
         FilmStockLoader.profile(for: selectedFilmStock, in: filmStocks) ?? filmStocks.first
     }
 
+    /// Lenses ordered by ascending 35mm-equivalent focal length (28, 31, 43, 51, 85, 93).
+    var focalOrderedLenses: [LensProfile] {
+        lenses.sorted { lhs, rhs in
+            if lhs.equivalentFocalLength35mm != rhs.equivalentFocalLength35mm {
+                return lhs.equivalentFocalLength35mm < rhs.equivalentFocalLength35mm
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
     // MARK: - Lens & focal length
 
     func selectLens(_ lens: LensProfile) {
@@ -184,9 +264,15 @@ final class AppState {
         controlState.isFocalLengthManual = false
         controlState.targetFocalLength35mm = lens.equivalentFocalLength35mm
         mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
-        activePopover = nil
+        if activePanel != .lensAperture, activePanel != .optics {
+            activePanel = nil
+        }
         captureError = nil
-        showAutoZoomToast(focalLength35mm: lens.equivalentFocalLength35mm)
+        haptics.play(.lensDetent)
+        showAutoZoomToast(
+            focalLength35mm: lens.equivalentFocalLength35mm,
+            lensName: lens.dialName
+        )
 
         lensSwitchGeneration += 1
         let generation = lensSwitchGeneration
@@ -204,6 +290,16 @@ final class AppState {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
             }
+        }
+    }
+
+    /// Taps one of the six focal stops: a different lens auto-zooms hardware + loads its optical
+    /// profile; tapping the already-active glowing stop opens the Lens & Aperture sheet.
+    func tapFocalStop(_ lens: LensProfile) {
+        if lens.id == selectedLens?.id {
+            togglePanel(.lensAperture)
+        } else {
+            selectLens(lens)
         }
     }
 
@@ -281,6 +377,13 @@ final class AppState {
         }
     }
 
+    func resetApertureToAuto() {
+        controlState.resetApertureToAuto(for: selectedLens)
+        let value = controlState.aperture
+        haptics.play(.resetAuto)
+        syncApertureToCamera(value)
+    }
+
     func setManualShutterSeconds(_ seconds: Double) {
         let clamped = controlState.setManualShutterSeconds(seconds)
         applyManualExposure(shutterSeconds: clamped, iso: controlState.iso)
@@ -307,19 +410,119 @@ final class AppState {
         }
     }
 
-    // MARK: - Thumb-deck popover & precision scrubber
+    // MARK: - Exposure compensation (EV)
 
-    func togglePopover(_ parameter: ActiveParameterPopover) {
-        if activePopover == parameter {
-            activePopover = nil
+    /// Sets Auto-exposure compensation (`-3 ... +3 EV`).
+    func setExposureBias(_ ev: Double) {
+        let applied = controlState.setExposureBias(ev)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.setExposureBias(applied)
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    func resetExposureBias() {
+        setExposureBias(0)
+        haptics.play(.resetAuto)
+    }
+
+    // MARK: - Focus mode (AF / MF)
+
+    /// Toggles Autofocus ↔ Manual focus. Entering MF opens the focus-distance precision ruler.
+    func toggleFocusMode() {
+        if controlState.focusMode == .auto {
+            let position = controlState.focusLensPosition ?? 0.5
+            activePanel = .manualFocus
+            haptics.play(.manualTick)
+            setManualFocus(lensPosition: position)
         } else {
-            activePopover = parameter
+            resetFocusToAuto()
+        }
+    }
+
+    func setManualFocus(lensPosition: Float) {
+        let clamped = min(max(lensPosition, 0), 1)
+        controlState.focusMode = .manual
+        controlState.focusLensPosition = clamped
+        controlState.focusDistanceMeters = ManualExposureController.approximateFocusDistanceMeters(lensPosition: clamped)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.setManualFocus(lensPosition: clamped)
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    func resetFocusToAuto() {
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
+        if activePanel == .manualFocus {
+            activePanel = nil
+        }
+        haptics.play(.resetAuto)
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            return
+        }
+        Task {
+            do {
+                telemetry = try await camera.resetAutoFocus()
+                cameraError = nil
+            } catch {
+                handle(error)
+            }
+        }
+    }
+
+    // MARK: - Floating glass panels & precision rulers
+
+    /// Legacy scrubber accessor (Stage 2 tests / callers): the open `ActiveParameterPopover`, if any.
+    var activePopover: ActiveParameterPopover? {
+        if case .scrubber(let parameter) = activePanel { return parameter }
+        return nil
+    }
+
+    var isAnyPanelPresented: Bool { activePanel != nil }
+
+    func togglePanel(_ panel: ViewfinderPanel) {
+        if activePanel == panel {
+            activePanel = nil
+        } else {
+            activePanel = panel
             haptics.play(.manualTick)
         }
     }
 
+    func openPanel(_ panel: ViewfinderPanel) {
+        activePanel = panel
+        haptics.play(.manualTick)
+    }
+
+    func dismissPanel() {
+        activePanel = nil
+    }
+
+    func togglePopover(_ parameter: ActiveParameterPopover) {
+        togglePanel(.scrubber(parameter))
+    }
+
     func dismissPopover() {
-        activePopover = nil
+        activePanel = nil
     }
 
     func scale(for parameter: ActiveParameterPopover) -> ParameterScale {
@@ -380,8 +583,7 @@ final class AppState {
         switch parameter {
         case .aperture:
             controlState.resetApertureToAuto(for: selectedLens)
-            let value = controlState.aperture
-            syncApertureToCamera(value)
+            syncApertureToCamera(controlState.aperture)
         case .focal:
             resetAutoFocal()
         case .shutter, .iso:
@@ -396,11 +598,168 @@ final class AppState {
         haptics.play(.resetAuto)
     }
 
-    /// Resets every manual override (focal, aperture, exposure, white balance, focus) to Auto.
+    // MARK: Unified scrubber API (parameter rulers + EV + manual focus)
+
+    func scale(for panel: ViewfinderPanel) -> ParameterScale {
+        switch panel {
+        case .scrubber(let parameter): scale(for: parameter)
+        case .exposureBias: .exposureBias
+        case .manualFocus: .manualFocus
+        case .filmStockPicker, .lensAperture, .optics, .filmLab: .focal
+        }
+    }
+
+    func currentStepIndex(for panel: ViewfinderPanel) -> Int {
+        switch panel {
+        case .scrubber(let parameter):
+            currentStepIndex(for: parameter)
+        case .exposureBias:
+            ParameterScale.exposureBias.index(nearestTo: controlState.exposureBiasEV)
+        case .manualFocus:
+            ParameterScale.manualFocus.index(nearestTo: Double(controlState.focusLensPosition ?? 0.5))
+        case .filmStockPicker:
+            selectedFilmStock.rosterIndex
+        case .lensAperture, .optics, .filmLab:
+            ParameterScale.aperture(for: selectedLens).index(nearestTo: controlState.aperture)
+        }
+    }
+
+    func applyStep(_ stepIndex: Int, for panel: ViewfinderPanel) {
+        switch panel {
+        case .scrubber(let parameter):
+            applyStep(stepIndex, for: parameter)
+        case .exposureBias:
+            let activeScale = ParameterScale.exposureBias
+            let index = activeScale.clampedIndex(stepIndex)
+            guard activeScale.values.indices.contains(index) else { return }
+            let previous = currentStepIndex(for: panel)
+            setExposureBias(activeScale.values[index])
+            if currentStepIndex(for: panel) != previous {
+                haptics.play(.manualTick)
+            }
+        case .manualFocus:
+            let activeScale = ParameterScale.manualFocus
+            let index = activeScale.clampedIndex(stepIndex)
+            guard activeScale.values.indices.contains(index) else { return }
+            if currentStepIndex(for: panel) != index {
+                setManualFocus(lensPosition: Float(activeScale.values[index]))
+                haptics.play(.manualTick)
+            }
+        case .filmStockPicker:
+            let options = FilmStockOption.allCases
+            let index = min(max(stepIndex, 0), options.count - 1)
+            if options.indices.contains(index), options[index] != selectedFilmStock {
+                selectFilmStock(options[index])
+            }
+        case .lensAperture:
+            let activeScale = ParameterScale.aperture(for: selectedLens)
+            let index = activeScale.clampedIndex(stepIndex)
+            guard activeScale.values.indices.contains(index) else { return }
+            let previous = currentStepIndex(for: .optics)
+            setManualAperture(activeScale.values[index])
+            if currentStepIndex(for: .optics) != previous {
+                haptics.play(.manualTick)
+            }
+        case .optics, .filmLab:
+            break
+        }
+    }
+
+    func resetPanel(_ panel: ViewfinderPanel) {
+        switch panel {
+        case .scrubber(let parameter):
+            resetParameterToAuto(parameter)
+        case .exposureBias:
+            resetExposureBias()
+        case .manualFocus:
+            resetFocusToAuto()
+        case .lensAperture:
+            resetApertureToAuto()
+            resetAutoFocal()
+        case .filmStockPicker:
+            selectFilmStock(.default)
+        case .optics, .filmLab:
+            break
+        }
+    }
+
+    func isPanelManual(_ panel: ViewfinderPanel) -> Bool {
+        switch panel {
+        case .scrubber(let parameter):
+            isParameterManual(parameter)
+        case .exposureBias:
+            abs(controlState.exposureBiasEV) > 1e-6
+        case .manualFocus:
+            controlState.focusMode == .manual
+        case .lensAperture:
+            controlState.isApertureManual || controlState.isFocalLengthManual
+        case .filmStockPicker:
+            selectedFilmStock != .default
+        case .optics, .filmLab:
+            false
+        }
+    }
+
+    func readout(for panel: ViewfinderPanel) -> String {
+        switch panel {
+        case .scrubber(let parameter):
+            switch parameter {
+            case .aperture: ParameterScale.formatAperture(controlState.aperture)
+            case .focal: ParameterScale.formatFocal(controlState.targetFocalLength35mm)
+            case .shutter: ParameterScale.formatShutter(seconds: displayedShutterSeconds)
+            case .iso: "ISO " + ParameterScale.formatISO(displayedISO)
+            case .whiteBalance: ParameterScale.formatKelvin(controlState.whiteBalanceKelvin)
+            case .filmStock: selectedFilmStock.shortName
+            }
+        case .exposureBias:
+            ParameterScale.formatExposureBias(controlState.exposureBiasEV) + " EV"
+        case .manualFocus:
+            controlState.focusDistanceMeters.map { meters -> String in
+                if meters >= 10 {
+                    return meters.formatted(.number.precision(.fractionLength(0)).grouping(.never)) + " m"
+                }
+                return meters.formatted(.number.precision(.fractionLength(1)).grouping(.never)) + " m"
+            } ?? "∞"
+        case .filmStockPicker:
+            selectedFilmStock.shortName
+        case .lensAperture, .optics, .filmLab:
+            ParameterScale.formatAperture(controlState.aperture)
+        }
+    }
+
+    func panelStatusText(for panel: ViewfinderPanel) -> String {
+        switch panel {
+        case .manualFocus:
+            controlState.focusMode == .manual ? "MANUAL" : "AUTO"
+        case .scrubber(.filmStock), .filmStockPicker:
+            "STOCK"
+        case .exposureBias:
+            abs(controlState.exposureBiasEV) > 1e-6 ? "MANUAL" : "ZERO"
+        default:
+            isPanelManual(panel) ? "MANUAL" : "AUTO"
+        }
+    }
+
+    func panelScrubberHint(for panel: ViewfinderPanel) -> String {
+        switch panel {
+        case .manualFocus:
+            "Swipe left or right to rack focus. Reset to Auto returns to continuous autofocus."
+        case .exposureBias:
+            "Swipe left or right to compensate exposure. Reset to Auto returns to zero EV."
+        case .scrubber(.filmStock):
+            "Swipe left or right to change film stock."
+        default:
+            isPanelManual(panel)
+                ? "Swipe left or right to adjust. Reset to Auto returns to lens auto."
+                : "Swipe left or right to override automatically."
+        }
+    }
+
+    /// Resets every manual override (focal, aperture, exposure, white balance, focus, EV) to Auto.
     func resetAllToAuto() {
         guard let lens = selectedLens else { return }
         controlState.resetAllToAuto(for: lens)
-        activePopover = nil
+        activePanel = nil
         mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: lens.equivalentFocalLength35mm)
 
         lensSwitchGeneration += 1
@@ -415,6 +774,7 @@ final class AppState {
                 _ = try await camera.selectLens(lens, autoZoom: true)
                 _ = try? await camera.resetAutoExposure()
                 _ = try? await camera.resetAutoWhiteBalance()
+                _ = try? await camera.resetAutoFocus()
                 let snapshot = await camera.telemetrySnapshot()
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = snapshot
@@ -426,11 +786,88 @@ final class AppState {
         }
     }
 
-    // MARK: - Film stock, frame guides & grid
+    // MARK: - Film stock, film lab, frame guides & grid
+
+    func selectFilmStock(_ option: FilmStockOption) {
+        let didChange = selectedFilmStock != option
+        selectedFilmStock = option
+        if activePanel == .filmStockPicker {
+            activePanel = nil
+        }
+        if didChange {
+            haptics.play(.manualTick)
+        }
+    }
 
     func cycleFilmStock() {
         selectedFilmStock = selectedFilmStock.next
         haptics.play(.manualTick)
+    }
+
+    /// Quick Film Lab look helpers (bound by `FilmLabPopover`).
+    var printerLightsAreManual: Bool {
+        get { filmLab.printerLights != nil }
+        set { filmLab.printerLights = newValue ? (filmLab.printerLights ?? FilmLabSettings.neutralPrinterLights) : nil }
+    }
+
+    var printerLightRed: Double {
+        get { filmLab.printerLights?.x ?? FilmLabSettings.neutralPrinterLights.x }
+        set { updatePrinterLights(red: newValue) }
+    }
+
+    var printerLightGreen: Double {
+        get { filmLab.printerLights?.y ?? FilmLabSettings.neutralPrinterLights.y }
+        set { updatePrinterLights(green: newValue) }
+    }
+
+    var printerLightBlue: Double {
+        get { filmLab.printerLights?.z ?? FilmLabSettings.neutralPrinterLights.z }
+        set { updatePrinterLights(blue: newValue) }
+    }
+
+    var halationScale: Double {
+        get { filmLab.halationScale }
+        set {
+            let clamped = min(max(newValue.isFinite ? newValue : 1, FilmLabSettings.effectScaleRange.lowerBound), FilmLabSettings.effectScaleRange.upperBound)
+            filmLab.halationScale = clamped
+        }
+    }
+
+    var grainScale: Double {
+        get { filmLab.grainScale }
+        set {
+            let clamped = min(max(newValue.isFinite ? newValue : 1, FilmLabSettings.effectScaleRange.lowerBound), FilmLabSettings.effectScaleRange.upperBound)
+            filmLab.grainScale = clamped
+        }
+    }
+
+    var grainEnabled: Bool {
+        get { filmLab.grainEnabled }
+        set { filmLab.grainEnabled = newValue }
+    }
+
+    func resetPrinterLights() {
+        filmLab.printerLights = FilmLabSettings.neutralPrinterLights
+        haptics.play(.resetAuto)
+    }
+
+    func resetFilmLab() {
+        filmLab.resetToAutomatic()
+        haptics.play(.resetAuto)
+    }
+
+    private func updatePrinterLights(red: Double? = nil, green: Double? = nil, blue: Double? = nil) {
+        let current = filmLab.printerLights ?? FilmLabSettings.neutralPrinterLights
+        let range = FilmLabSettings.printerLightRange
+        func clamp(_ value: Double, fallback: Double) -> Double {
+            let finite = value.isFinite ? value : fallback
+            return min(max(finite, range.lowerBound), range.upperBound)
+        }
+        filmLab.printerLights = SIMD3<Double>(
+            clamp(red ?? current.x, fallback: current.x),
+            clamp(green ?? current.y, fallback: current.y),
+            clamp(blue ?? current.z, fallback: current.z)
+        )
     }
 
     func selectFrameGuide(_ mode: FrameGuideMode) {
@@ -439,9 +876,28 @@ final class AppState {
         haptics.play(.manualTick)
     }
 
+    /// Cycles the aspect frame guide `Native → 4:3 → 3:2 → 1.85:1 → 2.39:1 → Native`.
+    func cycleFrameGuide() {
+        let modes = FrameGuideMode.allCases
+        guard let index = modes.firstIndex(of: selectedFrameGuide) else {
+            selectFrameGuide(.lensNative)
+            return
+        }
+        selectFrameGuide(modes[(index + 1) % modes.count])
+    }
+
     func toggleRuleOfThirds() {
         showsRuleOfThirds.toggle()
         haptics.play(.manualTick)
+    }
+
+    /// Compact aspect caption (resolved lens-native ratio or explicit guide).
+    var resolvedFrameGuideCaption: String {
+        if let explicit = selectedFrameGuide.aspectRatio {
+            return selectedFrameGuide.shortLabel
+        }
+        let guide = selectedLens?.aspectRatioGuide ?? "3:2"
+        return guide.replacingOccurrences(of: ":1", with: "")
     }
 
     // MARK: - Focus & capture
@@ -449,6 +905,9 @@ final class AppState {
     /// Stage 1 tap-to-focus entry point (normalized device point only).
     func focus(at devicePoint: CGPoint) {
         guard isCameraAvailable else { return }
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
         Task {
             do {
                 telemetry = try await camera.setFocusPoint(devicePoint)
@@ -463,6 +922,12 @@ final class AppState {
     /// animated reticle at `viewPoint` (full-screen viewfinder coordinates).
     func focus(at devicePoint: CGPoint, viewPoint: CGPoint) {
         let normalized = ManualExposureController.clampedDevicePoint(devicePoint)
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
+        if activePanel == .manualFocus {
+            activePanel = nil
+        }
         presentFocusReticle(normalizedDevicePoint: normalized, viewPoint: viewPoint)
         guard isCameraAvailable else { return }
         Task {
@@ -477,7 +942,7 @@ final class AppState {
 
     func capture() {
         guard !isCapturing else { return }
-        activePopover = nil
+        activePanel = nil
         captureError = nil
         photoSaveNotice = nil
         photoSaveNoticeTask?.cancel()
@@ -493,9 +958,13 @@ final class AppState {
         Task {
             defer { isCapturing = false }
             do {
-                let payload = try await camera.capturePhoto(state: controlState)
+                let payload = try await camera.capturePhoto(state: controlState, rawEnabled: isRAWEnabled)
                 cameraError = nil
-                await renderAndSaveMaster(payload: payload)
+                if pipelineMode == .filmOnly {
+                    await renderAndSaveFilmV2(payload: payload)
+                } else {
+                    await renderAndSaveMaster(payload: payload)
+                }
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
@@ -503,15 +972,16 @@ final class AppState {
         }
     }
 
-    /// Manual Film Lab state derived from active viewfinder overrides: locked manual WB feeds the
-    /// scene illuminant into CAT16; locked manual shutter/ISO is already baked into the RAW, so the
-    /// virtual negative exposure is held at 0 EV instead of applying automatic key compensation.
+    /// Quick Film Lab look + viewfinder overrides composed into one `LabTimingOverrides`:
+    /// locked manual WB feeds the scene illuminant into CAT16; locked manual shutter/ISO is already
+    /// baked into the RAW, so the virtual negative exposure is held at 0 EV unless the user set an
+    /// explicit Film Lab negative exposure offset.
     private func filmTimingOverrides() -> LabTimingOverrides {
-        var overrides = LabTimingOverrides()
+        var overrides = filmLab.toOverrides()
         if controlState.whiteBalanceMode == .manual {
             overrides.sceneIlluminantKelvinOverride = Float(controlState.whiteBalanceKelvin)
         }
-        if controlState.isExposureManual {
+        if controlState.isExposureManual, filmLab.negativeExposureEV == nil {
             overrides.negativeExposureEV = 0
         }
         return overrides
@@ -532,7 +1002,7 @@ final class AppState {
             return
         }
         let request = RenderRequest(
-            mode: .cinemaFull,
+            mode: pipelineMode,
             stock: stock,
             lens: lens,
             aperture: controlState.aperture,
@@ -595,7 +1065,7 @@ final class AppState {
                 focusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
                 filmStockId: stock.id,
                 labTimingOverrides: filmTimingOverrides(),
-                pipelineMode: .cinemaFull
+                pipelineMode: pipelineMode
             )
             lastCaptureSessionId = record.id
         } catch {
@@ -667,7 +1137,7 @@ final class AppState {
         haptics.play(.shutterPress)
     }
 
-    // MARK: - Telemetry
+    // MARK: - Telemetry & live histogram
 
     func refreshTelemetry() async {
         guard isCameraAvailable else {
@@ -711,7 +1181,7 @@ final class AppState {
             guard !Task.isCancelled, let self, self.focusReticle?.token == token else { return }
             self.focusReticle?.isLocked = true
             self.announceFocusLockIfNeeded(for: token)
-            try? await Task.sleep(for: .milliseconds(2200))
+            try? await Task.sleep(for: .milliseconds(1700))
             guard !Task.isCancelled, self.focusReticle?.token == token else { return }
             self.focusReticle = nil
         }
@@ -733,10 +1203,10 @@ final class AppState {
         )
     }
 
-    private func showAutoZoomToast(focalLength35mm: Double) {
+    private func showAutoZoomToast(focalLength35mm: Double, lensName: String? = nil) {
         autoZoomToken += 1
         let token = autoZoomToken
-        autoZoomToast = AutoZoomToast(token: token, focalLength35mm: focalLength35mm)
+        autoZoomToast = AutoZoomToast(token: token, focalLength35mm: focalLength35mm, lensName: lensName)
         autoZoomDismissTask?.cancel()
         autoZoomDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1400))
@@ -808,6 +1278,18 @@ final class AppState {
                 try? await Task.sleep(for: .milliseconds(400))
                 guard !Task.isCancelled else { return }
                 await self?.refreshTelemetry()
+            }
+        }
+    }
+
+    /// Consumes the actor's ~6 fps 64-bin luminance stream; updates stop cleanly on `stop()`.
+    private func startLiveHistogram() {
+        histogramTask?.cancel()
+        let stream = camera.liveHistogramStream()
+        histogramTask = Task { [weak self] in
+            for await bins in stream {
+                guard !Task.isCancelled else { return }
+                self?.liveHistogramBins = bins
             }
         }
     }

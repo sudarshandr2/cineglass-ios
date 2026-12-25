@@ -1,20 +1,23 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
-/// Stage 7 Model Installer sheet for Apple's `apple/DepthPro2-coreml` package
+/// Stage 8 Model Installer sheet for Apple's `apple/DepthPro2-coreml` package
 /// (`depthpro2-s_w4.mlpackage`, 51 MB, research license `apple-amlr`).
 ///
-/// Shows the live `ModelAssetState` (`Not Installed · Using AVDepthData Fallback` /
-/// `Downloading %` / `Verifying SHA-256` / `Compiling CoreML` / `Depth Pro 2 Ready`), lets the
-/// user edit the archive URL and optional SHA-256 digest, download + verify + compile, import a
-/// `.zip` / `.mlpackage` from Files (AirDrop / iCloud Drive / On My iPhone), or remove the model
-/// to reclaim storage.
+/// Obsidian canvas + floating refractive Liquid Glass cards:
+/// * **Primary 1-tap CTA** — “Download Depth Pro 2 (51 MB · Apple CoreML)” installs straight from
+///   the public Hugging Face Hub tree listing (no archive mirror, zero HTTP 404s).
+/// * **Secondary glass options** tucked underneath — Import from Files (`.zip` / `.mlpackage` /
+///   `.mlmodelc`) and an expandable Custom Mirror URL + optional SHA-256.
+/// * Live `ModelAssetState` status card with amber byte progress, error banners, storage removal,
+///   and the license footnote.
 struct ModelDownloadSheet: View {
     @Bindable var installer: ModelInstallerModel
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var showsFileImporter = false
     @State private var showsRemoveConfirmation = false
+    @State private var showsCustomMirror = false
     @State private var importErrorMessage: String?
 
     /// `.zip` archives plus CoreML package / folder types for direct `.mlpackage` / `.mlmodelc` import.
@@ -30,36 +33,32 @@ struct ModelDownloadSheet: View {
     }()
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            ThemeTokens.obsidian.ignoresSafeArea()
+
             ScrollView {
-                VStack(alignment: .leading, spacing: ThemeTokens.Spacing.lg) {
+                VStack(alignment: .leading, spacing: 14) {
+                    header
                     statusCard
                     messageBanners
-                    downloadCard
-                    filesCard
-                    removeCard
+                    primaryDownloadButton
+                    secondaryOptionsCard
+                    storageCard
                     licenseFootnote
                 }
-                .padding(ThemeTokens.Spacing.lg)
+                .padding(.horizontal, ThemeTokens.Spacing.lg)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
             }
             .scrollIndicators(.hidden)
-            .background(ThemeTokens.obsidian.ignoresSafeArea())
-            .navigationTitle("Depth Pro 2 Model")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel("Close model installer")
-                }
-            }
         }
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .task {
             await installer.start()
+            if !trimmedURL.isEmpty {
+                showsCustomMirror = true
+            }
         }
         .onChange(of: installer.downloadURLString) { _, _ in
             installer.markFieldsEdited()
@@ -90,44 +89,117 @@ struct ModelDownloadSheet: View {
         }
     }
 
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("DEPTH PRO 2")
+                    .font(ThemeTokens.monoDigits(.caption, weight: .bold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                Text("Model Installer")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Spacer(minLength: 4)
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
+                    .cineGlassPill(tone: .canvas)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Close model installer")
+        }
+    }
+
     // MARK: - Status
 
     private var statusCard: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            HStack(alignment: .center, spacing: ThemeTokens.Spacing.sm) {
-                Image(systemName: statusSymbol)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(statusTint)
-                    .frame(width: 32, height: 32)
-                    .accessibilityHidden(true)
-                Text(installer.statusTitle)
-                    .font(.headline)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(statusTint.opacity(0.16))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: statusSymbol)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(statusTint)
+                }
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(installer.statusTitle)
+                        .font(.headline)
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(statusCaption)
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if let fraction = installer.progressFraction {
-                ProgressView(value: fraction)
-                    .tint(ThemeTokens.tungstenAmber)
-                    .accessibilityLabel("Model install progress")
-                    .accessibilityValue("\(Int((fraction * 100).rounded())) percent")
+                progressBar(fraction: fraction)
             }
             Text(installer.statusDetail)
                 .font(.footnote)
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
                 .fixedSize(horizontal: false, vertical: true)
+            metaChips
         }
         .padding(ThemeTokens.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ThemeTokens.obsidianElevated,
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(statusTint.opacity(0.35), lineWidth: 1)
-        }
+        .cineGlassCard(cornerRadius: 24, tone: .canvas, isActive: installer.isReady)
         .accessibilityElement(children: .combine)
+    }
+
+    private func progressBar(fraction: Double) -> some View {
+        let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [ThemeTokens.tungstenAmber.opacity(0.85), ThemeTokens.tungstenAmber],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(proxy.size.width * clamped, 6))
+                    .shadow(color: ThemeTokens.tungstenAmber.opacity(0.45), radius: 5)
+            }
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+
+    private var metaChips: some View {
+        HStack(spacing: 6) {
+            metaChip("51 MB")
+            metaChip("Apple CoreML")
+            metaChip("res_854x480")
+        }
+    }
+
+    private func metaChip(_ text: String) -> some View {
+        Text(text)
+            .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.92))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.08), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            }
     }
 
     @ViewBuilder
@@ -142,150 +214,297 @@ struct ModelDownloadSheet: View {
         }
     }
 
-    // MARK: - URL download
+    // MARK: - Primary 1-tap Hugging Face install
 
-    private var downloadCard: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("DOWNLOAD FROM URL")
-            Text("Point CineGlass at a depthpro2-s_w4.mlpackage.zip archive (GitHub Release asset or your own mirror). The archive is unzipped and compiled on device with MLModel.compileModel.")
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
-            fieldLabel("Archive URL (.zip)")
-            TextField("https://…/depthpro2-s_w4.mlpackage.zip", text: $installer.downloadURLString)
-                .font(ThemeTokens.monoDigits(.footnote, weight: .regular))
-                .foregroundStyle(ThemeTokens.opticalWhite)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .textContentType(.URL)
-                .submitLabel(.done)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 46)
-                .background(
-                    ThemeTokens.obsidianElevated,
-                    in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                        .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+    private var primaryDownloadButton: some View {
+        Button {
+            Task { await installer.downloadFromHuggingFace() }
+        } label: {
+            HStack(spacing: 9) {
+                if installer.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ThemeTokens.obsidian)
+                } else {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.body.weight(.bold))
                 }
-                .disabled(installer.isBusy)
-                .accessibilityLabel("Model archive URL")
-            fieldLabel("SHA-256 (optional)")
-            TextField("Leave empty to skip verification", text: $installer.sha256Hex)
-                .font(ThemeTokens.monoDigits(.footnote, weight: .regular))
-                .foregroundStyle(ThemeTokens.opticalWhite)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.asciiCapable)
-                .submitLabel(.done)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 46)
-                .background(
-                    ThemeTokens.obsidianElevated,
-                    in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
-                        .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(primaryButtonTitle)
+                        .font(.footnote.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.68)
+                    if !installer.isBusy {
+                        Text("1-tap · apple/DepthPro2-coreml · no mirror")
+                            .font(.caption2.weight(.medium))
+                            .opacity(0.80)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }
-                .disabled(installer.isBusy)
-                .accessibilityLabel("Expected SHA-256 digest, optional")
-            Text("64 hexadecimal characters. When set, the downloaded archive is verified before compiling and a mismatch aborts the install.")
-                .font(.caption)
-                .foregroundStyle(ThemeTokens.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
-            DarkroomActionButton(
-                title: installer.isBusy ? installer.statusTitle.uppercased() : "DOWNLOAD & INSTALL",
-                systemImage: "arrow.down.circle",
-                emphasis: .primary,
-                isEnabled: !installer.isBusy && !trimmedURL.isEmpty
-            ) {
-                Task { await installer.download() }
+                Spacer(minLength: 0)
             }
-            .padding(.top, 2)
+            .foregroundStyle(ThemeTokens.obsidian)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .background(
+                LinearGradient(
+                    colors: [
+                        ThemeTokens.tungstenAmber,
+                        Color(red: 0.92, green: 0.60, blue: 0.11)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+            }
+            .shadow(color: ThemeTokens.tungstenAmber.opacity(0.32), radius: 12, y: 5)
+            .contentShape(Capsule())
         }
-        .padding(ThemeTokens.Spacing.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ThemeTokens.obsidianElevated.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-        }
+        .buttonStyle(CineGlassPressStyle())
+        .disabled(installer.isBusy)
+        .opacity(installer.isBusy ? 0.82 : 1)
+        .accessibilityLabel(primaryButtonTitle)
+        .accessibilityHint("Downloads depthpro2-s_w4.mlpackage from Hugging Face, verifies it, and compiles it for CoreML.")
     }
 
-    // MARK: - Local Files import
+    private var primaryButtonTitle: String {
+        if installer.isBusy {
+            return installer.statusTitle.uppercased()
+        }
+        if installer.isReady {
+            return "Reinstall Depth Pro 2 (51 MB · Apple CoreML)"
+        }
+        return "Download Depth Pro 2 (51 MB · Apple CoreML)"
+    }
 
-    private var filesCard: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("IMPORT FROM FILES")
-            Text("AirDrop or save depthpro2-s_w4.mlpackage.zip (or the unzipped .mlpackage bundle) to Files / iCloud Drive / On My iPhone, then import it here. CineGlass copies, compiles, and installs it offline.")
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
-            DarkroomActionButton(
-                title: "IMPORT .ZIP / .MLPACKAGE",
-                systemImage: "folder.badge.plus",
-                emphasis: .secondary,
-                isEnabled: !installer.isBusy
-            ) {
+    // MARK: - Secondary options (Files import + custom mirror)
+
+    private var secondaryOptionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("OTHER INSTALL OPTIONS")
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .accessibilityAddTraits(.isHeader)
+
+            Button {
                 showsFileImporter = true
+            } label: {
+                optionRow(
+                    icon: "folder.badge.plus",
+                    title: "Import from Files",
+                    detail: "Offline .zip, .mlpackage, or .mlmodelc"
+                )
             }
-            .padding(.top, 2)
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(installer.isBusy)
+            .opacity(installer.isBusy ? 0.5 : 1)
+            .accessibilityLabel("Import from Files")
+            .accessibilityHint("Choose a zipped or unzipped Depth Pro 2 package to compile offline.")
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+                .accessibilityHidden(true)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showsCustomMirror.toggle()
+                }
+            } label: {
+                optionRow(
+                    icon: "link",
+                    title: "Custom Mirror URL",
+                    detail: trimmedURL.isEmpty ? "Optional .zip archive or self-hosted mirror" : trimmedURL,
+                    showsDisclosure: true
+                )
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Custom Mirror URL")
+            .accessibilityValue(showsCustomMirror ? "Expanded" : "Collapsed")
+            .accessibilityHint("Shows the optional archive URL and SHA-256 fields.")
+
+            if showsCustomMirror {
+                customMirrorFields
+                    .transition(.opacity)
+            }
         }
-        .padding(ThemeTokens.Spacing.lg)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ThemeTokens.obsidianElevated.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-        }
+        .cineGlassCard(cornerRadius: 24, tone: .canvas)
     }
 
-    // MARK: - Remove
-
-    private var removeCard: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("STORAGE")
-            Text(installer.isReady
-                ? "The compiled model lives in Application Support/Models/DepthPro2 and is used for every Darkroom depth pass."
-                : "No compiled Depth Pro 2 model is installed on this device.")
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
-            DarkroomActionButton(
-                title: "REMOVE MODEL",
-                systemImage: "trash",
-                emphasis: .destructive,
-                isEnabled: installer.isReady && !installer.isBusy
-            ) {
-                showsRemoveConfirmation = true
+    private func optionRow(
+        icon: String,
+        title: String,
+        detail: String,
+        showsDisclosure: Bool = false
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .frame(width: 30, height: 30)
+                .background(ThemeTokens.tungstenAmber.opacity(0.14), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(.top, 2)
+            Spacer(minLength: 4)
+            if showsDisclosure {
+                Image(systemName: showsCustomMirror ? "chevron.up" : "chevron.down")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
+                    .accessibilityHidden(true)
+            }
         }
-        .padding(ThemeTokens.Spacing.lg)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var customMirrorFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            fieldLabel("Archive URL (.zip)")
+            glassTextField(
+                placeholder: "https://…/depthpro2-s_w4.mlpackage.zip",
+                text: $installer.downloadURLString,
+                keyboard: .URL,
+                accessibilityLabel: "Model archive URL"
+            )
+            fieldLabel("SHA-256 (optional)")
+            glassTextField(
+                placeholder: "64 hex characters · empty skips verification",
+                text: $installer.sha256Hex,
+                keyboard: .asciiCapable,
+                accessibilityLabel: "Expected SHA-256 digest, optional"
+            )
+            Text("Used only for mirror installs. The 1-tap Hugging Face installer verifies Git LFS SHA-256 digests automatically.")
+                .font(.caption2)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.76))
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                Task { await installer.download() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.footnote.weight(.semibold))
+                    Text("DOWNLOAD FROM MIRROR")
+                        .font(ThemeTokens.monoDigits(.caption, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .foregroundStyle(canUseMirror ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.5))
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(
+                    Capsule().fill(ThemeTokens.tungstenAmber.opacity(canUseMirror ? 0.14 : 0.05))
+                )
+                .overlay {
+                    Capsule().strokeBorder(
+                        ThemeTokens.tungstenAmber.opacity(canUseMirror ? 0.80 : 0.22),
+                        lineWidth: 1
+                    )
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(!canUseMirror)
+            .accessibilityLabel("Download and install from custom mirror")
+        }
+        .padding(.top, 2)
+    }
+
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+    }
+
+    private func glassTextField(
+        placeholder: String,
+        text: Binding<String>,
+        keyboard: UIKeyboardType,
+        accessibilityLabel: String
+    ) -> some View {
+        TextField(placeholder, text: text)
+            .font(ThemeTokens.monoDigits(.footnote, weight: .regular))
+            .foregroundStyle(ThemeTokens.opticalWhite)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(keyboard)
+            .textContentType(keyboard == .URL ? .URL : nil)
+            .submitLabel(.done)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 46)
+            .background(
+                Color.black.opacity(0.42),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            }
+            .disabled(installer.isBusy)
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    // MARK: - Storage
+
+    private var storageCard: some View {
+        let canRemove = installer.isReady && !installer.isBusy
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("STORAGE")
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .accessibilityAddTraits(.isHeader)
+            Text(installer.isReady
+                ? "The compiled model lives in Application Support/Models/DepthPro2 and powers every Darkroom depth pass."
+                : "No compiled Depth Pro 2 model is installed. CineGlass keeps working with AVDepthData or the smooth metric-plane fallback.")
+                .font(.footnote)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                showsRemoveConfirmation = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trash")
+                        .font(.footnote.weight(.semibold))
+                    Text("Remove Model")
+                        .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
+                }
+                .foregroundStyle(canRemove ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.5))
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(ThemeTokens.cinemaCrimson.opacity(canRemove ? 0.28 : 0.08), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(
+                        ThemeTokens.cinemaCrimson.opacity(canRemove ? 0.78 : 0.24),
+                        lineWidth: 1
+                    )
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(!canRemove)
+            .accessibilityLabel("Remove installed Depth Pro 2 model")
+        }
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ThemeTokens.obsidianElevated.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(ThemeTokens.hairline, lineWidth: 1)
-        }
+        .cineGlassCard(cornerRadius: 24, tone: .canvas)
     }
 
     private var licenseFootnote: some View {
-        Text("Depth Pro 2 weights are published by Apple under the Apple Machine Learning Research Model License (apple-amlr) for non-commercial research use. CineGlass never bundles or downloads the weights automatically; you choose when and from where to install them.")
+        Text("Depth Pro 2 weights are published by Apple under the Apple Machine Learning Research Model License (apple-amlr) for non-commercial research use. CineGlass never bundles model weights; you choose when to install them.")
             .font(.caption2)
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.68))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -293,6 +512,10 @@ struct ModelDownloadSheet: View {
 
     private var trimmedURL: String {
         installer.downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canUseMirror: Bool {
+        !installer.isBusy && !trimmedURL.isEmpty
     }
 
     private var statusSymbol: String {
@@ -310,22 +533,20 @@ struct ModelDownloadSheet: View {
         switch installer.assetState {
         case .ready: ThemeTokens.tungstenAmber
         case .failed: ThemeTokens.danger
-        case .notInstalled: ThemeTokens.secondaryInk
+        case .notInstalled: ThemeTokens.opticalWhite.opacity(0.82)
         case .downloading, .verifying, .compiling: ThemeTokens.tungstenAmber
         }
     }
 
-    private func sectionTitle(_ text: String) -> some View {
-        Text(text)
-            .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-            .foregroundStyle(ThemeTokens.tungstenAmber)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func fieldLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+    private var statusCaption: String {
+        switch installer.assetState {
+        case .notInstalled: "OPTIONAL · FALLBACK ACTIVE"
+        case .downloading: "HUGGING FACE · BYTE PROGRESS"
+        case .verifying: "VERIFYING PACKAGE FILES"
+        case .compiling: "COMPILING COREML"
+        case .ready: "READY FOR DARKROOM DEPTH"
+        case .failed: "INSTALL FAILED"
+        }
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {

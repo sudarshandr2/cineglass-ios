@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Header of `ManualScrubberPopover`: parameter title, AUTO / MANUAL / STOCK status tag, large
-/// live readout in SF Mono tabular digits, and a 44 pt Close button.
+/// live SF Mono readout, and a 44 pt Close button.
 struct ScrubberPopoverHeader: View {
     let title: String
     let readout: String
@@ -17,16 +17,16 @@ struct ScrubberPopoverHeader: View {
                 HStack(spacing: 6) {
                     Text(title.uppercased())
                         .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                     Text(statusText)
-                        .font(ThemeTokens.monoDigits(.caption, weight: .bold))
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                         .foregroundStyle(isActive ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
                         .background(
-                            isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.12),
+                            isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.16),
                             in: Capsule()
                         )
                         .fixedSize()
@@ -38,10 +38,7 @@ struct ScrubberPopoverHeader: View {
                     .contentTransition(.numericText())
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-                    .animation(
-                        reduceMotion ? nil : Animation.snappy(duration: 0.18),
-                        value: readout
-                    )
+                    .animation(reduceMotion ? nil : Animation.snappy(duration: 0.18), value: readout)
             }
             .accessibilityHidden(true)
 
@@ -52,7 +49,7 @@ struct ScrubberPopoverHeader: View {
                     .font(.footnote.weight(.bold))
                     .foregroundStyle(ThemeTokens.opticalWhite)
                     .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
-                    .background(ThemeTokens.opticalWhite.opacity(0.08), in: Circle())
+                    .background(ThemeTokens.opticalWhite.opacity(0.10), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(CineGlassPressStyle())

@@ -10,7 +10,7 @@ struct PrinterLightsEditor: View {
             HStack(spacing: ThemeTokens.Spacing.sm) {
                 Text("PRINTER LIGHTS · R/G/B")
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 resetButton
@@ -50,15 +50,15 @@ struct PrinterLightsEditor: View {
         } label: {
             Text(summaryText)
                 .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                .foregroundStyle(darkroom.printerLightsAreManual ? ThemeTokens.tungstenAmber : ThemeTokens.secondaryInk)
+                .foregroundStyle(darkroom.printerLightsAreManual ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .padding(.horizontal, 10)
                 .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-                .background(ThemeTokens.subtleFill, in: Capsule())
+                .background(Color.white.opacity(0.08), in: Capsule())
                 .overlay {
                     Capsule().strokeBorder(
-                        darkroom.printerLightsAreManual ? ThemeTokens.tungstenAmber.opacity(0.7) : ThemeTokens.hairline,
+                        darkroom.printerLightsAreManual ? ThemeTokens.tungstenAmber.opacity(0.78) : Color.white.opacity(0.16),
                         lineWidth: 1
                     )
                 }
@@ -100,7 +100,7 @@ struct PrinterLightsEditor: View {
                     : "Automatic")
             Text("\(Int(value.wrappedValue.rounded()))")
                 .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
-                .foregroundStyle(darkroom.printerLightsAreManual ? ThemeTokens.opticalWhite : ThemeTokens.secondaryInk)
+                .foregroundStyle(darkroom.printerLightsAreManual ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.62))
                 .frame(minWidth: 26, alignment: .trailing)
                 .accessibilityHidden(true)
         }

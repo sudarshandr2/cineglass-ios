@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Explicit "Reset to Auto" (or "Reset to Default Stock") action at the foot of the scrubber
-/// popover. 44 pt tall; dims to Secondary Ink and disables when there is nothing to reset.
+/// Explicit "Reset to Auto" (or "Reset to Zero EV" / "Reset to Autofocus") action at the foot of
+/// the scrubber popover. 44 pt tall; dims to secondary glass and disables when nothing can reset.
 struct ScrubberResetButton: View {
     let title: String
     let isEnabled: Bool
@@ -12,21 +12,22 @@ struct ScrubberResetButton: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.counterclockwise")
                     .font(.footnote.weight(.semibold))
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
+                    .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
-            .foregroundStyle(isEnabled ? ThemeTokens.tungstenAmber : ThemeTokens.secondaryInk)
+            .foregroundStyle(isEnabled ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.55))
             .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
             .background(
                 Capsule().fill(
-                    isEnabled ? ThemeTokens.tungstenAmber.opacity(0.14) : ThemeTokens.opticalWhite.opacity(0.06)
+                    isEnabled ? Color.black.opacity(0.28) : ThemeTokens.opticalWhite.opacity(0.08)
                 )
             )
             .overlay {
                 Capsule().strokeBorder(
-                    isEnabled ? ThemeTokens.tungstenAmber.opacity(0.80) : ThemeTokens.hairline,
+                    isEnabled ? ThemeTokens.tungstenAmber.opacity(0.85) : ThemeTokens.opticalWhite.opacity(0.16),
                     lineWidth: 1
                 )
             }
