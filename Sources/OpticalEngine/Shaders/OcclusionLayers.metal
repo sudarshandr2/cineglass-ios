@@ -150,7 +150,7 @@ kernel void layerWeightedHistogramKernel(
     float down = cocTexture.read(uint2(gid.x, uint(min(y + 1, h - 1)))).r;
     float gx = 0.5f * (right - left);
     float gy = 0.5f * (down - up);
-    float gradMag = hypot(gx, gy);
+    float gradMag = sqrt(gx * gx + gy * gy);
     bool jump = gradMag > u.options.y;
     uint weight = jump ? 5u : 1u;
     float s = -coc;

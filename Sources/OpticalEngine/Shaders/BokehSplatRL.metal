@@ -284,7 +284,7 @@ static inline float3 bokehAtlasSample(
     float h = clamp(field, 0.0f, 1.0f);
     float dxC = (colsF - 0.5f - colsF * 0.5f) / (colsF * 0.5f);
     float dyC = (rowsF - 0.5f - rowsF * 0.5f) / (rowsF * 0.5f);
-    float corner = hypot(dxC, dyC) / 1.4142135623730951f;
+    float corner = sqrt(dxC * dxC + dyC * dyC) / 1.4142135623730951f;
     float xNorm = h * corner * 1.4142135623730951f;
     float colF = clamp(xNorm * (colsF * 0.5f) + colsF * 0.5f - 0.5f, 0.0f, colsF - 1.0f);
     float rowF = clamp(rowsF * 0.5f - 0.5f, 0.0f, rowsF - 1.0f);
@@ -306,7 +306,7 @@ static inline float bokehFieldForPoint(float x0, float y0, constant RLDeconvUnif
     float fh = max(u.frame.y, 1.0f);
     float dx = (x0 - 0.5f * (fw - 1.0f)) / max(fw * 0.5f, 1.0f);
     float dy = (y0 - 0.5f * (fh - 1.0f)) / max(fh * 0.5f, 1.0f);
-    return min(1.0f, hypot(dx, dy) / 1.4142135623730951f);
+    return min(1.0f, sqrt(dx * dx + dy * dy) / 1.4142135623730951f);
 }
 
 struct BokehBasis {
@@ -319,7 +319,7 @@ struct BokehBasis {
 static inline BokehBasis bokehRadialBasis(float x0, float y0, int w, int h) {
     float rx = x0 - 0.5f * float(w - 1);
     float ry = y0 - 0.5f * float(h - 1);
-    float rho = hypot(rx, ry);
+    float rho = sqrt(rx * rx + ry * ry);
     float ex = (rho > 1e-6f) ? (rx / rho) : 1.0f;
     float ey = (rho > 1e-6f) ? (ry / rho) : 0.0f;
     BokehBasis basis;

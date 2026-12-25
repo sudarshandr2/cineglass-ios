@@ -115,7 +115,7 @@ kernel void lensVignetteTintKernel(
     }
     float dx = (float(gid.x) - 0.5f * float(width - 1u)) / max(float(width) * 0.5f, 1.0f);
     float dy = (float(gid.y) - 0.5f * float(height - 1u)) / max(float(height) * 0.5f, 1.0f);
-    float r = clamp(hypot(dx, dy) / 1.4142135623730951f, 0.0f, 1.3f);
+    float r = clamp(sqrt(dx * dx + dy * dy) / 1.4142135623730951f, 0.0f, 1.3f);
     float tanCorner = u.geometry.z;
     float rr = r * tanCorner;
     float cos4 = 1.0f / pow(1.0f + rr * rr, 2.0f);

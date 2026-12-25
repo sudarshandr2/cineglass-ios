@@ -395,10 +395,10 @@ kernel void psfGatherKernel(
     float halfH = max(float(height) * 0.5f, 1.0f);
     float dxF = (float(gid.x) - 0.5f * float(width - 1u)) / halfW;
     float dyF = (float(gid.y) - 0.5f * float(height - 1u)) / halfH;
-    float field = clamp(hypot(dxF, dyF) / 1.4142135623730951f, 0.0f, 1.0f);
+    float field = clamp(sqrt(dxF * dxF + dyF * dyF) / 1.4142135623730951f, 0.0f, 1.0f);
     float dxC = (cols - 0.5f - cols * 0.5f) / (cols * 0.5f);
     float dyC = (rows - 0.5f - rows * 0.5f) / (rows * 0.5f);
-    float corner = hypot(dxC, dyC) / 1.4142135623730951f;
+    float corner = sqrt(dxC * dxC + dyC * dyC) / 1.4142135623730951f;
     float xNorm = field * corner * 1.4142135623730951f;
     float colF = clamp(xNorm * (cols * 0.5f) + cols * 0.5f - 0.5f, 0.0f, cols - 1.0f);
     int c0 = int(clamp(floor(colF), 0.0f, cols - 1.0f));
@@ -410,7 +410,7 @@ kernel void psfGatherKernel(
     float cy = 0.5f * float(height - 1u);
     float rx = float(gid.x) - cx;
     float ry = float(gid.y) - cy;
-    float rho = hypot(rx, ry);
+    float rho = sqrt(rx * rx + ry * ry);
     float ex = (rho > 1e-6f) ? (rx / rho) : 1.0f;
     float ey = (rho > 1e-6f) ? (ry / rho) : 0.0f;
     float tx = -ey;
