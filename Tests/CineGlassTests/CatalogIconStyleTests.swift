@@ -63,7 +63,7 @@ struct CatalogIconStyleTests {
 
         // Brand families retain distinct label patterns (zero generic clones).
         #expect(FilmCanisterStyle.style(forID: "kodak_portra_400")?.pattern == .kodakBands)
-        #expect(FilmCanisterStyle.style(forID: "kodak_vision3_500t_2383")?.pattern == .kodakCinema)
+        #expect(FilmCanisterStyle.style(forID: "kodak_vision3_50d_2383")?.pattern == .kodakCinema)
         #expect(FilmCanisterStyle.style(forID: "cinestill_800t")?.pattern == .cinestillStripe)
         #expect(FilmCanisterStyle.style(forID: "fuji_velvia_50")?.pattern == .fujiSlide)
         #expect(FilmCanisterStyle.style(forID: "kodak_trix_400")?.pattern == .monochrome)
