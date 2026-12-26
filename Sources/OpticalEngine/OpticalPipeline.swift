@@ -423,7 +423,10 @@ private func metalErrorDescription(_ error: (any Error)?) -> String? {
 /// GPU stall / device removal can never leave a Swift continuation unresumed. Every command
 /// buffer outcome is checked for `status == .error`, non-nil `error`, or non-`.completed` status
 /// and thrown with the full `commandBuffer.error` description (never silently ignored).
-func commitAndAwaitMetalCommandBuffer(
+/// `nonisolated(nonsending)`: runs on the caller's executor so a non-`Sendable`
+/// `MTLCommandBuffer` from an actor / test task is never sent across an isolation boundary
+/// (Swift 6.2+ region isolation); only the lock-protected `Sendable` gate crosses to the timer.
+nonisolated(nonsending) func commitAndAwaitMetalCommandBuffer(
     _ commandBuffer: MTLCommandBuffer,
     timeoutSeconds: TimeInterval,
     label: String

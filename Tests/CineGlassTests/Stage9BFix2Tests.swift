@@ -957,9 +957,10 @@ struct Stage9BFix2Tests {
     func commitAndAwaitSurvivesTaskCancellation() async throws {
         let metal = try Self.makeMetal()
         let commandBuffer = try #require(metal.queue.makeCommandBuffer())
+        let commandBufferBox = QueueConfinedBox(commandBuffer)
         let task = Task {
             try await commitAndAwaitMetalCommandBuffer(
-                commandBuffer,
+                commandBufferBox.value,
                 timeoutSeconds: 5.0,
                 label: "cancel-probe"
             )
