@@ -565,22 +565,17 @@ enum LiveFilmLUTTextureFactory {
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         let rowBytes = n * 4 * MemoryLayout<UInt16>.stride
         let sliceBytes = rowBytes * n
-        let region = MTLRegion(
-            origin: MTLOrigin(x: 0, y: 0, z: 0),
-            size: MTLSize(width: n, height: n, depth: 1)
-        )
+        let region = MTLRegionMake3D(0, 0, 0, n, n, n)
         let ok: Bool = data.halfBits.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return false }
-            for z in 0..<n {
-                texture.replace(
-                    region: region,
-                    mipmapLevel: 0,
-                    slice: z,
-                    withBytes: base.advanced(by: z * sliceBytes),
-                    bytesPerRow: rowBytes,
-                    bytesPerImage: sliceBytes
-                )
-            }
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                slice: 0,
+                withBytes: base,
+                bytesPerRow: rowBytes,
+                bytesPerImage: sliceBytes
+            )
             return true
         }
         return ok ? texture : nil
