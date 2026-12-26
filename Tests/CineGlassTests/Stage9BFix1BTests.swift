@@ -293,8 +293,9 @@ struct Stage9BFix1BTests {
             #expect(config.usesFilmLUT)
             #expect(abs(config.cropZoomFactor - 35.0 / 24.0) < 1e-9)
             let data = LiveFilmLUTBaker.bakeSync(stock: stock, overrides: config.filmOverrides)
+            let expectedHalfCount = 33 * 33 * 33 * 4
             #expect(data.dimension == 33)
-            #expect(data.halfBits.count == 33 * 33 * 33 * 4)
+            #expect(data.halfBits.count == expectedHalfCount)
             let texture = try #require(LiveFilmLUTTextureFactory.makeTexture(device: device, data: data))
             configurations[id] = config
             bakedTextures[id] = texture
@@ -651,16 +652,16 @@ struct Stage9BFix1BTests {
         linearRGB.reserveCapacity(width * height * 3)
         for y in 0..<height {
             for x in 0..<width {
-                let u = Float(x + 0.5) / Float(width)
-                let v = Float(y + 0.5) / Float(height)
+                let u = (Float(x) + 0.5) / Float(width)
+                let v = (Float(y) + 0.5) / Float(height)
                 if x < width / 2, y < height / 2 {
-                    linearRGB += [0.42, 0.12, 0.05] // warm red patch
+                    linearRGB += [Float(0.42), 0.12, 0.05] // warm red patch
                 } else if x >= width / 2, y < height / 2 {
-                    linearRGB += [0.06, 0.16, 0.55] // blue patch
+                    linearRGB += [Float(0.06), 0.16, 0.55] // blue patch
                 } else if x < width / 2 {
-                    linearRGB += [0.08, 0.34, 0.10] // green patch
+                    linearRGB += [Float(0.08), 0.34, 0.10] // green patch
                 } else {
-                    let g = 0.10 + 0.45 * u * (1 - v)
+                    let g: Float = 0.10 + 0.45 * u * (1 - v)
                     linearRGB += [g, g * 0.92, g * 0.78]
                 }
             }
