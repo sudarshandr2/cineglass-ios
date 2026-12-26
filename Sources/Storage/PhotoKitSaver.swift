@@ -8,16 +8,18 @@ import UniformTypeIdentifiers
 enum PhotoKitSaveError: Error, LocalizedError, Sendable, Equatable {
     case permissionDenied
     case encodingFailed
-    case saveFailed
+    /// Photos rejected the asset; `reason` is a concise human-readable cause (permission text or
+    /// the exact `NSError` domain/code/message) so a failed save is never opaque.
+    case saveFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .permissionDenied:
-            "Photos add-only access was denied. Allow CineGlass to add photos in Settings to save captures."
+            "Photos permission denied — enable Photos access in Settings to save captures."
         case .encodingFailed:
             "CineGlass could not encode the rendered film image."
-        case .saveFailed:
-            "Photos could not save the rendered capture."
+        case .saveFailed(let reason):
+            "Couldn't save to Photos · \(reason)"
         }
     }
 }
@@ -73,9 +75,12 @@ actor PhotoKitSaver {
     /// * `rawIsPrimary == true` (Apple ProRAW Max capture mode): untouched full-resolution DNG is
     ///   the primary resource, with the companion HEIF as the alternate.
     func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws {
-        guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary) else {
+        guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary),
+              let primary = plan.primaryPhotoData, !primary.isEmpty else {
             throw PhotoKitSaveError.encodingFailed
         }
+        // Explicit add-only authorization check: request once when undetermined, otherwise honour
+        // the current status and surface an actionable reason instead of an opaque failure.
         let status = await Self.requestAddAuthorization()
         guard status == .authorized || status == .limited else {
             throw PhotoKitSaveError.permissionDenied
@@ -95,8 +100,18 @@ actor PhotoKitSaver {
                 }
             }
         } catch {
-            throw PhotoKitSaveError.saveFailed
+            throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(error as NSError))
         }
+    }
+
+    /// Concise human-readable reason for a rejected Photos save (never opaque): domain + code when
+    /// available, always paired with the underlying localized description.
+    nonisolated static func describeSaveFailure(_ error: NSError) -> String {
+        let message = error.localizedDescription
+        let code = error.domain == PHPhotosErrorDomain
+            ? "PHPhotosError \(error.code)"
+            : "\(error.domain) \(error.code)"
+        return message.isEmpty ? code : "\(message) (\(code))"
     }
 
     /// Pure resource planner shared by `save` and tests. Darkroom export always calls this with
@@ -107,21 +122,49 @@ actor PhotoKitSaver {
         let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
         let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
         guard encoded != nil || raw != nil else { return nil }
+        // Photos requires a valid uniform type identifier for the primary `.photo` resource;
+        // detect it from the encoded bytes (HEIC / JPEG / PNG) so ImageIO output is never rejected
+        // as unidentified data.
+        let encodedUTI = encoded.flatMap { encodedUniformTypeIdentifier(for: $0) }
         var resources: [PhotoKitResourceSpec] = []
-        if rawIsPrimary, let raw {
+        // A RAW-only payload (no encoded companion) always becomes the primary `.photo` resource so
+        // the plan never contains an alternate without a primary.
+        if (rawIsPrimary || encoded == nil), let raw {
             resources.append(PhotoKitResourceSpec(kind: .photo, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
             if let encoded {
-                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: encoded, uniformTypeIdentifier: nil))
+                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: encoded, uniformTypeIdentifier: encodedUTI))
             }
         } else {
             if let encoded {
-                resources.append(PhotoKitResourceSpec(kind: .photo, data: encoded, uniformTypeIdentifier: nil))
+                resources.append(PhotoKitResourceSpec(kind: .photo, data: encoded, uniformTypeIdentifier: encodedUTI))
             }
             if let raw {
                 resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
             }
         }
         return PhotoKitSavePlan(resources: resources)
+    }
+
+    /// Detects the Photos uniform type identifier of encoded image bytes from their magic numbers:
+    /// ISO-BMFF `ftyp` HEIC/HEIF brands → `UTType.heic`, JPEG (`FF D8 FF`) → `UTType.jpeg`, PNG
+    /// signature → `UTType.png`. Returns `nil` for unrecognized bytes.
+    nonisolated static func encodedUniformTypeIdentifier(for data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return UTType.jpeg.identifier
+        }
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            let heicBrands: Set<String> = ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"]
+            if heicBrands.contains(brand) {
+                return UTType.heic.identifier
+            }
+        }
+        if bytes.count >= 8, Array(bytes[0..<8]) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+            return UTType.png.identifier
+        }
+        return nil
     }
 
     private static func requestAddAuthorization() async -> PHAuthorizationStatus {

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import Metal
 
 /// Errors raised by the Stage 6 master radiometric render coordinator.
@@ -102,8 +103,10 @@ final class MasterRenderCoordinator: Sendable {
         }
         let inputTexture: MTLTexture
         do {
+            // `.up`: decode the raw landscape sensor buffer so `captureCropGeometry` applies the
+            // single centered capture-orientation rotation + focal/aspect crop (Stage 9B-Fix-1B2).
             inputTexture = try autoreleasepool {
-                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
+                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice, orientationOverride: .up)
             }
         } catch {
             throw MasterRenderError.invalidInput(error.localizedDescription)
@@ -136,8 +139,10 @@ final class MasterRenderCoordinator: Sendable {
         }
         let fullTexture: MTLTexture
         do {
+            // Same `.up` raw landscape decode as `render(payload:)` so the Darkroom preview
+            // source and the full-resolution export share one orientation and crop frame.
             fullTexture = try autoreleasepool {
-                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
+                try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice, orientationOverride: .up)
             }
         } catch {
             throw MasterRenderError.invalidInput(error.localizedDescription)
@@ -213,7 +218,14 @@ final class MasterRenderCoordinator: Sendable {
     ) async throws -> MasterRenderResult {
         let sourceWidth = max(inputTexture.width, 1)
         let sourceHeight = max(inputTexture.height, 1)
-        let hasCropRequest = request.aspectRatioOption != nil || request.cropZoomFactor > 1.0 + 1e-6
+        // A non-landscape-right capture orientation also needs the centered geometry pass: the
+        // coordinator decodes RAW `.up` (raw landscape buffer), so `.portrait` / `.landscapeLeft`
+        // / `.portraitUpsideDown` must go through `captureCropGeometry` to land upright.
+        let requiresOrientation = request.captureOrientation != .unknown
+            && request.captureOrientation != .landscapeRight
+        let hasCropRequest = request.aspectRatioOption != nil
+            || request.cropZoomFactor > 1.0 + 1e-6
+            || requiresOrientation
 
         if hasCropRequest {
             let aspectRatio: Double? = request.aspectRatioOption.map {
@@ -246,17 +258,24 @@ final class MasterRenderCoordinator: Sendable {
                 && abs(rect.width - 1.0) < 1e-6 && abs(rect.height - 1.0) < 1e-6
                 && targetWidth == sourceWidth && targetHeight == sourceHeight
 
-            // Keep cached depth in FULL-sensor coordinates: estimate on the uncropped texture
-            // first when needed, then crop/rotate once for this render. The uncropped map is
-            // returned in MasterRenderResult so every later preview/export crops it identically
-            // (never double-cropping an already-cropped depth map).
+            // Keep the cached depth in FULL-sensor coordinates: estimate on the uncropped texture
+            // first when needed, then crop/rotate ONCE for this dispatch to the exact cropped
+            // working dimensions so the depth map aligns 1:1 with the cropped RGB pixels. The
+            // full-sensor map is returned in `MasterRenderResult` for caching and cropped
+            // identically (never double-cropped) by each later preview/export. Depth Pro 2 sees
+            // the full (uncropped) frame, so its metric `f_px` must use that frame's physical
+            // focal (`target / cropZoomFactor`) — never the zoomed target focal — otherwise
+            // metric distances are off by the focal crop factor.
             let fullDepthMap: MetricDepthMap?
             if let depthMap {
                 fullDepthMap = depthMap
             } else if !isIdentityCrop, request.mode != .filmOnly {
+                let targetFocal35mm = metadata?.exifFocalLength35mm ?? request.lens.equivalentFocalLength35mm
+                let fullFrameFocal35mm = request.fullFrameFocalLength35mm
+                    ?? (targetFocal35mm / max(geometry.cropZoomFactor, 1.0))
                 fullDepthMap = try await opticalPipeline.estimateMetricDepth(
                     from: QueueConfinedBox(inputTexture),
-                    exifFocalLength35mm: metadata?.exifFocalLength35mm,
+                    exifFocalLength35mm: fullFrameFocal35mm,
                     depthArchive: depthArchive,
                     qualityTier: request.qualityTier
                 )
@@ -428,7 +447,8 @@ final class MasterRenderCoordinator: Sendable {
             aspectRatioOption: request.aspectRatioOption,
             lensNativeGuide: request.lensNativeGuide,
             captureOrientation: request.captureOrientation,
-            focusPointNormalized: nil
+            focusPointNormalized: nil,
+            fullFrameFocalLength35mm: request.fullFrameFocalLength35mm
         )
     }
 

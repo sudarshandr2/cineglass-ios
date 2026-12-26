@@ -67,6 +67,53 @@ struct LivePreviewUniforms: Sendable, Equatable {
         return CGRect(x: 0, y: (1.0 - heightFraction) * 0.5, width: 1, height: heightFraction)
     }
 
+    /// Swift inverse of the centered-pivot UV pipeline in `LiveViewfinder.metal`:
+    /// view UV (top-leading, normalized) → centered aspect-fit frame → centered focal/aspect
+    /// crop → inverse orientation rotation around the center → raw sensor normalized point.
+    ///
+    /// Mirrors the shader's geometric transform exactly (fit → focal/aspect crop → centered
+    /// rotation; the radial distortion term `tint.w` is display-only and intentionally not
+    /// inverted, and fit differences below the shader's `1e-3` epsilon are sub-pixel). Returns
+    /// `nil` when the tap lands on a Matte Obsidian letterbox / pillarbox bar. Shared by
+    /// `LiveMetalViewfinderView` tap-to-focus and the framing-parity tests so the forward
+    /// transform and the tap inverse pivot on the same `(0.5, 0.5)` center.
+    static func sensorNormalizedPoint(
+        forViewNormalized point: CGPoint,
+        configuration: LivePreviewConfiguration,
+        drawableWidth: Int,
+        drawableHeight: Int,
+        sensorWidth: Int,
+        sensorHeight: Int
+    ) -> CGPoint? {
+        let sensor = normalizedSensorSize(sourceWidth: sensorWidth, sourceHeight: sensorHeight)
+        let sensorAspect = Double(sensor.width) / Double(sensor.height)
+        let steps = ((configuration.rotationSteps % 4) + 4) % 4
+        let crop = AspectCropper.normalizedDisplayCrop(
+            workingLandscapeAspectRatio: configuration.workingAspectRatio,
+            rotationSteps: steps,
+            sensorLandscapeAspectRatio: sensorAspect,
+            cropZoomFactor: configuration.cropZoomFactor
+        )
+        let workingAspect = workingDisplayAspectRatio(
+            rotationSteps: steps,
+            sensorLandscapeAspectRatio: sensorAspect,
+            crop: crop
+        )
+        let fit = aspectFitNormalizedRect(
+            workingDisplayAspect: workingAspect,
+            drawableWidth: drawableWidth,
+            drawableHeight: drawableHeight
+        )
+        let frameX = (Double(point.x) - Double(fit.origin.x)) / max(Double(fit.width), 1e-6)
+        let frameY = (Double(point.y) - Double(fit.origin.y)) / max(Double(fit.height), 1e-6)
+        guard frameX >= 0, frameX <= 1, frameY >= 0, frameY <= 1 else { return nil }
+        return AspectCropper.sensorNormalizedPoint(
+            fromViewNormalized: CGPoint(x: frameX, y: frameY),
+            rotationSteps: steps,
+            normalizedCrop: crop
+        )
+    }
+
     /// Builds the ABI block for one drawable + live frame size. The working-aspect center crop is
     /// derived from the actual rotated sensor dimensions (`sourceWidth × sourceHeight`), so a 4:3
     /// sensor framed at 3:2 / 16:9 / 1:1 crops exactly like the exported HEIF/JPEG.

@@ -638,4 +638,52 @@ struct ViewfinderLayoutBoundsTests {
         #expect(ModelInstallerSettings.migratedDownloadURL("  https://mirror.example.org/archive.zip  ") == "https://mirror.example.org/archive.zip")
         #expect(ModelInstallerSettings(downloadURLString: "", sha256Hex: "") == .default)
     }
+
+    @MainActor
+    @Test("Landscape framed viewfinder is centered, aspect-correct, safe-area clean and clear of the right rail")
+    func landscapeViewfinderFrameBounds() {
+        let fixtures: [ScreenFixture] = [
+            ScreenFixture(
+                name: "17 Pro Max landscape L",
+                size: CGSize(width: 956, height: 440),
+                safeArea: ViewfinderSafeInsets(top: 0, leading: 62, bottom: 21, trailing: 62)
+            ),
+            ScreenFixture(
+                name: "17 Pro Max landscape R",
+                size: CGSize(width: 932, height: 430),
+                safeArea: ViewfinderSafeInsets(top: 0, leading: 62, bottom: 21, trailing: 62)
+            ),
+            ScreenFixture(
+                name: "compact landscape",
+                size: CGSize(width: 667, height: 375),
+                safeArea: ViewfinderSafeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+            )
+        ]
+        let aspects: [Double] = [3.0 / 2.0, 4.0 / 3.0, 16.0 / 9.0, 1.85, 2.39, 1.0]
+        for fixture in fixtures {
+            for aspect in aspects {
+                let layout = ViewfinderLayoutMetrics(
+                    screenSize: fixture.size,
+                    safeArea: fixture.safeArea,
+                    isAccessibilitySize: false,
+                    viewfinderAspectRatio: aspect
+                )
+                let frame = CameraRootView.landscapeViewfinderFrame(layout: layout, screenSize: fixture.size)
+                #expect(frame.width > 1 && frame.height > 1, "\(fixture) \(aspect): empty frame")
+                #expect(abs(Double(frame.width / frame.height) - aspect) < 0.02, "\(fixture) \(aspect): aspect \(frame.width / frame.height)")
+                // Inside the safe-area content region, strictly between top bar and bottom bar.
+                #expect(frame.minX >= layout.contentRect.minX - 0.5, "\(fixture) \(aspect): minX \(frame.minX)")
+                #expect(frame.maxX <= layout.contentRect.maxX + 0.5, "\(fixture) \(aspect): maxX \(frame.maxX)")
+                #expect(frame.minY >= layout.topBarRect.maxY, "\(fixture) \(aspect): under top bar")
+                #expect(frame.maxY <= layout.landscapeBottomBarRect.minY, "\(fixture) \(aspect): under bottom bar")
+                // Never under the right vertical control rail (2.39:1 on the Pro Max width was the
+                // regression: the frame border/brackets drifted under the rail).
+                #expect(!frame.intersects(layout.landscapeRailRect), "\(fixture) \(aspect): frame \(frame) overlaps rail \(layout.landscapeRailRect)")
+                // Balanced margins around the available region (content leading edge → rail clearance).
+                let regionMaxX = min(layout.contentRect.maxX, layout.landscapeRailRect.minX - ViewfinderLayoutMetrics.viewfinderGap)
+                let expectedMidX = (layout.contentRect.minX + regionMaxX) / 2
+                #expect(abs(frame.midX - expectedMidX) < 0.5, "\(fixture) \(aspect): midX \(frame.midX) vs \(expectedMidX)")
+            }
+        }
+    }
 }

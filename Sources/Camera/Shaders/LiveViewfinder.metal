@@ -8,10 +8,11 @@ using namespace metal;
 //         CbCr plane rg8Unorm (interleaved Cb, Cr)
 // Pass 1: quarter-res linear highlight extract + Dual-Kawase blur for live
 //         halation / veiling glare.
-// Pass 2: full-res composite: rotation + working aspect center-crop, subtle
-//         radial distortion, live LensProfile vignette / glass tint / glare,
-//         active CaptureProcessingMode look, Tungsten Amber focus peaking
-//         when MF is active, sRGB display encoding.
+// Pass 2: full-res composite: centered-pivot UV pipeline (aspect-fit -> focal
+//         cropZoomFactor -> sensor aspect -> orientation rotation, ALL around
+//         UV center (0.5, 0.5)), subtle radial distortion, live LensProfile
+//         vignette / glass tint / glare, active CaptureProcessingMode look,
+//         Tungsten Amber focus peaking when MF is active, sRGB display encoding.
 //
 // Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4).
 // extra.w carries the selected film stock's saturation (legacy fallback),
@@ -67,20 +68,26 @@ inline float3 liveYCbCrToDisplay(float y, float2 cbcr, bool fullRange) {
     return float3(r, g, b);
 }
 
-// Inverse rotation: rotated display UV -> raw landscape sensor UV (inverse of k*90 deg clockwise).
-inline float2 liveRawUV(float2 rotatedUV, uint steps) {
+// Inverse orientation rotation around the CENTERED origin (0, 0): the inverse of the k * 90 deg
+// clockwise display rotation. (0, 0) is the exact frame/sensor centre (UV 0.5, 0.5), so every
+// rotation pivots strictly on the centre pixel. Single source for the highlight pass and the
+// composite pass.
+inline float2 liveRotateCentered(float2 p, uint steps) {
     uint k = steps & 3u;
-    float2 raw;
     if (k == 1u) {
-        raw = float2(rotatedUV.y, 1.0f - rotatedUV.x);
+        return float2(p.y, -p.x);
     } else if (k == 2u) {
-        raw = float2(1.0f - rotatedUV.x, 1.0f - rotatedUV.y);
+        return float2(-p.x, -p.y);
     } else if (k == 3u) {
-        raw = float2(1.0f - rotatedUV.y, rotatedUV.x);
-    } else {
-        raw = rotatedUV;
+        return float2(-p.y, p.x);
     }
-    return clamp(raw, float2(0.0f), float2(1.0f));
+    return p;
+}
+
+// Raw landscape sensor UV for a centered rotated-frame coordinate (pivot (0,0) = UV centre).
+inline float2 liveRawFromCentered(float2 rotatedCentered, uint steps) {
+    float2 rawCentered = liveRotateCentered(rotatedCentered, steps);
+    return clamp(rawCentered + float2(0.5f), float2(0.0f), float2(1.0f));
 }
 
 // ---------------------------------------------------------------------------
@@ -99,9 +106,10 @@ kernel void liveHighlightExtractKernel(
         return;
     }
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 rotatedUV = (float2(gid) + 0.5f) / float2(gw, gh);
+    // Rotated-frame UV pivots around the centered origin (0, 0) = UV (0.5, 0.5).
+    float2 rotatedCentered = (float2(gid) + 0.5f) / float2(gw, gh) - float2(0.5f);
     uint steps = uint(u.viewport.z + 0.5f) & 3u;
-    float2 rawUV = liveRawUV(rotatedUV, steps);
+    float2 rawUV = liveRawFromCentered(rotatedCentered, steps);
     bool fullRange = (u.meta.z & 1u) != 0u;
     float y = yTex.sample(s, rawUV).r;
     float2 cbcr = cbcrTex.sample(s, rawUV).rg;
@@ -186,32 +194,57 @@ inline float4 liveCompositePixel(
     float cropH = max(u.crop.w, 1e-5f);
     float workingAspect = rotatedAspect * cropW / cropH;
     float drawableAspect = max(u.viewport.x, 1.0f) / max(u.viewport.y, 1.0f);
-    // Exact aspect-fit of the active-ratio working frame inside the drawable: letterbox /
-    // pillarbox Matte Obsidian bars when the drawable differs, never an extra hidden crop.
-    float2 frameUV = clamp(viewUV, float2(0.0f), float2(1.0f));
+    // ------------------------------------------------------------------------------------
+    // Canonical centered-pivot UV pipeline (Stage 9B-Fix-1B2). EVERY step pivots strictly on
+    // the centered origin (0, 0), i.e. UV (0.5, 0.5):
+    //   1. p       = viewUV - 0.5                       (centered viewport coordinates)
+    //   2. pFrame  = p / fitFraction                    (inside the centered aspect-fit frame)
+    //   3. pCrop   = pFrame / max(1, cropZoomFactor)    (centered focal-length crop)
+    //   4. pRot    = pCrop * (baseW, baseH)             (aspect-only base crop = sensor aspect)
+    //      rawUV   = liveRotateCentered(pRot, steps) + 0.5   (orientation around center)
+    // ------------------------------------------------------------------------------------
+
+    // 1. Centered viewport coordinates: (0, 0) is the exact screen centre.
+    float2 p = viewUV - float2(0.5f);
+
+    // 2. Aspect-fit: map p into the centered working-frame rectangle. The fitted frame occupies
+    //    `fitFraction` of each drawable axis (identical bars on opposite sides); pixels outside
+    //    the frame are Matte Obsidian. Never an extra hidden crop.
+    float2 fitFraction = float2(1.0f);
     if (workingAspect > 0.0f && abs(drawableAspect - workingAspect) > 1e-3f) {
         if (drawableAspect > workingAspect) {
-            float widthFraction = max(workingAspect / drawableAspect, 1e-4f);
-            frameUV.x = (viewUV.x - (1.0f - widthFraction) * 0.5f) / widthFraction;
+            fitFraction.x = max(workingAspect / drawableAspect, 1e-4f);
         } else {
-            float heightFraction = max(drawableAspect / workingAspect, 1e-4f);
-            frameUV.y = (viewUV.y - (1.0f - heightFraction) * 0.5f) / heightFraction;
-        }
-        if (frameUV.x < 0.0f || frameUV.x > 1.0f || frameUV.y < 0.0f || frameUV.y > 1.0f) {
-            return float4(0.035f, 0.035f, 0.043f, 1.0f);
+            fitFraction.y = max(drawableAspect / workingAspect, 1e-4f);
         }
     }
-    // Working aspect crop (centered) inside the rotated sensor frame. The crop already includes
-    // the exact focal-length zoomRatio = max(1, targetFocal / physicalBase). Orientation is
-    // applied ONCE here by inverse-rotating around UV center (0.5, 0.5).
-    float2 rotatedUV = u.crop.xy + frameUV * u.crop.zw;
-    // Subtle radial distortion around the frame center.
+    float2 pFrame = p / fitFraction;
+    if (abs(pFrame.x) > 0.5f || abs(pFrame.y) > 0.5f) {
+        return float4(0.035f, 0.035f, 0.043f, 1.0f);
+    }
+
+    // 3. Focal-length crop strictly around the centre: pCrop = pFrame / max(1, cropZoomFactor).
+    //    The aspect-only base crop (before the focal zoom) encloses `workingAspect` inside the
+    //    rotated sensor; the zoom factor is its ratio to the uniform's centered combined crop
+    //    (u.crop = base / zoom), so the crop origin is never applied independently of the centre.
+    float baseW = 1.0f;
+    float baseH = 1.0f;
+    if (workingAspect >= rotatedAspect) {
+        baseH = clamp(rotatedAspect / max(workingAspect, 1e-5f), 1e-4f, 1.0f);
+    } else {
+        baseW = clamp(workingAspect / max(rotatedAspect, 1e-5f), 1e-4f, 1.0f);
+    }
+    float zoom = max(1.0f, max(baseW / cropW, baseH / cropH));
+    float2 pCrop = pFrame / zoom;
+
+    // 4. Sensor aspect + orientation rotation strictly around the centre, then +0.5 to sample.
+    float2 pRotated = pCrop * float2(baseW, baseH);
+    // Subtle radial distortion around the frame center (pivot (0, 0)).
     float k1 = u.tint.w;
-    float2 centered = rotatedUV - float2(0.5f);
-    float r2 = dot(centered, centered);
-    rotatedUV = float2(0.5f) + centered * (1.0f + k1 * r2 * 0.9f);
-    rotatedUV = clamp(rotatedUV, float2(0.0f), float2(1.0f));
-    float2 rawUV = liveRawUV(rotatedUV, steps);
+    float r2 = dot(pRotated, pRotated);
+    pRotated *= (1.0f + k1 * r2 * 0.9f);
+    float2 rotatedUV = clamp(pRotated + float2(0.5f), float2(0.0f), float2(1.0f));
+    float2 rawUV = liveRawFromCentered(pRotated, steps);
 
     // YCbCr -> display-encoded -> scene-linear.
     float ySample = yTex.sample(s, rawUV).r;
@@ -325,11 +358,15 @@ struct LiveVertexOut {
 };
 
 vertex LiveVertexOut liveViewfinderVertex(uint vid [[vertex_id]]) {
+    // Fullscreen triangle: the oversize vertices span `pos` 0..2 so the visible clip square
+    // (-1..1) maps to `pos` 0..1. The display UV MUST be `pos` itself (1:1 with clip space) —
+    // `pos * 0.5` covers only [0, 0.5] and samples the top-left quarter of view space, which
+    // pushed the live frame off-centre (Stage 9B-Fix-1B device bug).
     float2 pos = float2(float((vid << 1u) & 2u), float(vid & 2u));
     LiveVertexOut out;
     out.position = float4(pos * 2.0f - 1.0f, 0.0f, 1.0f);
-    // Display-oriented UV: (0,0) = top-leading of the screen.
-    out.uv = float2(pos.x * 0.5f, 1.0f - pos.y * 0.5f);
+    // Display-oriented UV: (0,0) = top-leading of the screen, (1,1) = bottom-trailing.
+    out.uv = float2(pos.x, 1.0f - pos.y);
     return out;
 }
 

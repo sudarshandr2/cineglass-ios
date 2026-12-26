@@ -108,7 +108,7 @@ struct CameraRootView: View {
         if layout.orientation == .portrait {
             portraitViewfinder(layout: layout)
         } else {
-            landscapeViewfinder(size: size)
+            landscapeViewfinder(layout: layout, size: size)
         }
     }
 
@@ -155,21 +155,74 @@ struct CameraRootView: View {
         .accessibilityLabel("Optical viewfinder window")
     }
 
-    /// Landscape keeps the edge-to-edge live preview with the right rail + bottom bar above it.
-    private func landscapeViewfinder(size: CGSize) -> some View {
-        ZStack(alignment: .topLeading) {
-            previewSurface(size: size)
+    /// Landscape mirrors Portrait's clean presentation: the live viewfinder renders inside a
+    /// dead-center rounded-rectangle frame container matching the active aspect ratio, clipped
+    /// with a subtle border, with the corner brackets aligned strictly to that rendered frame.
+    private func landscapeViewfinder(layout: ViewfinderLayoutMetrics, size: CGSize) -> some View {
+        let frame = Self.landscapeViewfinderFrame(layout: layout, screenSize: size)
+        let cornerRadius = ViewfinderLayoutMetrics.viewfinderCornerRadius
+        return ZStack(alignment: .topLeading) {
+            previewSurface(size: frame.size)
 
             FrameGuideOverlay(
-                containerSize: size,
+                containerSize: frame.size,
                 selectedGuide: appState.selectedFrameGuide,
                 lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2",
                 digitalCropFactor: appState.mapping.digitalCropFactor,
                 showsRuleOfThirds: appState.showsRuleOfThirds,
-                reticle: appState.focusReticle
+                reticle: appState.focusReticle,
+                frameRectOverride: CGRect(origin: .zero, size: frame.size)
             )
         }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .frame(width: frame.width, height: frame.height, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: ViewfinderLayoutMetrics.viewfinderBorderWidth)
+                .allowsHitTesting(false)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .position(x: frame.midX, y: frame.midY)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Optical viewfinder window")
+    }
+
+    /// Dead-center Landscape frame rectangle: the largest active-aspect-ratio rect inside the
+    /// safe-area content region between the top bar and bottom bar, centered with balanced
+    /// left/right margins (Dynamic Island / safe-area insets respected on both sides) and clear
+    /// of the right vertical control rail so the frame border and corner brackets never sit under
+    /// the rail (e.g. 2.39:1 on 956×440).
+    static func landscapeViewfinderFrame(layout: ViewfinderLayoutMetrics, screenSize: CGSize) -> CGRect {
+        let content = layout.contentRect
+        let top = layout.topBarRect.maxY + ViewfinderLayoutMetrics.viewfinderGap
+        let bottom = layout.landscapeBottomBarRect.minY - ViewfinderLayoutMetrics.viewfinderGap
+        let railClearance = layout.landscapeRailRect.width > 0
+            ? layout.landscapeRailRect.minX - ViewfinderLayoutMetrics.viewfinderGap
+            : content.maxX
+        let regionMinX = content.minX
+        let regionMaxX = max(min(content.maxX, railClearance), regionMinX)
+        let regionWidth = regionMaxX - regionMinX
+        let regionHeight = max(bottom - top, 0)
+        guard regionWidth > 1, regionHeight > 1 else {
+            return CGRect(origin: .zero, size: screenSize)
+        }
+        let rawRatio = CGFloat(layout.viewfinderAspectRatio)
+        let ratio = rawRatio.isFinite && rawRatio > 0.1 ? rawRatio : 3.0 / 2.0
+        let fitWidth: CGFloat
+        let fitHeight: CGFloat
+        if regionWidth / regionHeight > ratio {
+            fitHeight = regionHeight
+            fitWidth = fitHeight * ratio
+        } else {
+            fitWidth = regionWidth
+            fitHeight = fitWidth / ratio
+        }
+        return CGRect(
+            x: regionMinX + (regionWidth - fitWidth) / 2,
+            y: top + (regionHeight - fitHeight) / 2,
+            width: fitWidth,
+            height: fitHeight
+        )
     }
 
     @ViewBuilder

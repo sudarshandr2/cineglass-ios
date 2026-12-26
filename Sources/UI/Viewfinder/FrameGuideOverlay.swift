@@ -14,11 +14,15 @@ struct FrameGuideOverlay: View {
     let digitalCropFactor: Double
     let showsRuleOfThirds: Bool
     let reticle: FocusReticleState?
+    /// Explicit active frame rect (container coordinates). Landscape passes the centered,
+    /// aspect-correct rendered frame bounds here so brackets, thirds and rangefinder crop align
+    /// strictly to the real Landscape frame instead of a portrait-shaped rectangle.
+    var frameRectOverride: CGRect? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let frameRect = FrameGuideGeometry.frameRect(
+        let frameRect = frameRectOverride ?? FrameGuideGeometry.frameRect(
             in: containerSize,
             mode: selectedGuide,
             lensNativeGuide: lensNativeGuide

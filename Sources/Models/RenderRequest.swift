@@ -115,6 +115,11 @@ struct RenderRequest: Sendable, Equatable {
     let captureOrientation: CameraInterfaceOrientation
     /// Tap-to-focus point normalized in the rendered (cropped) frame (`nil` = use legacy pixels).
     let focusPointNormalized: SIMD2<Float>?
+    /// Native 35mm-equivalent focal length of the physical lens the frame was CAPTURED on
+    /// (`nil` = derive `target / cropZoomFactor`). Used only for the metric focal handed to Depth
+    /// Pro 2 when it estimates on the full (uncropped) sensor frame, so a retroactive lens swap
+    /// never distorts depth distances.
+    let fullFrameFocalLength35mm: Double?
 
     init(
         mode: PipelineMode = .cinemaFull,
@@ -136,7 +141,8 @@ struct RenderRequest: Sendable, Equatable {
         aspectRatioOption: AspectRatioOption? = nil,
         lensNativeGuide: String = "3:2",
         captureOrientation: CameraInterfaceOrientation = .unknown,
-        focusPointNormalized: SIMD2<Float>? = nil
+        focusPointNormalized: SIMD2<Float>? = nil,
+        fullFrameFocalLength35mm: Double? = nil
     ) {
         self.mode = mode
         self.stock = stock
@@ -158,5 +164,6 @@ struct RenderRequest: Sendable, Equatable {
         self.lensNativeGuide = lensNativeGuide
         self.captureOrientation = captureOrientation
         self.focusPointNormalized = focusPointNormalized
+        self.fullFrameFocalLength35mm = fullFrameFocalLength35mm
     }
 }

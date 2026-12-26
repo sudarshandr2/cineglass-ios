@@ -541,10 +541,39 @@ final class AppState {
     }
 
     /// Exact centered focal crop shared by Live View, Darkroom preview and export.
+    /// Single canonical formula: `max(1, lens.equivalent35mmFocalLength / physicalCameraBaseFocalMm)`.
     var activeCropZoomFactor: Double {
         AspectCropper.cropZoomFactor(
             targetFocalLengthMm: controlState.targetFocalLength35mm,
             physicalBaseFocalMm: activePhysicalBaseFocalMm
+        )
+    }
+
+    /// Immutable framing snapshot taken when the shutter fires: the exact focal target, physical
+    /// lens base focal length, canonical `cropZoomFactor`, working aspect ratio and capture
+    /// orientation. The SAME snapshot drives the capture `RenderRequest` and the persisted
+    /// Darkroom session on every capture mode, so Live View, capture, Darkroom preview and final
+    /// export can never disagree about framing (Stage 9B-Fix-1B2).
+    struct CaptureFraming: Sendable, Equatable {
+        let targetFocalLengthMm: Double
+        let physicalBaseFocalMm: Double
+        let cropZoomFactor: Double
+        let aspectRatio: AspectRatioOption
+        let orientation: CameraInterfaceOrientation
+        let lensNativeGuide: String
+    }
+
+    /// Snapshots the canonical framing for the shot about to be captured.
+    func currentCaptureFraming() -> CaptureFraming {
+        let target = controlState.targetFocalLength35mm
+        let base = activePhysicalBaseFocalMm
+        return CaptureFraming(
+            targetFocalLengthMm: target,
+            physicalBaseFocalMm: base,
+            cropZoomFactor: AspectCropper.cropZoomFactor(targetFocalLengthMm: target, physicalBaseFocalMm: base),
+            aspectRatio: selectedAspectRatio,
+            orientation: resolvedCaptureOrientation,
+            lensNativeGuide: selectedLens?.aspectRatioGuide ?? "3:2"
         )
     }
 
@@ -1532,6 +1561,9 @@ final class AppState {
         isCapturing = true
         let mode = captureMode
         let resolution = effectiveCaptureResolution
+        // Snapshot the canonical framing ONCE for this shot: the render request and the persisted
+        // Darkroom session share these exact values on every capture mode.
+        let framing = currentCaptureFraming()
         ActionBreadcrumb.write("capture:prepare")
         Task {
             defer {
@@ -1545,15 +1577,15 @@ final class AppState {
                 ActionBreadcrumb.write("capture:render-\(mode.rawValue)")
                 switch mode {
                 case .processZero:
-                    await captureProcessZero(payload: payload)
+                    await captureProcessZero(payload: payload, framing: framing)
                 case .nativeFilm:
                     if pipelineMode == .filmOnly {
-                        await renderAndSaveFilmV2(payload: payload)
+                        await renderAndSaveFilmV2(payload: payload, framing: framing)
                     } else {
-                        await renderAndSaveMaster(payload: payload)
+                        await renderAndSaveMaster(payload: payload, framing: framing)
                     }
                 case .appleProRAW, .appleMaxProcessed:
-                    await saveDirectAppleCapture(payload: payload, mode: mode)
+                    await saveDirectAppleCapture(payload: payload, mode: mode, framing: framing)
                 }
                 ActionBreadcrumb.write("capture:persist")
                 await refreshTelemetry()
@@ -1588,11 +1620,11 @@ final class AppState {
 
     /// Process Zero (Halide-style pure linear RAW): untouched 12-bit Bayer DNG + linear developed
     /// Process Zero HEIF are saved paired to Photos and persisted to the Darkroom session store.
-    private func captureProcessZero(payload: CapturedFramePayload) async {
+    private func captureProcessZero(payload: CapturedFramePayload, framing: CaptureFraming) async {
         guard let pipeline = ProcessZeroPipeline.shared else {
             lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
             lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             showPhotoSaveNotice("Process Zero Metal engine unavailable · saving RAW capture.")
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1608,7 +1640,7 @@ final class AppState {
         } catch {
             lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
             lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             showPhotoSaveNotice("Process Zero render failed · RAW capture saved.")
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1620,7 +1652,7 @@ final class AppState {
         }
         lastCapture = CaptureSummary(payload: payload, processZero: render)
         lastThumbnailData = render.encodedData ?? payload.heifData
-        await persistCaptureSession(payload: payload, depthMap: nil)
+        await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
         await saveCaptureToPhotos(
             encodedData: render.encodedData ?? payload.heifData,
             rawDNGData: payload.rawDNGData,
@@ -1631,12 +1663,12 @@ final class AppState {
 
     /// Apple ProRAW Max / Apple Max Processed: saves Apple's own untouched DNG (up to 48MP) or
     /// processed 10-bit HEIF/JPEG directly to Photos and persists the session for the Darkroom.
-    private func saveDirectAppleCapture(payload: CapturedFramePayload, mode: CaptureProcessingMode) async {
+    private func saveDirectAppleCapture(payload: CapturedFramePayload, mode: CaptureProcessingMode, framing: CaptureFraming) async {
         lastCapture = CaptureSummary(payload: payload, directMode: mode)
         switch mode {
         case .appleProRAW:
             lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             let hasRAW = payload.rawDNGData?.isEmpty == false
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1646,7 +1678,7 @@ final class AppState {
             )
         case .appleMaxProcessed:
             lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: nil,
@@ -1681,12 +1713,14 @@ final class AppState {
         } catch let error as PhotoKitSaveError {
             switch error {
             case .permissionDenied:
-                showPhotoSaveNotice("Photos access denied · render kept in CineGlass.")
-            case .encodingFailed, .saveFailed:
-                showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
+                showPhotoSaveNotice("Photos permission denied — enable Photos access in Settings · render kept in CineGlass.")
+            case .encodingFailed:
+                showPhotoSaveNotice("Couldn't encode the render · kept in CineGlass.")
+            case .saveFailed(let reason):
+                showPhotoSaveNotice("Couldn't save to Photos · \(reason)")
             }
         } catch {
-            showPhotoSaveNotice("Couldn't save to Photos · render kept in CineGlass.")
+            showPhotoSaveNotice("Couldn't save to Photos · \(error.localizedDescription)")
         }
     }
 
@@ -1710,13 +1744,13 @@ final class AppState {
     /// publishes the rendered preview and summary, then saves the encoded
     /// HEIC/JPEG + custom EXIF (`"pipeline": "Optical23+FilmV2"`) through PhotoKit.
     /// Falls back to the Stage 4 Film-only path when the master pipeline is unavailable.
-    private func renderAndSaveMaster(payload: CapturedFramePayload) async {
+    private func renderAndSaveMaster(payload: CapturedFramePayload, framing: CaptureFraming) async {
         guard
             let stock = selectedFilmStockProfile,
             let lens = selectedLens,
             let coordinator = MasterRenderCoordinator.shared
         else {
-            await renderAndSaveFilmV2(payload: payload)
+            await renderAndSaveFilmV2(payload: payload, framing: framing)
             return
         }
         let request = RenderRequest(
@@ -1724,7 +1758,7 @@ final class AppState {
             stock: stock,
             lens: lens,
             aperture: controlState.aperture,
-            manualFocalLengthMM: controlState.isFocalLengthManual ? controlState.targetFocalLength35mm : nil,
+            manualFocalLengthMM: controlState.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
             manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
             focusTapX: nil,
             focusTapY: nil,
@@ -1732,17 +1766,18 @@ final class AppState {
             qualityTier: .fullCinemaExport,
             applyGlare: true,
             applyDistortion: true,
-            cropZoomFactor: activeCropZoomFactor,
-            aspectRatioOption: selectedAspectRatio,
-            lensNativeGuide: lens.aspectRatioGuide,
-            captureOrientation: resolvedCaptureOrientation,
-            focusPointNormalized: nil
+            cropZoomFactor: framing.cropZoomFactor,
+            aspectRatioOption: framing.aspectRatio,
+            lensNativeGuide: framing.lensNativeGuide,
+            captureOrientation: framing.orientation,
+            focusPointNormalized: nil,
+            fullFrameFocalLength35mm: framing.physicalBaseFocalMm
         )
         let result: MasterRenderResult
         do {
             result = try await coordinator.render(payload: payload, request: request)
         } catch {
-            await renderAndSaveFilmV2(payload: payload)
+            await renderAndSaveFilmV2(payload: payload, framing: framing)
             return
         }
         // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
@@ -1752,7 +1787,7 @@ final class AppState {
         depthRuntime = await estimator.runtimeSnapshot()
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
         lastThumbnailData = result.encodedData ?? payload.heifData
-        await persistCaptureSession(payload: payload, depthMap: result.depthMap)
+        await persistCaptureSession(payload: payload, depthMap: result.depthMap, framing: framing)
         await saveCaptureToPhotos(
             encodedData: result.encodedData,
             rawDNGData: payload.rawDNGData,
@@ -1791,7 +1826,7 @@ final class AppState {
     ///
     /// If the first attempt fails (e.g. an over-sized / malformed preview payload), retries once
     /// with only the RAW / companion source bytes so every capture is still listed.
-    private func persistCaptureSession(payload: CapturedFramePayload, depthMap: MetricDepthMap?) async {
+    private func persistCaptureSession(payload: CapturedFramePayload, depthMap: MetricDepthMap?, framing: CaptureFraming) async {
         let lensID = selectedLens?.id ?? payload.metadata.lensID
         let stockID = selectedFilmStockProfile?.id ?? selectedFilmStock.rawValue
         let overrides = filmTimingOverrides()
@@ -1809,11 +1844,11 @@ final class AppState {
                 labTimingOverrides: overrides,
                 pipelineMode: pipelineMode,
                 filmEditSidecar: makeFilmEditSidecar(),
-                targetFocalLengthMm: controlState.targetFocalLength35mm,
-                physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
-                cropZoomFactor: activeCropZoomFactor,
-                aspectRatio: selectedAspectRatio,
-                captureOrientation: resolvedCaptureOrientation
+                targetFocalLengthMm: framing.targetFocalLengthMm,
+                physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
+                cropZoomFactor: framing.cropZoomFactor,
+                aspectRatio: framing.aspectRatio,
+                captureOrientation: framing.orientation
             )
             lastCaptureSessionId = record.id
         } catch {
@@ -1830,11 +1865,11 @@ final class AppState {
                     labTimingOverrides: overrides,
                     pipelineMode: pipelineMode,
                     filmEditSidecar: makeFilmEditSidecar(),
-                    targetFocalLengthMm: controlState.targetFocalLength35mm,
-                    physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
-                    cropZoomFactor: activeCropZoomFactor,
-                    aspectRatio: selectedAspectRatio,
-                    captureOrientation: resolvedCaptureOrientation
+                    targetFocalLengthMm: framing.targetFocalLengthMm,
+                    physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
+                    cropZoomFactor: framing.cropZoomFactor,
+                    aspectRatio: framing.aspectRatio,
+                    captureOrientation: framing.orientation
                 )
                 lastCaptureSessionId = record.id
             } catch {
@@ -1847,11 +1882,11 @@ final class AppState {
     /// summary, persists the session (always, including render-failure paths), then saves the
     /// rendered HEIC/JPEG + untouched RAW DNG + custom EXIF through PhotoKit. A Film V2 or Photos
     /// failure never drops the captured preview.
-    private func renderAndSaveFilmV2(payload: CapturedFramePayload) async {
+    private func renderAndSaveFilmV2(payload: CapturedFramePayload, framing: CaptureFraming) async {
         guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             showPhotoSaveNotice("Film V2 Metal engine unavailable · showing RAW preview.")
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1870,7 +1905,7 @@ final class AppState {
                 stock: stock,
                 lens: lens,
                 aperture: controlState.aperture,
-                manualFocalLengthMM: controlState.isFocalLengthManual ? controlState.targetFocalLength35mm : nil,
+                manualFocalLengthMM: controlState.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
                 manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
                 focusTapX: nil,
                 focusTapY: nil,
@@ -1878,17 +1913,18 @@ final class AppState {
                 qualityTier: .fullCinemaExport,
                 applyGlare: true,
                 applyDistortion: true,
-                cropZoomFactor: activeCropZoomFactor,
-                aspectRatioOption: selectedAspectRatio,
-                lensNativeGuide: lens.aspectRatioGuide,
-                captureOrientation: resolvedCaptureOrientation,
-                focusPointNormalized: nil
+                cropZoomFactor: framing.cropZoomFactor,
+                aspectRatioOption: framing.aspectRatio,
+                lensNativeGuide: framing.lensNativeGuide,
+                captureOrientation: framing.orientation,
+                focusPointNormalized: nil,
+                fullFrameFocalLength35mm: framing.physicalBaseFocalMm
             )
             if let result = try? await coordinator.render(payload: payload, request: request),
                let film = result.filmRender {
                 lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: film)
                 lastThumbnailData = film.encodedData ?? payload.heifData
-                await persistCaptureSession(payload: payload, depthMap: nil)
+                await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
                 await saveCaptureToPhotos(
                     encodedData: film.encodedData,
                     rawDNGData: payload.rawDNGData,
@@ -1904,7 +1940,7 @@ final class AppState {
         } catch {
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil)
+            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
             showPhotoSaveNotice("Film V2 render failed · showing RAW preview.")
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1917,7 +1953,7 @@ final class AppState {
 
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
         lastThumbnailData = render.encodedData ?? payload.heifData
-        await persistCaptureSession(payload: payload, depthMap: nil)
+        await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
         await saveCaptureToPhotos(
             encodedData: render.encodedData,
             rawDNGData: payload.rawDNGData,

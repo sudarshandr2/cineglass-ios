@@ -69,15 +69,21 @@ enum RawDemosaic {
     /// RAW data is demosaiced with the neutral filter recipe above. If that decode is
     /// pathological (or fails) and a companion HEIF/JPEG exists, the companion is decoded instead
     /// so a capture can never render as a blown-out white frame.
+    /// - Parameter orientationOverride: when supplied, forces the decoded RAW texture to that
+    ///   orientation instead of the DNG metadata orientation. `MasterRenderCoordinator` passes
+    ///   `.up` so its centered `AspectCropper.captureCropGeometry` crop/rotation is deterministic
+    ///   (raw landscape sensor buffer). `nil` keeps the metadata orientation (upright output for
+    ///   direct decoders such as Process Zero and the Film V2 fallback).
     static func makeLinearTexture(
         from payload: CapturedFramePayload,
-        device: MTLDevice
+        device: MTLDevice,
+        orientationOverride: CGImagePropertyOrientation? = nil
     ) throws -> MTLTexture {
         let companion = payload.heifData.flatMap { $0.isEmpty ? nil : $0 }
         if let raw = payload.rawDNGData, !raw.isEmpty {
             do {
                 let decoded = try autoreleasepool {
-                    try demosaicRAWWithHealth(data: raw, device: device)
+                    try demosaicRAWWithHealth(data: raw, device: device, orientationOverride: orientationOverride)
                 }
                 if decoded.health.isPathological, let companion {
                     if let fallback = try? autoreleasepool(invoking: {
@@ -108,7 +114,8 @@ enum RawDemosaic {
     static func demosaicRAWWithHealth(
         data: Data,
         device: MTLDevice,
-        neutralChromaticity: CGPoint? = nil
+        neutralChromaticity: CGPoint? = nil,
+        orientationOverride: CGImagePropertyOrientation? = nil
     ) throws -> (texture: MTLTexture, health: LinearExposureHealth) {
         // Render inside an autoreleasepool so CIRAWFilter / CIImage / CIContext ObjC temporaries
         // (and their full-resolution intermediate buffers) release before the Metal upload.
@@ -116,7 +123,11 @@ enum RawDemosaic {
             guard let filter = CIRAWFilter(imageData: data) else {
                 throw RawDemosaicError.rawFilterUnavailable
             }
-            configureNeutralFilter(filter, neutralChromaticity: neutralChromaticity)
+            configureNeutralFilter(
+                filter,
+                neutralChromaticity: neutralChromaticity,
+                orientationOverride: orientationOverride
+            )
 
             guard let outputImage = filter.outputImage else {
                 throw RawDemosaicError.rawFilterUnavailable
@@ -181,7 +192,8 @@ enum RawDemosaic {
     /// (`setDraftModeEnabled:` throws an unrecognized-selector exception on iOS 27).
     static func configureNeutralFilter(
         _ filter: CIRAWFilter,
-        neutralChromaticity: CGPoint? = nil
+        neutralChromaticity: CGPoint? = nil,
+        orientationOverride: CGImagePropertyOrientation? = nil
     ) {
         let rawFilter = filter
         func apply(_ selector: String, _ body: () -> Void) {
@@ -206,6 +218,14 @@ enum RawDemosaic {
         apply("setColorNoiseReductionAmount:") { rawFilter.colorNoiseReductionAmount = 0 }
         apply("setExtendedDynamicRangeAmount:") { rawFilter.extendedDynamicRangeAmount = 0 }
         apply("setGamutMappingEnabled:") { rawFilter.isGamutMappingEnabled = false }
+        // Optional deterministic sensor-buffer orientation (Stage 9B-Fix-1B2): the coordinator's
+        // crop path passes `.up` so the linear texture is always the raw landscape sensor buffer
+        // and `AspectCropper.captureCropGeometry` applies the single centered rotation + crop
+        // identically in capture, Darkroom preview and export. `nil` leaves CIRAWFilter's default
+        // (metadata) orientation intact for upright direct decoders (Process Zero, Film fallback).
+        if let orientationOverride {
+            apply("setOrientation:") { rawFilter.orientation = orientationOverride }
+        }
         // Highlight recovery (enabled by default in CIRAWFilter) reconstructs over-exposed
         // channels from neighboring data and avoids magenta sensor-clip artifacts, so it is left
         // at its default: the explicit `isHighlightRecoveryEnabled` toggle only exists in newer

@@ -150,6 +150,19 @@ actor DarkroomSessionStore {
             if let previewJPEGData, !previewJPEGData.isEmpty {
                 try write(previewJPEGData, to: directory.appendingPathComponent(Self.previewFileName))
             }
+            // Canonical framing (Stage 9B-Fix-1B2): the persisted crop is floored by the single
+            // formula `max(1, targetFocal / physicalBase)` so a capture can never be stored with an
+            // uncropped 1.0× zoom while its focal target exceeds the physical lens base — keeping
+            // Live View, capture, Darkroom preview and export 1:1. An explicit larger value from
+            // the caller is preserved.
+            let resolvedTarget = targetFocalLengthMm ?? payload.metadata.exifFocalLength35mm
+            let resolvedBase = physicalCameraBaseFocalMm ?? resolvedTarget
+            let canonicalCropZoom = AspectCropper.cropZoomFactor(
+                targetFocalLengthMm: resolvedTarget,
+                physicalBaseFocalMm: resolvedBase
+            )
+            let providedCropZoom = cropZoomFactor.isFinite ? max(1.0, cropZoomFactor) : 1.0
+            let resolvedCropZoom = max(providedCropZoom, canonicalCropZoom)
             let record = DarkroomSessionRecord(
                 id: id,
                 createdAt: createdAt,
@@ -167,9 +180,9 @@ actor DarkroomSessionStore {
                 pixelHeight: payload.pixelHeight,
                 depthSource: depthMap?.source,
                 filmEditSidecar: filmEditSidecar,
-                targetFocalLengthMm: targetFocalLengthMm,
-                physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
-                cropZoomFactor: cropZoomFactor,
+                targetFocalLengthMm: resolvedTarget,
+                physicalCameraBaseFocalMm: resolvedBase,
+                cropZoomFactor: resolvedCropZoom,
                 aspectRatio: aspectRatio,
                 captureOrientation: captureOrientation
             )

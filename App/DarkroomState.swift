@@ -989,7 +989,6 @@ final class DarkroomState {
             tapY = min(max(Int((point.y * Double(height)).rounded()), 0), max(height - 1, 0))
         }
         let focusNormalized = focusPoint.map { SIMD2<Float>(Float($0.x), Float($0.y)) }
-        let resolvedCropZoom = max(1.0, activeRecord?.cropZoomFactor ?? 1.0)
         return RenderRequest(
             mode: pipelineMode,
             stock: stock,
@@ -1003,12 +1002,38 @@ final class DarkroomState {
             qualityTier: tier,
             applyGlare: true,
             applyDistortion: true,
-            cropZoomFactor: resolvedCropZoom,
+            cropZoomFactor: capturedCropZoomFactor,
             aspectRatioOption: selectedAspectRatio,
-            lensNativeGuide: lens.aspectRatioGuide,
+            lensNativeGuide: capturedLensNativeGuide,
             captureOrientation: exportOrientation,
-            focusPointNormalized: focusNormalized
+            focusPointNormalized: focusNormalized,
+            fullFrameFocalLength35mm: activeRecord?.physicalCameraBaseFocalMm
         )
+    }
+
+    /// Canonical centered focal crop for the open session: the greater of the persisted
+    /// `cropZoomFactor` and the canonical `max(1, targetFocal / physicalBase)` derivation from the
+    /// record's persisted focal pair — a capture can never open uncropped (Stage 9B-Fix-1B2).
+    private var capturedCropZoomFactor: Double {
+        guard let record = activeRecord else { return 1.0 }
+        let canonical = AspectCropper.cropZoomFactor(
+            targetFocalLengthMm: record.targetFocalLengthMm,
+            physicalBaseFocalMm: record.physicalCameraBaseFocalMm
+        )
+        return max(max(1.0, record.cropZoomFactor), canonical)
+    }
+
+    /// Native aspect guide of the lens the session was CAPTURED with. `.native` working aspect
+    /// resolves against this guide so retroactive lens swaps update the optical rendering without
+    /// ever reframing the captured crop or its depth alignment.
+    private var capturedLensNativeGuide: String {
+        let capturedID = activeRecord?.captureMetadata.lensID ?? activeBaseMetadata?.lensID
+        if let capturedID,
+           let lens = lensCatalog.first(where: { $0.id == capturedID })
+            ?? lenses.first(where: { $0.id == capturedID }) {
+            return lens.aspectRatioGuide
+        }
+        return selectedLens?.aspectRatioGuide ?? "3:2"
     }
 
     /// Builds a `CapturedFramePayload` from the active session's original bytes with metadata
@@ -1059,7 +1084,7 @@ final class DarkroomState {
         let width = fullPixelWidth > 0 ? fullPixelWidth : record.pixelWidth
         let height = fullPixelHeight > 0 ? fullPixelHeight : record.pixelHeight
         guard width > 0, height > 0 else { return nil }
-        let guide = selectedLens?.aspectRatioGuide ?? "3:2"
+        let guide = capturedLensNativeGuide
         let aspect = AspectCropper.resolvedLandscapeAspectRatio(
             option: selectedAspectRatio,
             lensNativeGuide: guide
@@ -1070,7 +1095,7 @@ final class DarkroomState {
             orientation: exportOrientation,
             aspectLandscapeRatio: aspect,
             lensNativeGuide: guide,
-            cropZoomFactor: record.cropZoomFactor
+            cropZoomFactor: capturedCropZoomFactor
         )
     }
 

@@ -48,12 +48,16 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var grainStrength: Float = 0.0
 
     /// Exact digital crop ratio from the selected focal length to the physical lens base.
-    /// `27mm` on the `24mm` Main sensor = `1.125×`, `35mm` = `35 / 24`.
+    /// Single canonical formula (shared with `AppState.activeCropZoomFactor`, the capture
+    /// `RenderRequest` and the persisted Darkroom session):
+    /// `max(1, lens.equivalent35mmFocalLength / physicalCameraBaseFocalMm)` — `HC 80` 51mm on the
+    /// `24mm` Main = `2.125×`, `Q 28` = `1.17×`, `35mm` = `1.458×`, `< 24mm` on `13mm` Ultra Wide
+    /// = `max(1, eq / 13)`.
     var cropZoomFactor: Double {
-        let target = targetFocalLengthMm
-        let base = physicalCameraBaseFocalMm
-        guard target.isFinite, base.isFinite, target > 0, base > 0 else { return 1.0 }
-        return max(1.0, target / base)
+        AspectCropper.cropZoomFactor(
+            targetFocalLengthMm: targetFocalLengthMm,
+            physicalBaseFocalMm: physicalCameraBaseFocalMm
+        )
     }
 
     /// Alias used by the live-view framing math and tests.

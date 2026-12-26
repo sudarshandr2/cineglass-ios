@@ -171,40 +171,26 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 x: min(max(location.x / view.bounds.width, 0), 1),
                 y: min(max(location.y / view.bounds.height, 0), 1)
             )
-            // Both the drawable (pixels) and the source frame (texture texels) are normalized
-            // consistently: viewport = drawableSize in pixels, textureSize = frame pixel dims.
-            let sensorAspect = parent.broker.latestFrameLandscapeAspectRatio ?? parent.resolvedSensorLandscapeAspectRatio
-            let steps = parent.configuration.rotationSteps
-            let crop = AspectCropper.normalizedDisplayCrop(
-                workingLandscapeAspectRatio: parent.configuration.workingAspectRatio,
-                rotationSteps: steps,
-                sensorLandscapeAspectRatio: sensorAspect,
-                cropZoomFactor: parent.configuration.cropZoomFactor
-            )
-            // Mirror the shader's centered aspect-fit: map the drawable tap into the fitted working
-            // frame and ignore taps on Matte Obsidian letterbox / pillarbox bars.
-            let workingAspect = LivePreviewUniforms.workingDisplayAspectRatio(
-                rotationSteps: steps,
-                sensorLandscapeAspectRatio: sensorAspect,
-                crop: crop
-            )
+            // The renderer's viewport is the drawable (pixels) and the frame textures are the raw
+            // sensor pixel dimensions, so the tap is inverted through the exact same centered
+            // pipeline the fragment shader runs (`LivePreviewUniforms.sensorNormalizedPoint`):
+            // centered aspect-fit -> centered focal/aspect crop -> centered orientation rotation.
             let drawable = view.drawableSize.width > 0 && view.drawableSize.height > 0
                 ? view.drawableSize
                 : CGSize(width: view.bounds.width * view.contentScaleFactor, height: view.bounds.height * view.contentScaleFactor)
-            let fit = LivePreviewUniforms.aspectFitNormalizedRect(
-                workingDisplayAspect: workingAspect,
+            // Only the landscape sensor aspect enters the transform (`normalizedSensorSize` keeps
+            // width >= height), so the frame's live aspect is sufficient.
+            let sensorAspect = parent.broker.latestFrameLandscapeAspectRatio ?? parent.resolvedSensorLandscapeAspectRatio
+            let sensorWidth = 4000
+            let sensorHeight = max(Int((Double(sensorWidth) / max(sensorAspect, 0.05)).rounded()), 1)
+            guard let sensorPoint = LivePreviewUniforms.sensorNormalizedPoint(
+                forViewNormalized: viewNormalized,
+                configuration: parent.configuration,
                 drawableWidth: max(Int(drawable.width.rounded()), 1),
-                drawableHeight: max(Int(drawable.height.rounded()), 1)
-            )
-            let frameX = (viewNormalized.x - fit.origin.x) / max(fit.width, 1e-6)
-            let frameY = (viewNormalized.y - fit.origin.y) / max(fit.height, 1e-6)
-            guard frameX >= 0, frameX <= 1, frameY >= 0, frameY <= 1 else { return }
-            let frameNormalized = CGPoint(x: frameX, y: frameY)
-            let sensorPoint = AspectCropper.sensorNormalizedPoint(
-                fromViewNormalized: frameNormalized,
-                rotationSteps: steps,
-                normalizedCrop: crop
-            )
+                drawableHeight: max(Int(drawable.height.rounded()), 1),
+                sensorWidth: sensorWidth,
+                sensorHeight: sensorHeight
+            ) else { return }
             parent.onTapToFocusAtPoint(sensorPoint, location)
         }
 

@@ -27,8 +27,10 @@ struct CaptureThumbnailButton: View {
                         .frame(width: diameter, height: diameter)
                         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 } else {
-                    Image(systemName: "camera.aperture")
-                        .font(.system(size: diameter * 0.40, weight: .medium))
+                    // Empty placeholder uses a photo-stack glyph — never the aperture glyph, which
+                    // belongs to the Lens & Aperture control (right rail in Landscape).
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: diameter * 0.38, weight: .medium))
                         .foregroundStyle(ThemeTokens.opticalWhite)
                         .frame(width: diameter, height: diameter)
                 }
