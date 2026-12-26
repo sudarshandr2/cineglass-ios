@@ -314,7 +314,10 @@ struct DebugLogsSheet: View {
     }
 
     private var shareButton: some View {
-        ShareLink(item: LogSharePayload(text: exportText)) {
+        ShareLink(
+            item: LogSharePayload(text: exportText),
+            preview: SharePreview("CineGlass Debug Logs", image: Image(systemName: "doc.text"))
+        ) {
             actionLabel(title: "Share .txt", systemImage: "square.and.arrow.up", tint: ThemeTokens.opticalWhite)
         }
         .buttonStyle(CineGlassPressStyle())
