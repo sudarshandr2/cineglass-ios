@@ -1124,7 +1124,7 @@ actor OpticalPipeline {
         rotationSteps: Int,
         targetWidth: Int,
         targetHeight: Int
-    ) async throws -> MTLTexture {
+    ) async throws -> sending MTLTexture {
         let outW = max(targetWidth, 1)
         let outH = max(targetHeight, 1)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
