@@ -106,6 +106,7 @@ enum OpticalKernelName {
     // LensFinishing.metal
     static let opticalCopy = "opticalCopyKernel"
     static let opticalResample = "opticalResampleKernel"
+    static let opticalCropResample = "opticalCropResampleKernel"
     static let opticalClear = "opticalClearKernel"
     static let lensVignetteTint = "lensVignetteTintKernel"
     static let glareDownsample = "glareDownsampleKernel"
@@ -130,7 +131,7 @@ enum OpticalKernelName {
         bokehSplatNorm, bokehSplatLink, bokehSplatAccumulate,
         mapDefringeMorph, mapDefringeMeanPartials, mapDefringeMeanFinalize,
         mapDefringeGaussianH, mapDefringeGaussianV, mapDefringeSolve, mapDefringePremul,
-        opticalCopy, opticalResample, opticalClear, lensVignetteTint, glareDownsample,
+        opticalCopy, opticalResample, opticalCropResample, opticalClear, lensVignetteTint, glareDownsample,
         glareBlurH, glareBlurV, glareComposite, distortionWarp, opticalSrgbExport
     ]
 }
@@ -1112,6 +1113,79 @@ actor OpticalPipeline {
     nonisolated static func sanitizedLinearValue(_ value: Float, ceiling: Float = 64.0) -> Float {
         guard value.isFinite else { return 0 }
         return min(max(value, 0.0), max(ceiling, 0.0))
+    }
+
+    /// Crops (and optionally quarter-turn rotates) a scene-linear texture to an exact centered
+    /// focal-length + aspect-ratio rectangle, bilinearly resampled into `targetWidth × targetHeight`.
+    /// Shared by Darkroom preview and full-resolution export so both match Live View 1:1.
+    func cropResample(
+        texture: sending MTLTexture,
+        cropNormalized: CGRect,
+        rotationSteps: Int,
+        targetWidth: Int,
+        targetHeight: Int
+    ) async throws -> MTLTexture {
+        let outW = max(targetWidth, 1)
+        let outH = max(targetHeight, 1)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: outW,
+            height: outH,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let output = device.makeTexture(descriptor: descriptor) else {
+            throw OpticalPipelineError.textureAllocationFailed
+        }
+        let steps = UInt32(((rotationSteps % 4) + 4) % 4)
+        let uniforms = BlurUniforms(
+            image: SIMD4<UInt32>(UInt32(clamping: outW), UInt32(clamping: outH), steps, 0),
+            params: SIMD4<Float>(
+                Float(cropNormalized.origin.x),
+                Float(cropNormalized.origin.y),
+                Float(cropNormalized.size.width),
+                Float(cropNormalized.size.height)
+            )
+        )
+        let commandBuffer = try makeCommandBuffer()
+        try encode2D(commandBuffer, kernel: OpticalKernelName.opticalCropResample, width: outW, height: outH) { encoder in
+            encoder.setTexture(texture, index: 0)
+            bindUniform(uniforms, to: encoder, index: 0)
+            encoder.setTexture(output, index: 1)
+        }
+        try await commitAndWait(commandBuffer)
+        return output
+    }
+
+    /// Estimates full-frame metric depth for `texture` (Stage 1–5 CoreML / fallback) without
+    /// running the optical graph. Used by `MasterRenderCoordinator` to keep cached session depth
+    /// in full-sensor coordinates before applying the centered focal/aspect crop.
+    func estimateMetricDepth(
+        from texture: MTLTexture,
+        exifFocalLength35mm: Double?,
+        depthArchive: DepthMapArchive?,
+        qualityTier: RenderQualityTier
+    ) async throws -> MetricDepthMap {
+        let probe = try await makeDepthRGBProbe(from: texture)
+        let input = DepthEstimationInput(
+            width: probe.width,
+            height: probe.height,
+            rgbLinear: probe.rgb,
+            exifFocalLength35mm: exifFocalLength35mm,
+            depthArchive: depthArchive
+        )
+        let depthQuality: DepthPro2QualityMode = qualityTier == .interactivePreview
+            ? .standard
+            : .ultraExport
+        do {
+            return try await depthEstimator.estimateMetricDepth(
+                for: input,
+                qualityMode: depthQuality
+            )
+        } catch {
+            throw OpticalPipelineError.depthEstimationFailed(error.localizedDescription)
+        }
     }
 
     /// Darkroom interactive preview source: GPU-downsamples a demosaiced linear texture to

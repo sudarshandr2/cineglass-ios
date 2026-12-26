@@ -11,7 +11,7 @@ struct LivePreviewUniforms: Sendable, Equatable {
     var halation: SIMD4<Float>   // x=threshold, y=strength, z=radius, w=peakingThreshold
     var extra: SIMD4<Float>      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
     var crop: SIMD4<Float>       // x=originX, y=originY, z=width, w=height (normalized rotated-frame crop)
-    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange), w=reserved
+    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange, bit1 filmLUT), w=grainStrength float bits
 
     /// Landscape-normalized sensor dimensions (`width >= height`) + display rotation steps.
     ///
@@ -82,8 +82,11 @@ struct LivePreviewUniforms: Sendable, Equatable {
         let crop = AspectCropper.normalizedDisplayCrop(
             workingLandscapeAspectRatio: configuration.workingAspectRatio,
             rotationSteps: configuration.rotationSteps,
-            sensorLandscapeAspectRatio: Double(sensor.width) / Double(sensor.height)
+            sensorLandscapeAspectRatio: Double(sensor.width) / Double(sensor.height),
+            cropZoomFactor: configuration.cropZoomFactor
         )
+        let flags: UInt32 = (fullRange ? 1 : 0) | (configuration.usesFilmLUT ? 2 : 0)
+        let grainBits = configuration.grainStrength.bitPattern
         return LivePreviewUniforms(
             viewport: SIMD4<Float>(
                 Float(max(drawableWidth, 1)),
@@ -124,8 +127,8 @@ struct LivePreviewUniforms: Sendable, Equatable {
             meta: SIMD4<UInt32>(
                 UInt32(clamping: sensor.width),
                 UInt32(clamping: sensor.height),
-                fullRange ? 1 : 0,
-                0
+                flags,
+                grainBits
             )
         )
     }

@@ -13,20 +13,27 @@ using namespace metal;
 //         active CaptureProcessingMode look, Tungsten Amber focus peaking
 //         when MF is active, sRGB display encoding.
 //
-// Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4) in LivePreviewRenderer.swift.
-// extra.w carries the selected film stock's saturation (1.0 = neutral) and
-// meta.xy carries landscape-normalized source dimensions (meta.z bit0 = full range).
+// Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4).
+// extra.w carries the selected film stock's saturation (legacy fallback),
+// meta.z bit0 = full range / bit1 = 33³ Film V2 3D LUT active, and
+// meta.w carries the live film grain strength as float bits.
 // ===========================================================================
 
 struct LivePreviewUniforms {
-    float4 viewport;   // x=drawableWidth, y=drawableHeight, z=rotationSteps, w=focusPeaking (0/1)
+    float4 viewport;   // x=drawableWidth(px), y=drawableHeight(px), z=rotationSteps, w=focusPeaking (0/1)
     float4 look;       // x=mode (0 processZero,1 nativeFilm,2 appleProRAW,3 appleMaxProcessed), y=vignette, z=tintStrength, w=glareStrength
     float4 tint;       // rgb glass tint, w=distortionK1
     float4 halation;   // x=threshold, y=strength, z=radius, w=peakingThreshold
     float4 extra;      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
-    float4 crop;       // x=originX, y=originY, z=width, w=height (normalized center crop of the rotated frame)
-    uint4 meta;        // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags (bit0=fullRange), w=reserved
+    float4 crop;       // x=originX, y=originY, z=width, w=height (normalized centered crop incl. focal zoom)
+    uint4 meta;        // x=sourceWidth, y=sourceHeight (landscape), z=flags, w=grainStrength float bits
 };
+
+inline uint liveHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
 
 inline float3 liveEncodeSRGB(float3 x) {
     x = clamp(x, float3(0.0f), float3(1.0f));
@@ -164,6 +171,7 @@ inline float4 liveCompositePixel(
     texture2d<float, access::sample> yTex,
     texture2d<float, access::sample> cbcrTex,
     texture2d<float, access::sample> glowTex,
+    texture3d<float, access::sample> lutTex,
     constant LivePreviewUniforms& u
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -193,9 +201,11 @@ inline float4 liveCompositePixel(
             return float4(0.035f, 0.035f, 0.043f, 1.0f);
         }
     }
-    // Working aspect crop inside the rotated sensor frame.
+    // Working aspect crop (centered) inside the rotated sensor frame. The crop already includes
+    // the exact focal-length zoomRatio = max(1, targetFocal / physicalBase). Orientation is
+    // applied ONCE here by inverse-rotating around UV center (0.5, 0.5).
     float2 rotatedUV = u.crop.xy + frameUV * u.crop.zw;
-    // Subtle radial distortion around the crop center.
+    // Subtle radial distortion around the frame center.
     float k1 = u.tint.w;
     float2 centered = rotatedUV - float2(0.5f);
     float r2 = dot(centered, centered);
@@ -207,39 +217,47 @@ inline float4 liveCompositePixel(
     float ySample = yTex.sample(s, rawUV).r;
     float2 cbcrSample = cbcrTex.sample(s, rawUV).rg;
     float3 displayIn = clamp(liveYCbCrToDisplay(ySample, cbcrSample, fullRange), float3(0.0f), float3(1.0f));
-    float3 linear = liveDecodeSRGB(displayIn);
 
     int mode = int(u.look.x + 0.5f);
     float contrast = max(u.extra.y, 0.5f);
+    bool useFilmLUT = (u.meta.z & 2u) != 0u;
+    float3 linear;
 
-    // Active CaptureProcessingMode look (live approximation, never a full 23-stage pass).
-    if (mode == 1) {
-        // Native Film: filmic exposure + gentle shoulder + warm highlight bias.
-        linear *= 1.04f;
-        float y = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
-        float3 logc = log2(max(linear, float3(1e-5f)) / 0.18f) * contrast;
-        linear = max(0.18f * exp2(logc), float3(0.0f));
-        linear = mix(float3(y), linear, 0.96f);
-        linear *= mix(float3(1.0f), float3(1.025f, 1.0f, 0.975f), smoothstep(0.35f, 0.95f, y));
-    } else if (mode == 0) {
-        // Process Zero: honest neutral linear response + soft highlight shoulder.
-        linear *= 1.02f * contrast;
-    } else if (mode == 2) {
-        // Apple ProRAW: flat, low-contrast neutral preview.
-        linear = pow(max(linear, float3(1e-5f)), float3(1.0f / max(contrast, 0.6f)));
-        linear *= 0.97f;
-        linear += float3(0.012f);
+    if (useFilmLUT) {
+        // 33³ Film V2 3D LUT baked from CAT16, H&D curves, DIR matrix, print/dye curves,
+        // B&W luminance weights and Film Lab printer lights. Hardware trilinear filtering.
+        constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        constexpr float lutSize = 33.0f;
+        float3 lutCoord = (clamp(displayIn, float3(0.0f), float3(1.0f)) * (lutSize - 1.0f) + 0.5f) / lutSize;
+        float3 filmDisplay = clamp(lutTex.sample(lutSampler, lutCoord).rgb, float3(0.0f), float3(1.0f));
+        linear = liveDecodeSRGB(filmDisplay);
     } else {
-        // Apple Max Processed: Apple's standard contrasty ISP-like look.
-        linear = pow(max(linear, float3(0.0f)), float3(contrast));
-    }
+        linear = liveDecodeSRGB(displayIn);
 
-    // Film stock saturation from the selected catalog profile (0 = B&W Tri-X, 1 = neutral,
-    // > 1 = Velvia); `extra.w == 1.0` for the legacy/unstocked live configuration.
-    float stockSaturation = clamp(u.extra.w, 0.0f, 1.5f);
-    if (abs(stockSaturation - 1.0f) > 1e-4f) {
-        float luma = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
-        linear = max(float3(luma) + (linear - float3(luma)) * stockSaturation, float3(0.0f));
+        // Legacy synchronous look when no film stock LUT is bound (modes / unit tests).
+        if (mode == 1) {
+            linear *= 1.04f;
+            float y = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
+            float3 logc = log2(max(linear, float3(1e-5f)) / 0.18f) * contrast;
+            linear = max(0.18f * exp2(logc), float3(0.0f));
+            linear = mix(float3(y), linear, 0.96f);
+            linear *= mix(float3(1.0f), float3(1.025f, 1.0f, 0.975f), smoothstep(0.35f, 0.95f, y));
+        } else if (mode == 0) {
+            linear *= 1.02f * contrast;
+        } else if (mode == 2) {
+            linear = pow(max(linear, float3(1e-5f)), float3(1.0f / max(contrast, 0.6f)));
+            linear *= 0.97f;
+            linear += float3(0.012f);
+        } else {
+            linear = pow(max(linear, float3(0.0f)), float3(contrast));
+        }
+
+        // Film stock saturation from the selected catalog profile (legacy/unstocked paths).
+        float stockSaturation = clamp(u.extra.w, 0.0f, 1.5f);
+        if (abs(stockSaturation - 1.0f) > 1e-4f) {
+            float luma = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
+            linear = max(float3(luma) + (linear - float3(luma)) * stockSaturation, float3(0.0f));
+        }
     }
 
     // Live LensProfile character: glass tint + cos^4-style vignette.
@@ -263,6 +281,22 @@ inline float4 liveCompositePixel(
     float3 over = knee + head * tanh((linear - knee) / head);
     float3 compressed = select(over, linear, linear <= float3(knee));
     float3 display = liveEncodeSRGB(clamp(compressed, float3(0.0f), float3(1.0f)));
+
+    // Lightweight live film grain (luminance-weighted, deterministic, zero per-frame CPU cost).
+    float grainStrength = as_type<float>(u.meta.w);
+    if (grainStrength > 1e-5f && isfinite(grainStrength)) {
+        float2 pixelPos = floor(clamp(viewUV, float2(0.0f), float2(1.0f)) * max(u.viewport.xy, float2(1.0f)));
+        uint px = uint(pixelPos.x);
+        uint py = uint(pixelPos.y);
+        uint h1 = liveHash(px * 1973u + py * 9277u + 26699u);
+        uint h2 = liveHash(px * 6857u + py * 4139u + 1013u);
+        float n1 = float(h1 >> 8u) * (1.0f / 16777216.0f);
+        float n2 = float(h2 >> 8u) * (1.0f / 16777216.0f);
+        float noise = (n1 + n2) - 1.0f;
+        float lumaD = dot(display, float3(0.2126f, 0.7152f, 0.0722f));
+        float grainWeight = sqrt(clamp(lumaD * (1.0f - lumaD) * 4.0f, 0.0f, 1.0f));
+        display = clamp(display + float3(noise) * grainStrength * grainWeight, float3(0.0f), float3(1.0f));
+    }
 
     // Live focus peaking in Tungsten Amber (#F5A623) while MF is active.
     if (u.viewport.w > 0.5f) {
@@ -304,9 +338,10 @@ fragment float4 liveViewfinderFragment(
     constant LivePreviewUniforms& u [[buffer(0)]],
     texture2d<float, access::sample> yTex    [[texture(0)]],
     texture2d<float, access::sample> cbcrTex [[texture(1)]],
-    texture2d<float, access::sample> glowTex [[texture(2)]]
+    texture2d<float, access::sample> glowTex [[texture(2)]],
+    texture3d<float, access::sample> lutTex  [[texture(3)]]
 ) {
-    return liveCompositePixel(in.uv, yTex, cbcrTex, glowTex, u);
+    return liveCompositePixel(in.uv, yTex, cbcrTex, glowTex, lutTex, u);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +352,7 @@ kernel void liveViewfinderTestKernel(
     texture2d<float, access::sample> cbcrTex [[texture(1)]],
     texture2d<float, access::sample> glowTex [[texture(2)]],
     texture2d<float, access::write>  outTex  [[texture(3)]],
+    texture3d<float, access::sample> lutTex  [[texture(4)]],
     constant LivePreviewUniforms&    u       [[buffer(0)]],
     uint2                            gid     [[thread_position_in_grid]]
 ) {
@@ -324,5 +360,5 @@ kernel void liveViewfinderTestKernel(
         return;
     }
     float2 uv = (float2(gid) + 0.5f) / float2(outTex.get_width(), outTex.get_height());
-    outTex.write(liveCompositePixel(uv, yTex, cbcrTex, glowTex, u), gid);
+    outTex.write(liveCompositePixel(uv, yTex, cbcrTex, glowTex, lutTex, u), gid);
 }

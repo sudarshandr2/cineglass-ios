@@ -418,7 +418,7 @@ final class AppState {
         haptics.play(.manualTick)
     }
 
-    /// Current live Metal viewfinder configuration (active mode, lens, stock, MF peaking, aspect crop).
+    /// Current live Metal viewfinder configuration (active mode, lens, stock, focal crop, MF peaking, aspect crop).
     var livePreviewConfiguration: LivePreviewConfiguration {
         LivePreviewConfiguration.make(
             processingMode: captureMode,
@@ -427,7 +427,10 @@ final class AppState {
             lens: selectedLens,
             aspectOption: selectedAspectRatio,
             orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation,
-            stock: selectedFilmStockProfile
+            stock: selectedFilmStockProfile,
+            targetFocalLength35mm: controlState.targetFocalLength35mm,
+            physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
+            filmLab: filmLab
         )
     }
 
@@ -530,6 +533,30 @@ final class AppState {
             return match
         }
         return physicalLenses.first
+    }
+
+    /// Native 35mm-equivalent base focal length of the active physical lens (`13` / `24` / `100`).
+    var activePhysicalBaseFocalMm: Double {
+        activePhysicalLens?.nativeFocalLength35mm ?? geometry.wideFocalLength35mm
+    }
+
+    /// Exact centered focal crop shared by Live View, Darkroom preview and export.
+    var activeCropZoomFactor: Double {
+        AspectCropper.cropZoomFactor(
+            targetFocalLengthMm: controlState.targetFocalLength35mm,
+            physicalBaseFocalMm: activePhysicalBaseFocalMm
+        )
+    }
+
+    /// Capture orientation resolved from the interface orientation / video rotation angle.
+    var resolvedCaptureOrientation: CameraInterfaceOrientation {
+        if interfaceOrientation != .unknown { return interfaceOrientation }
+        switch AspectCropper.rotationSteps(forVideoRotationAngle: videoRotationAngle) {
+        case 1: return .portrait
+        case 2: return .landscapeLeft
+        case 3: return .portraitUpsideDown
+        default: return .landscapeRight
+        }
     }
 
     private var currentSupportedDimensions: [PhotoDimensions] {
@@ -1704,7 +1731,12 @@ final class AppState {
             overrides: filmTimingOverrides(),
             qualityTier: .fullCinemaExport,
             applyGlare: true,
-            applyDistortion: true
+            applyDistortion: true,
+            cropZoomFactor: activeCropZoomFactor,
+            aspectRatioOption: selectedAspectRatio,
+            lensNativeGuide: lens.aspectRatioGuide,
+            captureOrientation: resolvedCaptureOrientation,
+            focusPointNormalized: nil
         )
         let result: MasterRenderResult
         do {
@@ -1729,9 +1761,8 @@ final class AppState {
         )
     }
 
-    /// Builds the non-destructive Chromagraph sidecar persisted with every capture
-    /// (`session.json -> filmEditSidecar`): Film Lab EV / contrast / halation / grain plus the
-    /// locked manual white-balance shift relative to 5500K.
+    /// Legacy Stage 9B sidecar builder (kept only for backward-compatible `session.json`
+    /// provenance; Darkroom export never reads it and always renders through `MasterRenderCoordinator`).
     private func makeFilmEditSidecar() -> FilmEditSidecar {
         let exposure = Float(filmLab.negativeExposureEV ?? 0.0)
         let temperature: Float = controlState.whiteBalanceMode == .manual
@@ -1777,7 +1808,12 @@ final class AppState {
                 filmStockId: stockID,
                 labTimingOverrides: overrides,
                 pipelineMode: pipelineMode,
-                filmEditSidecar: makeFilmEditSidecar()
+                filmEditSidecar: makeFilmEditSidecar(),
+                targetFocalLengthMm: controlState.targetFocalLength35mm,
+                physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
+                cropZoomFactor: activeCropZoomFactor,
+                aspectRatio: selectedAspectRatio,
+                captureOrientation: resolvedCaptureOrientation
             )
             lastCaptureSessionId = record.id
         } catch {
@@ -1793,7 +1829,12 @@ final class AppState {
                     filmStockId: stockID,
                     labTimingOverrides: overrides,
                     pipelineMode: pipelineMode,
-                    filmEditSidecar: makeFilmEditSidecar()
+                    filmEditSidecar: makeFilmEditSidecar(),
+                    targetFocalLengthMm: controlState.targetFocalLength35mm,
+                    physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
+                    cropZoomFactor: activeCropZoomFactor,
+                    aspectRatio: selectedAspectRatio,
+                    captureOrientation: resolvedCaptureOrientation
                 )
                 lastCaptureSessionId = record.id
             } catch {
@@ -1821,6 +1862,42 @@ final class AppState {
             return
         }
         let overrides = filmTimingOverrides()
+        // Route `.filmOnly` through the master coordinator when available so the exact centered
+        // focal + aspect crop persisted with the session is applied identically to Darkroom/export.
+        if let coordinator = MasterRenderCoordinator.shared, let lens = selectedLens {
+            let request = RenderRequest(
+                mode: .filmOnly,
+                stock: stock,
+                lens: lens,
+                aperture: controlState.aperture,
+                manualFocalLengthMM: controlState.isFocalLengthManual ? controlState.targetFocalLength35mm : nil,
+                manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
+                focusTapX: nil,
+                focusTapY: nil,
+                overrides: overrides,
+                qualityTier: .fullCinemaExport,
+                applyGlare: true,
+                applyDistortion: true,
+                cropZoomFactor: activeCropZoomFactor,
+                aspectRatioOption: selectedAspectRatio,
+                lensNativeGuide: lens.aspectRatioGuide,
+                captureOrientation: resolvedCaptureOrientation,
+                focusPointNormalized: nil
+            )
+            if let result = try? await coordinator.render(payload: payload, request: request),
+               let film = result.filmRender {
+                lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: film)
+                lastThumbnailData = film.encodedData ?? payload.heifData
+                await persistCaptureSession(payload: payload, depthMap: nil)
+                await saveCaptureToPhotos(
+                    encodedData: film.encodedData,
+                    rawDNGData: payload.rawDNGData,
+                    rawIsPrimary: false,
+                    missingDataNotice: "Film V2 rendered, but export encoding failed."
+                )
+                return
+            }
+        }
         let render: FilmRenderOutput
         do {
             render = try await pipeline.render(payload: payload, stock: stock, overrides: overrides)

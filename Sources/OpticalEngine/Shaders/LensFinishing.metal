@@ -87,6 +87,54 @@ kernel void opticalResampleKernel(
     dst.write(float4(max(value.rgb, float3(0.0f)), 1.0f), gid);
 }
 
+// ---------------------------------------------------------------------------
+// Exact centered crop + optional quarter-turn rotation + resample.
+//
+// BlurUniforms.image  = (dstWidth, dstHeight, rotationSteps, 0)
+// BlurUniforms.params = (cropOriginX, cropOriginY, cropWidth, cropHeight) in the display frame
+// ---------------------------------------------------------------------------
+
+inline float2 opticalCropRawUV(float2 displayUV, uint steps) {
+    uint k = steps & 3u;
+    float2 raw;
+    if (k == 1u) {
+        raw = float2(displayUV.y, 1.0f - displayUV.x);
+    } else if (k == 2u) {
+        raw = float2(1.0f - displayUV.x, 1.0f - displayUV.y);
+    } else if (k == 3u) {
+        raw = float2(1.0f - displayUV.y, displayUV.x);
+    } else {
+        raw = displayUV;
+    }
+    return clamp(raw, float2(0.0f), float2(1.0f));
+}
+
+kernel void opticalCropResampleKernel(
+    texture2d<float, access::read> src [[texture(0)]],
+    constant BlurUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint dstW = u.image.x;
+    uint dstH = u.image.y;
+    if (gid.x >= dstW || gid.y >= dstH) {
+        return;
+    }
+    uint steps = u.image.z & 3u;
+    float2 dstUV = (float2(gid) + 0.5f) / float2(max(dstW, 1u), max(dstH, 1u));
+    float2 displayUV = u.params.xy + dstUV * u.params.zw;
+    float2 rawUV = opticalCropRawUV(displayUV, steps);
+    float fullW = float(src.get_width());
+    float fullH = float(src.get_height());
+    float2 p = rawUV * float2(fullW, fullH) - float2(0.5f);
+    float4 value = finishBilinearRead(src, p);
+    float3 rgb = max(value.rgb, float3(0.0f));
+    if (!isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z)) {
+        rgb = float3(0.0f);
+    }
+    dst.write(float4(rgb, 1.0f), gid);
+}
+
 kernel void opticalClearKernel(
     constant uint4& dims [[buffer(0)]],
     texture2d<float, access::write> dst [[texture(0)]],

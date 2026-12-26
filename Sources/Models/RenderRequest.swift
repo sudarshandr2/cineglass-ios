@@ -105,6 +105,16 @@ struct RenderRequest: Sendable, Equatable {
     let maxCoCPx: Double?
     let backgroundSamplesOverride: Int?
     let foregroundSamplesOverride: Int?
+    /// Exact centered focal crop (`max(1, targetFocal / physicalBase)`) persisted per session.
+    let cropZoomFactor: Double
+    /// Working aspect-ratio crop (resolved against `lensNativeGuide`); `nil` = no aspect crop.
+    let aspectRatioOption: AspectRatioOption?
+    /// Lens-native aspect guide used to resolve `.native`.
+    let lensNativeGuide: String
+    /// Capture interface orientation used to center/rotate the crop to upright output.
+    let captureOrientation: CameraInterfaceOrientation
+    /// Tap-to-focus point normalized in the rendered (cropped) frame (`nil` = use legacy pixels).
+    let focusPointNormalized: SIMD2<Float>?
 
     init(
         mode: PipelineMode = .cinemaFull,
@@ -121,7 +131,12 @@ struct RenderRequest: Sendable, Equatable {
         applyDistortion: Bool = true,
         maxCoCPx: Double? = nil,
         backgroundSamplesOverride: Int? = nil,
-        foregroundSamplesOverride: Int? = nil
+        foregroundSamplesOverride: Int? = nil,
+        cropZoomFactor: Double = 1.0,
+        aspectRatioOption: AspectRatioOption? = nil,
+        lensNativeGuide: String = "3:2",
+        captureOrientation: CameraInterfaceOrientation = .unknown,
+        focusPointNormalized: SIMD2<Float>? = nil
     ) {
         self.mode = mode
         self.stock = stock
@@ -138,5 +153,10 @@ struct RenderRequest: Sendable, Equatable {
         self.maxCoCPx = maxCoCPx
         self.backgroundSamplesOverride = backgroundSamplesOverride
         self.foregroundSamplesOverride = foregroundSamplesOverride
+        self.cropZoomFactor = cropZoomFactor
+        self.aspectRatioOption = aspectRatioOption
+        self.lensNativeGuide = lensNativeGuide
+        self.captureOrientation = captureOrientation
+        self.focusPointNormalized = focusPointNormalized
     }
 }

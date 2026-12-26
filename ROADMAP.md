@@ -650,3 +650,42 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [x] **`apple-design-hig`** — 0 P0/P1: all interactive targets ≥ 44 × 44 pt (52 × 44 wheel cells, 52 pt lens chips, 44 pt stock chips/banner dismiss/header close, 44 pt top pills); contrast from sRGB tokens over Obsidian (Optical White 17.4:1, Tungsten Amber 9.2:1 on dark, Obsidian on Amber 9.8:1, banner text ≥ 7:1); safe areas unchanged; active state paired with shape + text weight + ring (not colour alone); long stock/lens names scale down/truncate cleanly.
 - [x] **`review-animations` / `interrupt-ui`** — 0 P0/P1: only new motion is wheel `scrollTo` spring (0.32 s, bounce 0.08) with Reduce Motion fallback `.easeOut(0.16)`; scrolling remains user-interruptible `ScrollView`; no implicit animations without value, no blocking modal state; banner transitions use existing opacity path.
 - [x] **`break-ui`** — 0 P0/P1: empty lens/stock rosters show explicit messages; 26 lens groups and 23 stock chips scroll inside bounded panels at 375 pt width; patent-lens engravings truncate with `minimumScaleFactor`; long stock ids in breadcrumb wrap in `DarkroomBannerView`; accessibility text sizes keep 44 pt targets; missing preview/session paths unchanged.
+
+---
+
+## Stage 9B-Fix-1B — Graded Darkroom Export, 1:1 Focal Crop Parity & 33³ Live Film LUT
+
+**Status:** 🟡 In progress (implementation + local Windows validation complete; awaiting `macos-15` CI green and iPhone 17 Pro Max device check). **Fence:** single-stream real-device pipeline bugs (export ungraded photo, live viewfinder focal/rotation framing, 35mm RAW crop parity, live color film LUT, Release dSYM CI) — no Stage 9C visual redesign.
+
+> **Scope/budget disclosure (AGENTS §9.1):** the user prompt explicitly mandated these tightly coupled workstreams across camera, live Metal shader, film LUT, render coordinator, storage/export, CI, docs and tests in one single-stream slice (no Wave B parallel workers), so the ≤10-code-file / ≤800-net-LOC target is exceeded and recorded here rather than split artificially.
+
+### 1. Darkroom Export — graded rendered Display P3 primary `.photo`
+
+- [x] Removed the automatic Chromagraph `filmEditSidecar` redirect in `DarkroomState.exportToPhotos()`: every export now renders through `MasterRenderCoordinator` with the active stock, Film Lab printer lights / halation / grain, 23-stage optical bokeh, focal crop and working aspect crop.
+- [x] `DarkroomState.encodeExportData` converts the rendered master `CGImage` color-managed to Display P3 and encodes HEIF/JPEG with rewritten CineGlass EXIF; exported dimensions are the rendered/cropped master dimensions (capped working export).
+- [x] Darkroom export never attaches RAW/Chromagraph bytes (`photoSaver.save(encodedData:)`); `PhotoKitSaver.savePlan` proves rendered `encodedData` is the primary `.photo` for export (`rawIsPrimary: false`) while preserving Apple ProRAW Max capture's explicit DNG-primary paired-resource path.
+- [x] Deleted the now-orphaned `Sources/Pipeline/ChromagraphExporter.swift` and dead `DarkroomState` sidecar helpers (`activeFilmEditSidecar` / `updateFilmEditSidecar`).
+
+### 2. Live View centering/rotation & 1:1 35mm capture ↔ Darkroom ↔ Export crop
+
+- [x] `LiveFrameBroker.configure` pins the video-data connection rotation to `0` (landscape raw sensor frame) so orientation is applied exactly once in `LiveViewfinder.metal` around UV center `(0.5, 0.5)`; `CameraActor` keeps the physical device at `1.0×` and focal length is the exact centered software crop `max(1, targetFocalMm / physicalCameraBaseMm)`.
+- [x] `LivePreviewConfiguration` carries `targetFocalLengthMm`, `physicalCameraBaseFocalMm`, `cropZoomFactor`/`zoomRatio`; `LivePreviewUniforms` combines aspect + focal zoom into a centered crop and uses pixel drawable/texture dimensions consistently; tap-to-focus maps through the same crop + rotation.
+- [x] `AspectCropper.captureCropGeometry` / `cropDepthMap` / `sourcePointInCroppedFrame` compute the exact centered crop for Landscape/Portrait (raw-landscape or upright source auto-detected), applied identically in `MasterRenderCoordinator` preview and full export via new `opticalCropResampleKernel`.
+- [x] `DarkroomSessionRecord` persists `targetFocalLengthMm`, `physicalCameraBaseFocalMm`, `cropZoomFactor`, `aspectRatio`, `captureOrientation` (backward-compatible JSON decoding infers legacy landscape orientation from pixel dimensions); `AppState.persistCaptureSession` writes them on every capture; Darkroom opens with the captured aspect/orientation and crops preview/export + tap-to-focus coordinates 1:1 (depth samples inverse-mapped to the full-sensor depth map; depth cached full-frame and cropped once at the capped working size).
+
+### 3. Real-time 23-stock color film simulation in Live View
+
+- [x] `Sources/Camera/LiveFilmLUT.swift`: async CPU baker for a 33×33×33 `.type3D` `.rgba16Float` LUT driven by real Film V2 stock math (CAT16 WB, sensor neutralization/exposure, halation, H&D curves, DIR interlayer matrix, negative/print fades, 2383/3513 print curve, printer lights/contrast, viewing gamma, Oklab Hunt/saturation, B&W luminance weights, dye matrix/desat). Re-bakes asynchronously in `LiveMetalViewfinderView` when stock ID or Film Lab look changes (lifecycle key cleared in `stop()`).
+  - Live LUT is a real-time approximation of `FilmPipeline`: fixed neutral 0 EV / stock-default printer lights are used when Film Lab timing is automatic (auto Light Analysis is per-frame), local highlight excess approximates spatial halation (complemented by the GPU glow pass), and grain is a lightweight live shader pass; B&W stocks use Rec.709 luminance weights + zero saturation in live view (intentional silver monochrome) while the Film V2 export path keeps the stock profile's per-channel print curves. All stock colour matrices/curves/printer lights are real Film V2 math and the lifecycle key clears on `stop()` so a LUT never silently sticks across renderer reconfiguration.
+- [x] `LiveViewfinder.metal` / `LivePreviewRenderer`: binds the 3D LUT with hardware trilinear sampling (`meta.z` bit1), preserves legacy mode look when unstocked, and adds lightweight deterministic live film grain (`meta.w` float bits) alongside the existing live halation pass.
+
+### 4. Release dSYM CI
+
+- [x] `project.yml` sets `DEBUG_INFORMATION_FORMAT: dwarf-with-dsym` for Release; `.github/workflows/build-unsigned-ipa.yml` archives `build/CineGlass-dSYM.zip` and uploads artifact `CineGlass-dSYM` outside the IPA.
+
+### 5. Tests & local Windows validation
+
+- [x] `Tests/CineGlassTests/Stage9BFix1BTests.swift`: real-Metal 33³ LUT differentiation across `vision3_500t_2383`, `kodak_portra_400`, `cinestill_800t`, `fuji_velvia_50`, `fuji_acros_100` (MAD > 0.03 vs ungraded, B&W monochrome); 35mm on 24mm `cropZoomFactor == 35/24` with hand-derived exact centered crop UV values, non-uniform rotated depth crop, and render output dimensions + border-exclusion pixel checks across Portrait/Landscape; legacy session JSON decode defaults; export bytes MAD > 0.05 vs ungraded input, match rendered master, primary `.photo` resource plan (raw never primary for export), Display P3 tag.
+- [x] Existing `LiveViewfinderAndAspectTests` updated for the LUT texture binding.
+- [x] `swiftc -parse` clean on all App/Sources/Tests Swift files; Windows Swift 6.4 typecheck of pure changed/new files (`LiveFilmLUT`, `AspectCropper`, `LivePreviewConfiguration/Uniforms`, `RenderRequest`, `DarkroomSessionRecord`, `PhotoKitSaver`) clean; Python golden reference **32/32 passed**; `project.yml` / workflow YAML / `Info.plist` / asset JSON parse OK.
+- [ ] `macos-15` CI green (0 Swift / 0 Metal warnings), verifier PASS, signed IPA downloaded + device check.

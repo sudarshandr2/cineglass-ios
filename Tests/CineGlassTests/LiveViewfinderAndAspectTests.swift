@@ -136,11 +136,15 @@ struct LiveViewfinderAndAspectTests {
         )
         let commandBuffer = try #require(queue.makeCommandBuffer())
         let encoder = try #require(commandBuffer.makeComputeCommandEncoder())
+        let identityLUT = try #require(
+            LiveFilmLUTTextureFactory.makeTexture(device: device, data: LiveFilmLUTBaker.identityData())
+        )
         encoder.setComputePipelineState(pso)
         encoder.setTexture(yTexture, index: 0)
         encoder.setTexture(cbcrTexture, index: 1)
         encoder.setTexture(glowTexture, index: 2)
         encoder.setTexture(output, index: 3)
+        encoder.setTexture(identityLUT, index: 4)
         encoder.setBytes(&uniforms, length: MemoryLayout<LivePreviewUniforms>.stride, index: 0)
         let tgWidth = 8
         let tgHeight = 8

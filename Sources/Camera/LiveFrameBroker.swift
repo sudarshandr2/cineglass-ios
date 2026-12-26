@@ -80,10 +80,32 @@ final class LiveFrameBroker: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(format)]
         }
         session.addOutput(output)
+        // Orientation is applied exactly once, manually, in LiveViewfinder.metal around UV center
+        // (0.5, 0.5). Keep the video-data connection unrotated so raw sensor frames stay strictly
+        // landscape; this prevents double-rotation / off-center drift on device orientation change.
+        if let connection = output.connection(with: .video) {
+            if connection.isVideoRotationAngleSupported(0) {
+                connection.videoRotationAngle = 0
+            }
+            if connection.isVideoMirroringSupported {
+                connection.isVideoMirrored = false
+            }
+        }
         output.setSampleBufferDelegate(self, queue: sampleQueue)
         stateLock.lock()
         isAttached = true
         stateLock.unlock()
+    }
+
+    /// Landscape-normalized aspect ratio (`width >= height`) of the most recent live frame, so
+    /// tap-to-focus uses the exact same sensorAspect as the live shader.
+    var latestFrameLandscapeAspectRatio: Double? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let frame = latestFrame else { return nil }
+        let w = max(frame.width, 1)
+        let h = max(frame.height, 1)
+        return Double(max(w, h)) / Double(min(w, h))
     }
 
     /// Detaches the video data output while rolling back to the safe `.photo` session.

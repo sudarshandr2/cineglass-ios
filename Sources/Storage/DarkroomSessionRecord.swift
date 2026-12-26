@@ -61,9 +61,19 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     var pixelHeight: Int
     /// Provenance of the cached `depth.bin` map (`nil` = depth not estimated yet).
     var depthSource: DepthSource?
-    /// Stage 9B non-destructive Chromagraph film-edit sidecar (primary grade, crossover,
-    /// halation, optional 3D LUT, grain) persisted alongside the untouched `raw.dng`.
+    /// Legacy Stage 9B sidecar field retained in `session.json` for backward compatibility only.
     var filmEditSidecar: FilmEditSidecar?
+    /// Stage 9B-Fix-1B 1:1 framing metadata: selected 35mm-equivalent focal length.
+    var targetFocalLengthMm: Double
+    /// Native 35mm-equivalent focal length of the active physical lens (`13` / `24` / `100`).
+    var physicalCameraBaseFocalMm: Double
+    /// Exact centered digital crop `max(1, targetFocalLengthMm / physicalCameraBaseFocalMm)`
+    /// applied in Live View, Darkroom preview and full-resolution export.
+    var cropZoomFactor: Double
+    /// Working aspect ratio selected at capture time.
+    var aspectRatio: AspectRatioOption
+    /// Interface orientation at capture time (upright crop/rotation reference).
+    var captureOrientation: CameraInterfaceOrientation
 
     init(
         id: UUID = UUID(),
@@ -83,7 +93,12 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         pixelWidth: Int,
         pixelHeight: Int,
         depthSource: DepthSource? = nil,
-        filmEditSidecar: FilmEditSidecar? = nil
+        filmEditSidecar: FilmEditSidecar? = nil,
+        targetFocalLengthMm: Double? = nil,
+        physicalCameraBaseFocalMm: Double? = nil,
+        cropZoomFactor: Double = 1.0,
+        aspectRatio: AspectRatioOption = .native,
+        captureOrientation: CameraInterfaceOrientation = .portrait
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -103,5 +118,84 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         self.pixelHeight = pixelHeight
         self.depthSource = depthSource
         self.filmEditSidecar = filmEditSidecar
+        let resolvedTarget = targetFocalLengthMm ?? captureMetadata.exifFocalLength35mm
+        self.targetFocalLengthMm = resolvedTarget
+        self.physicalCameraBaseFocalMm = physicalCameraBaseFocalMm ?? resolvedTarget
+        self.cropZoomFactor = cropZoomFactor.isFinite ? max(1.0, cropZoomFactor) : 1.0
+        self.aspectRatio = aspectRatio
+        self.captureOrientation = captureOrientation
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, updatedAt, lastAccessedAt
+        case lensId, aperture, focusPoint, focusDistanceMeters
+        case filmStockId, labTimingOverrides, pipelineMode, captureMetadata
+        case sourceFormat, companionFormat, pixelWidth, pixelHeight, depthSource
+        case filmEditSidecar
+        case targetFocalLengthMm, physicalCameraBaseFocalMm, cropZoomFactor
+        case aspectRatio, captureOrientation
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        lastAccessedAt = try container.decodeIfPresent(Date.self, forKey: .lastAccessedAt) ?? createdAt
+        lensId = try container.decode(String.self, forKey: .lensId)
+        aperture = try container.decode(Double.self, forKey: .aperture)
+        focusPoint = try container.decodeIfPresent(FocusPointRecord.self, forKey: .focusPoint)
+        focusDistanceMeters = try container.decodeIfPresent(Double.self, forKey: .focusDistanceMeters)
+        filmStockId = try container.decode(String.self, forKey: .filmStockId)
+        labTimingOverrides = try container.decodeIfPresent(LabTimingOverrides.self, forKey: .labTimingOverrides) ?? LabTimingOverrides()
+        pipelineMode = try container.decodeIfPresent(PipelineMode.self, forKey: .pipelineMode) ?? .cinemaFull
+        captureMetadata = try container.decode(CaptureMetadata.self, forKey: .captureMetadata)
+        sourceFormat = try container.decode(SourceFormat.self, forKey: .sourceFormat)
+        companionFormat = try container.decodeIfPresent(SourceFormat.self, forKey: .companionFormat)
+        pixelWidth = try container.decodeIfPresent(Int.self, forKey: .pixelWidth) ?? 0
+        pixelHeight = try container.decodeIfPresent(Int.self, forKey: .pixelHeight) ?? 0
+        depthSource = try container.decodeIfPresent(DepthSource.self, forKey: .depthSource)
+        filmEditSidecar = try container.decodeIfPresent(FilmEditSidecar.self, forKey: .filmEditSidecar)
+        let decodedTarget = try container.decodeIfPresent(Double.self, forKey: .targetFocalLengthMm)
+            ?? captureMetadata.exifFocalLength35mm
+        targetFocalLengthMm = decodedTarget
+        physicalCameraBaseFocalMm = try container.decodeIfPresent(Double.self, forKey: .physicalCameraBaseFocalMm)
+            ?? decodedTarget
+        let decodedZoom = try container.decodeIfPresent(Double.self, forKey: .cropZoomFactor) ?? 1.0
+        cropZoomFactor = decodedZoom.isFinite ? max(1.0, decodedZoom) : 1.0
+        aspectRatio = try container.decodeIfPresent(AspectRatioOption.self, forKey: .aspectRatio) ?? .native
+        let decodedWidth = pixelWidth
+        let decodedHeight = pixelHeight
+        // Legacy sessions written before captureOrientation existed infer it from the stored
+        // pixel-buffer dimensions so landscape sessions never open rotated 90°.
+        captureOrientation = try container.decodeIfPresent(CameraInterfaceOrientation.self, forKey: .captureOrientation)
+            ?? (decodedWidth > decodedHeight ? .landscapeRight : .portrait)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(lastAccessedAt, forKey: .lastAccessedAt)
+        try container.encode(lensId, forKey: .lensId)
+        try container.encode(aperture, forKey: .aperture)
+        try container.encodeIfPresent(focusPoint, forKey: .focusPoint)
+        try container.encodeIfPresent(focusDistanceMeters, forKey: .focusDistanceMeters)
+        try container.encode(filmStockId, forKey: .filmStockId)
+        try container.encode(labTimingOverrides, forKey: .labTimingOverrides)
+        try container.encode(pipelineMode, forKey: .pipelineMode)
+        try container.encode(captureMetadata, forKey: .captureMetadata)
+        try container.encode(sourceFormat, forKey: .sourceFormat)
+        try container.encodeIfPresent(companionFormat, forKey: .companionFormat)
+        try container.encode(pixelWidth, forKey: .pixelWidth)
+        try container.encode(pixelHeight, forKey: .pixelHeight)
+        try container.encodeIfPresent(depthSource, forKey: .depthSource)
+        try container.encodeIfPresent(filmEditSidecar, forKey: .filmEditSidecar)
+        try container.encode(targetFocalLengthMm, forKey: .targetFocalLengthMm)
+        try container.encode(physicalCameraBaseFocalMm, forKey: .physicalCameraBaseFocalMm)
+        try container.encode(cropZoomFactor, forKey: .cropZoomFactor)
+        try container.encode(aspectRatio, forKey: .aspectRatio)
+        try container.encode(captureOrientation, forKey: .captureOrientation)
     }
 }

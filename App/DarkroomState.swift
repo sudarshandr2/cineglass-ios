@@ -34,6 +34,8 @@ final class DarkroomState {
         var filmStockId: String
         var pipelineMode: PipelineMode
         var lab: FilmLabSettings
+        var aspectRatio: AspectRatioOption
+        var exportOrientation: CameraInterfaceOrientation
     }
 
     // MARK: - Dependencies
@@ -110,11 +112,6 @@ final class DarkroomState {
     var selectedAspectRatio: AspectRatioOption = .native
     /// Orientation assumed when resolving the orientation-aware export crop.
     var exportOrientation: CameraInterfaceOrientation = .portrait
-
-    /// Persisted Stage 9B non-destructive Chromagraph sidecar for the open session.
-    var activeFilmEditSidecar: FilmEditSidecar? {
-        activeRecord?.filmEditSidecar
-    }
 
     // MARK: - Preview / export state
 
@@ -218,20 +215,7 @@ final class DarkroomState {
     }
 
     var canExport: Bool {
-        hasActiveSession && !isExporting && !isOpeningSession
-            && (coordinator != nil || activeRecord?.filmEditSidecar != nil)
-    }
-
-    /// Persists a non-destructive Chromagraph sidecar update for the open session.
-    func updateFilmEditSidecar(_ sidecar: FilmEditSidecar?) async {
-        guard let sessionId = activeSessionId else { return }
-        do {
-            let updated = try await sessionStore.storeFilmEditSidecar(id: sessionId, sidecar: sidecar)
-            guard sessionId == activeSessionId else { return }
-            activeRecord = updated
-        } catch {
-            noticeMessage = "Couldn't save Chromagraph edits."
-        }
+        hasActiveSession && !isExporting && !isOpeningSession && coordinator != nil
     }
 
     var displayedRenderedImage: UIImage? { renderedImage ?? sourcePreviewImage }
@@ -270,7 +254,9 @@ final class DarkroomState {
             focusPoint: focusPoint,
             filmStockId: selectedFilmStockId,
             pipelineMode: pipelineMode,
-            lab: effectiveLabSettings
+            lab: effectiveLabSettings,
+            aspectRatio: selectedAspectRatio,
+            exportOrientation: exportOrientation
         )
     }
 
@@ -394,6 +380,8 @@ final class DarkroomState {
         resolvedFocusDistanceMeters = record.focusDistanceMeters
         selectedFilmStockId = record.filmStockId
         pipelineMode = record.pipelineMode
+        selectedAspectRatio = record.aspectRatio
+        exportOrientation = record.captureOrientation
         sceneIlluminantKelvinOverride = record.labTimingOverrides.sceneIlluminantKelvinOverride.map(Double.init)
         applyLabSettings(FilmLabSettings(record.labTimingOverrides))
         // Re-estimate a heuristic-plane cache when Depth Pro 2 has since been installed.
@@ -675,6 +663,7 @@ final class DarkroomState {
             timestamp: Date()
         )
         do {
+            let importOrientation: CameraInterfaceOrientation = info.pixelWidth > info.pixelHeight ? .landscapeRight : .portrait
             let record = try await sessionStore.importPhotoSession(
                 imageData: data,
                 metadata: baseMetadata,
@@ -684,7 +673,12 @@ final class DarkroomState {
                 labTimingOverrides: LabTimingOverrides(),
                 pipelineMode: .cinemaFull,
                 pixelWidth: info.pixelWidth,
-                pixelHeight: info.pixelHeight
+                pixelHeight: info.pixelHeight,
+                targetFocalLengthMm: focal35,
+                physicalCameraBaseFocalMm: focal35,
+                cropZoomFactor: 1.0,
+                aspectRatio: .native,
+                captureOrientation: importOrientation
             )
             await refreshLibrary()
             await openSession(id: record.id)
@@ -749,6 +743,7 @@ final class DarkroomState {
                 return
             }
             renderedImage = UIImage(cgImage: result.cgImage)
+            imageAspectRatio = CGFloat(result.width) / CGFloat(max(result.height, 1))
             previewRenderMilliseconds = result.totalMilliseconds
             lastRenderedGeneration = generation
             absorbDepth(result.depthMap, sessionId: sessionId)
@@ -795,7 +790,8 @@ final class DarkroomState {
                 filmStockId: selectedFilmStockId,
                 labTimingOverrides: effectiveLabSettings.toOverrides(),
                 pipelineMode: pipelineMode,
-                previewJPEGData: previewData
+                previewJPEGData: previewData,
+                aspectRatio: selectedAspectRatio
             )
             guard sessionId == activeSessionId else { return }
             activeRecord = updated
@@ -827,17 +823,16 @@ final class DarkroomState {
     // MARK: - Full Cinema Export
 
     /// Runs `.fullCinemaExport` (full resolution, all 23 optical stages + Film V2 Steps 1–15),
-    /// streams `OpticalStageProgress` into `exportProgress` (→ `RenderProgressHUD`), encodes with
-    /// full lens + film EXIF metadata, and saves directly to Photos via `PhotoKitSaver`.
+    /// streams `OpticalStageProgress` into `exportProgress` (→ `RenderProgressHUD`), encodes the
+    /// graded rendered frame as Display P3 HEIF/JPEG with full lens + film EXIF metadata, and
+    /// saves it as the PRIMARY `.photo` resource in Photos.
+    ///
+    /// Stage 9B-Fix-1B: Darkroom export ALWAYS renders through `MasterRenderCoordinator` (active
+    /// film stock, Film Lab printer lights/halation/grain, 23-stage optical bokeh, focal crop and
+    /// working aspect crop). An ungraded DNG / Chromagraph sidecar can never override the
+    /// rendered image and Darkroom export never attaches RAW bytes to Photos.
     func exportToPhotos() async {
         guard !isExporting else { return }
-        // Stage 9B: when the open DNG session carries a Chromagraph `FilmEditSidecar`, export
-        // through the scene-linear decoder + Chromagraph film graph (Display P3 10-bit HEIC).
-        if activeSourceFormat == .dng, activeRecord?.filmEditSidecar != nil {
-            exportGeneration += 1
-            await exportChromagraphSidecar(generation: exportGeneration)
-            return
-        }
         guard let coordinator else {
             exportErrorMessage = MasterRenderError.metalUnavailable.errorDescription
             return
@@ -903,15 +898,21 @@ final class DarkroomState {
                 refreshFocusDistanceFromDepth()
                 try? await sessionStore.storeDepthMap(id: sessionId, depthMap: map)
             }
-            guard result.encodedData != nil else {
-                throw MasterRenderError.encodingFailed
-            }
             ActionBreadcrumb.write("export:encode")
-            // Stage 9B working aspect crop: reframes the exported HEIF/JPEG while the full
-            // uncropped RAW DNG stays in DarkroomSessionStore.
-            let exportData = try croppedMasterExportData(result: result, lens: lens, stock: stock)
+            let printerLights = result.filmRender?.timing.printerLightsRGB
+                ?? effectiveLabSettings.printerLights.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
+                ?? SIMD3<Float>(25, 25, 25)
+            let exportData = try Self.encodeExportData(
+                from: result,
+                metadata: resolvedMetadata(lens: lens),
+                lens: lens,
+                stock: stock,
+                printerLights: printerLights
+            )
             exportProgress = .savingPhase
             ActionBreadcrumb.write("export:save")
+            // Darkroom export never attaches RAW/Chromagraph bytes: the graded rendered
+            // Display P3 image is the sole primary `.photo` resource.
             try await photoSaver.save(encodedData: exportData)
             guard generation == exportGeneration else { return }
             lastExportMilliseconds = result.totalMilliseconds
@@ -919,7 +920,7 @@ final class DarkroomState {
             lastExportPixelHeight = result.height
             let megapixels = Double(result.width * result.height) / 1_000_000.0
             let megapixelText = megapixels.formatted(.number.precision(.fractionLength(1)).grouping(.never))
-            exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · \(Int(result.totalMilliseconds.rounded())) ms"
+            exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · Display P3 · \(Int(result.totalMilliseconds.rounded())) ms"
             haptics.play(.lensDetent)
         } catch let error as PhotoKitSaveError {
             guard generation == exportGeneration else { return }
@@ -928,6 +929,31 @@ final class DarkroomState {
             guard generation == exportGeneration else { return }
             exportErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
+    }
+
+    /// Encodes a rendered master result as a Display P3 HEIF/JPEG with rewritten CineGlass EXIF.
+    /// Pure/static so tests can prove the exported bytes are the graded rendered image.
+    nonisolated static func encodeExportData(
+        from result: MasterRenderResult,
+        metadata: CaptureMetadata,
+        lens: LensProfile,
+        stock: FilmStockProfile,
+        printerLights: SIMD3<Float> = SIMD3<Float>(25, 25, 25)
+    ) throws -> Data {
+        let tag = FilmExifTag(
+            lensId: lens.id,
+            filmStockId: stock.id,
+            printStock: stock.printStock.name,
+            printerLightsRGB: [printerLights.x, printerLights.y, printerLights.z],
+            pipeline: result.pipelineTag
+        )
+        if let p3 = PhotoKitSaver.makeDisplayP3Image(from: result.cgImage) {
+            return try PhotoKitSaver.encodeImageWithMetadata(p3, metadata: metadata, filmTag: tag)
+        }
+        if let encoded = result.encodedData, !encoded.isEmpty {
+            return encoded
+        }
+        throw MasterRenderError.encodingFailed
     }
 
     private func handleExportProgress(_ event: OpticalStageProgress, generation: Int) {
@@ -947,132 +973,6 @@ final class DarkroomState {
         }
     }
 
-    // MARK: - Stage 9B Chromagraph sidecar export & working aspect crop
-
-    /// Exports the open DNG session through the non-destructive Chromagraph film graph:
-    /// untouched `raw.dng` -> `SceneLinearDecoder` (ACEScg scene-linear) -> `FilmPipelineEngine`
-    /// -> optional working aspect crop -> Display P3 10-bit HEIC/JPEG with rewritten EXIF.
-    private func exportChromagraphSidecar(generation: Int) async {
-        guard let sessionId = activeSessionId,
-              let record = activeRecord,
-              let sidecar = record.filmEditSidecar,
-              let dngData = activeSourceData, !dngData.isEmpty,
-              let lens = selectedLens,
-              let stock = selectedFilmStock,
-              let exporter = ChromagraphExporter.shared else {
-            exportErrorMessage = ChromagraphExporterError.engineUnavailable.errorDescription
-            return
-        }
-        ActionBreadcrumb.write("export:chromagraph-prepare")
-        // Chromagraph export never needs CoreML depth: unload it before full-res GPU decode.
-        let estimator = DepthPro2CoreMLEstimator.shared
-        await estimator.unloadModel()
-        depthRuntime = await estimator.runtimeSnapshot()
-        isExporting = true
-        exportErrorMessage = nil
-        exportSuccessMessage = nil
-        exportPhaseTask?.cancel()
-        exportProgress = RenderProgressState(
-            phase: .film,
-            stage: 1,
-            total: 1,
-            label: "Chromagraph Scene-Linear Develop → Display P3"
-        )
-        haptics.play(.shutterPress)
-        defer {
-            if generation == exportGeneration {
-                isExporting = false
-                exportProgress = nil
-                ActionBreadcrumb.finish()
-            }
-        }
-        do {
-            let metadata = resolvedMetadata(lens: lens)
-            let tag = FilmExifTag(
-                lensId: lens.id,
-                filmStockId: stock.id,
-                printStock: stock.printStock.name,
-                printerLightsRGB: [25, 25, 25],
-                pipeline: "Chromagraph"
-            )
-            let crop = AspectCropRequest(
-                option: selectedAspectRatio,
-                lensNativeGuide: lens.aspectRatioGuide,
-                orientation: exportOrientation
-            )
-            ActionBreadcrumb.write("export:chromagraph-decode")
-            let workingCap = MasterRenderCoordinator.fullExportWorkingLongEdge(
-                totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
-            )
-            let result = try await exporter.export(
-                dngData: dngData,
-                label: "\(sessionId.uuidString).dng",
-                sidecar: sidecar,
-                metadata: metadata,
-                filmTag: tag,
-                lutCubeText: nil,
-                maxLongEdge: CGFloat(workingCap),
-                crop: crop
-            )
-            guard generation == exportGeneration else { return }
-            exportProgress = .savingPhase
-            ActionBreadcrumb.write("export:chromagraph-save")
-            try await photoSaver.save(encodedData: result.encodedData)
-            guard generation == exportGeneration else { return }
-            lastExportMilliseconds = result.renderMilliseconds
-            lastExportPixelWidth = result.width
-            lastExportPixelHeight = result.height
-            let megapixels = Double(result.width * result.height) / 1_000_000.0
-            let megapixelText = megapixels.formatted(.number.precision(.fractionLength(1)).grouping(.never))
-            exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · Display P3 · \(Int(result.renderMilliseconds.rounded())) ms"
-            haptics.play(.lensDetent)
-        } catch let error as PhotoKitSaveError {
-            guard generation == exportGeneration else { return }
-            exportErrorMessage = error.errorDescription ?? "Couldn't save to Photos."
-        } catch {
-            guard generation == exportGeneration else { return }
-            exportErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-    }
-
-    /// Applies the working aspect-ratio crop to a full-cinema export when a non-native crop is
-    /// selected and the rendered image is already upright for `exportOrientation`.
-    private func croppedMasterExportData(
-        result: MasterRenderResult,
-        lens: LensProfile,
-        stock: FilmStockProfile
-    ) throws -> Data {
-        guard selectedAspectRatio != .native, let original = result.encodedData else {
-            return result.encodedData ?? Data()
-        }
-        let width = result.width
-        let height = result.height
-        let oriented = AspectCropper.orientedDimensions(width: width, height: height, orientation: exportOrientation)
-        let geometry = AspectCropper.cropGeometry(
-            pixelWidth: width,
-            pixelHeight: height,
-            option: selectedAspectRatio,
-            lensNativeGuide: lens.aspectRatioGuide,
-            orientation: exportOrientation
-        )
-        let rect = geometry.rect
-        // Only crop directly when the render buffer already matches the upright orientation.
-        guard oriented.width == width, oriented.height == height,
-              rect.width < CGFloat(width) || rect.height < CGFloat(height),
-              let cropped = result.cgImage.cropping(to: rect) else {
-            return original
-        }
-        let tag = FilmExifTag(
-            lensId: lens.id,
-            filmStockId: stock.id,
-            printStock: stock.printStock.name,
-            printerLightsRGB: [25, 25, 25],
-            pipeline: "Optical23+FilmV2"
-        )
-        let metadata = resolvedMetadata(lens: lens)
-        return try PhotoKitSaver.encodeImageWithMetadata(cropped, metadata: metadata, filmTag: tag)
-    }
-
     // MARK: - Request building
 
     private func makeRenderRequest(
@@ -1088,6 +988,8 @@ final class DarkroomState {
             tapX = min(max(Int((point.x * Double(width)).rounded()), 0), max(width - 1, 0))
             tapY = min(max(Int((point.y * Double(height)).rounded()), 0), max(height - 1, 0))
         }
+        let focusNormalized = focusPoint.map { SIMD2<Float>(Float($0.x), Float($0.y)) }
+        let resolvedCropZoom = max(1.0, activeRecord?.cropZoomFactor ?? 1.0)
         return RenderRequest(
             mode: pipelineMode,
             stock: stock,
@@ -1100,7 +1002,12 @@ final class DarkroomState {
             overrides: effectiveLabSettings.toOverrides(),
             qualityTier: tier,
             applyGlare: true,
-            applyDistortion: true
+            applyDistortion: true,
+            cropZoomFactor: resolvedCropZoom,
+            aspectRatioOption: selectedAspectRatio,
+            lensNativeGuide: lens.aspectRatioGuide,
+            captureOrientation: exportOrientation,
+            focusPointNormalized: focusNormalized
         )
     }
 
@@ -1146,13 +1053,54 @@ final class DarkroomState {
 
     // MARK: - Focus distance sampling
 
+    /// Full-sensor source crop geometry for the open session (focal + aspect + orientation).
+    private var activeCropGeometry: CaptureCropGeometry? {
+        guard let record = activeRecord else { return nil }
+        let width = fullPixelWidth > 0 ? fullPixelWidth : record.pixelWidth
+        let height = fullPixelHeight > 0 ? fullPixelHeight : record.pixelHeight
+        guard width > 0, height > 0 else { return nil }
+        let guide = selectedLens?.aspectRatioGuide ?? "3:2"
+        let aspect = AspectCropper.resolvedLandscapeAspectRatio(
+            option: selectedAspectRatio,
+            lensNativeGuide: guide
+        )
+        return AspectCropper.captureCropGeometry(
+            sourceWidth: width,
+            sourceHeight: height,
+            orientation: exportOrientation,
+            aspectLandscapeRatio: aspect,
+            lensNativeGuide: guide,
+            cropZoomFactor: record.cropZoomFactor
+        )
+    }
+
+    /// Maps a reticle point normalized in the rendered (cropped) image back into the full-sensor
+    /// depth map's normalized coordinates (inverse of focal/aspect crop + orientation).
+    private func depthSamplePoint(forRenderedPoint point: FocusPointRecord) -> (Double, Double) {
+        guard let geometry = activeCropGeometry else { return (point.x, point.y) }
+        let rect = geometry.normalizedRect
+        let displayU = Double(rect.origin.x) + point.x * Double(rect.width)
+        let displayV = Double(rect.origin.y) + point.y * Double(rect.height)
+        switch geometry.rotationSteps {
+        case 1:
+            return (displayV, 1.0 - displayU)
+        case 2:
+            return (1.0 - displayU, 1.0 - displayV)
+        case 3:
+            return (1.0 - displayV, displayU)
+        default:
+            return (displayU, displayV)
+        }
+    }
+
     /// Re-samples the cached depth map at `focusPoint` and publishes the metric distance readout.
     func refreshFocusDistanceFromDepth() {
         guard let point = focusPoint, let map = depthMap else {
             resolvedFocusDistanceMeters = focusPoint == nil ? nil : focusDistanceMeters
             return
         }
-        if let distance = Self.sampleDepthMeters(map, normalizedX: point.x, normalizedY: point.y) {
+        let sample = depthSamplePoint(forRenderedPoint: point)
+        if let distance = Self.sampleDepthMeters(map, normalizedX: sample.0, normalizedY: sample.1) {
             focusDistanceMeters = distance
             resolvedFocusDistanceMeters = distance
         }

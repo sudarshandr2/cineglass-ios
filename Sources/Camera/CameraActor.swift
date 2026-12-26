@@ -410,11 +410,7 @@ actor CameraActor {
                 }
                 let mapping = FocalLengthMapper(geometry: geometryForTarget).map(targetFocalLength35mm: target)
                 lastMapping = mapping
-                if autoZoom {
-                    try? ManualExposureController.rampZoom(on: activeDevice, to: CGFloat(mapping.hardwareZoomFactor))
-                } else {
-                    try? ManualExposureController.setZoomImmediately(on: activeDevice, to: CGFloat(mapping.hardwareZoomFactor))
-                }
+                try? ManualExposureController.setZoomImmediately(on: activeDevice, to: 1.0)
             }
             return makeTelemetry()
         }
@@ -422,12 +418,10 @@ actor CameraActor {
         try await activatePhysicalDevice(targetDevice)
         let activeDevice: AVCaptureDevice? = self.device
         if let activeDevice {
-            let zoom = CGFloat(match.zoomFactor)
-            if autoZoom {
-                try ManualExposureController.rampZoom(on: activeDevice, to: zoom)
-            } else {
-                try ManualExposureController.setZoomImmediately(on: activeDevice, to: zoom)
-            }
+            // Stage 9B-Fix-1B: focal length is achieved by the exact centered software crop
+            // (target / physicalBase) shared by Live View, Darkroom preview and export. Keep the
+            // physical sensor at 1.0× so RAW captures never disagree with preview framing.
+            try? ManualExposureController.setZoomImmediately(on: activeDevice, to: 1.0)
         }
         geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
         if let geometry {
@@ -484,7 +478,7 @@ actor CameraActor {
         if isConfigured {
             try await activatePhysicalDevice(targetDevice)
             if let device {
-                try ManualExposureController.setZoomImmediately(on: device, to: CGFloat(stop.zoomFactor))
+                try ManualExposureController.setZoomImmediately(on: device, to: 1.0)
             }
             if let geometry {
                 lastMapping = FocalLengthMapper(geometry: geometry)
@@ -605,16 +599,13 @@ actor CameraActor {
 
         let clampedTarget = FocalLengthMapper.clampFocalLength35mm(state.targetFocalLength35mm)
         if let geometry {
-            // Zoom the *active* physical lens toward the requested focal (never swap lenses at the
-            // shutter): relative zoom = target / physical native focal, bounded by the lens's clean
-            // optical ceiling. Residual reach becomes the rangefinder digital crop factor.
-            let relativeZoom = clampedTarget / max(geometry.wideFocalLength35mm, 1.0)
-            let boundedZoom = min(max(relativeZoom, 1.0), geometry.maxOpticalZoomFactor)
+            // Stage 9B-Fix-1B: never apply hardware focal zoom for capture — Bayer RAW and Apple
+            // ProRAW always record the full sensor, and processed captures use the same software
+            // crop in MasterRenderCoordinator so Live View / Darkroom / Photos all share 1:1 framing.
             lastMapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: clampedTarget)
-            try? ManualExposureController.setZoomImmediately(on: device, to: CGFloat(boundedZoom))
         }
-
-        let zoomFactor = Double(device.videoZoomFactor)
+        try? ManualExposureController.setZoomImmediately(on: device, to: 1.0)
+        let zoomFactor = 1.0
         // Decide RAW flavour AFTER the capture-time zoom adjustment: Bayer RAW is only legal at
         // strictly 1.0x, so zoomed Process Zero / 12MP Native Film must enable Apple ProRAW first.
         await ensureRawPipeline(
@@ -1209,55 +1200,22 @@ actor CameraActor {
             if let device, let geometry {
                 let mapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: target)
                 lastMapping = mapping
-                let zoom = CGFloat(mapping.hardwareZoomFactor)
-                if autoZoom {
-                    try ManualExposureController.rampZoom(on: device, to: zoom)
-                } else {
-                    try ManualExposureController.setZoomImmediately(on: device, to: zoom)
-                }
+                try? ManualExposureController.setZoomImmediately(on: device, to: 1.0)
             }
             return
         }
 
         try await activatePhysicalDevice(targetDevice)
         guard let activeDescriptor = activePhysicalLens() else { return }
-        let desiredZoom: Double
-        if let preferredZoom {
-            desiredZoom = preferredZoom
-        } else if lensID == match?.lensID, let match {
-            desiredZoom = match.zoomFactor
-        } else {
-            let native = max(activeDescriptor.nativeFocalLength35mm, 1.0)
-            desiredZoom = target / native
-        }
-        let snappedZoom = snappedToOpticalStop(zoom: desiredZoom, on: activeDescriptor)
-        let boundedZoom = min(max(snappedZoom, 1.0), max(activeDescriptor.cleanZoomLimit, 1.0))
+        // Focal length is applied as the exact centered software crop shared by live view and
+        // render; the physical device stays at native 1.0× so RAW sensor data is never cropped.
         if let device {
-            if autoZoom {
-                try ManualExposureController.rampZoom(on: device, to: CGFloat(boundedZoom))
-            } else {
-                try ManualExposureController.setZoomImmediately(on: device, to: CGFloat(boundedZoom))
-            }
+            try? ManualExposureController.setZoomImmediately(on: device, to: 1.0)
         }
         geometry = makePhysicalGeometry(for: activeDescriptor, device: device)
         if let geometry {
             lastMapping = FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: target)
         }
-    }
-
-    /// When a target focal lands within 1.5 % of a 48MP-class optical crop stop (e.g. a Cinema
-    /// Glass profile or scrub near 28 / 35 / 48 / 200mm), snap to the exact sensor-crop zoom so
-    /// the hardware uses its cleanest optical-quality framing.
-    private func snappedToOpticalStop(
-        zoom: Double,
-        on lens: PhysicalLensDescriptor
-    ) -> Double {
-        guard lens.hasHighResolutionSensor, lens.opticalCropStops.count > 1 else { return zoom }
-        let desiredFocal = lens.nativeFocalLength35mm * zoom
-        if let crop = lens.opticalCropStops.first(where: { abs($0.focalLength35mm - desiredFocal) <= 0.015 * $0.focalLength35mm }) {
-            return crop.zoomFactor
-        }
-        return zoom
     }
 
     private func descriptor(for lensID: String?) -> PhysicalLensDescriptor? {
@@ -1343,7 +1301,8 @@ actor CameraActor {
             let mapping = FocalLengthMapper(geometry: geometry)
                 .map(targetFocalLength35mm: controlState.targetFocalLength35mm)
             lastMapping = mapping
-            try? ManualExposureController.setZoomImmediately(on: device, to: CGFloat(mapping.hardwareZoomFactor))
+            // Focal length is always the software crop (1.0× hardware zoom); never double-zoom.
+            try? ManualExposureController.setZoomImmediately(on: device, to: 1.0)
         }
 
         applyDeviceControls(on: device)
@@ -1394,13 +1353,11 @@ actor CameraActor {
             )
         }
 
-        let zoomFactor = Double(device.videoZoomFactor)
-        let achievedFocalMM: Double
-        if let geometry {
-            achievedFocalMM = FocalLengthMapper.focalLength35mm(forZoomFactor: zoomFactor, geometry: geometry)
-        } else {
-            achievedFocalMM = controlState.targetFocalLength35mm
-        }
+        let nativeBase = activePhysicalLens()?.nativeFocalLength35mm
+            ?? geometry?.wideFocalLength35mm
+            ?? 24.0
+        let zoomFactor = max(1.0, controlState.targetFocalLength35mm / max(nativeBase, 1.0))
+        let achievedFocalMM = controlState.targetFocalLength35mm
         let shutterSeconds = CMTimeGetSeconds(device.exposureDuration)
         let iso = device.iso
         let ev100 = ManualExposureController.ev100(

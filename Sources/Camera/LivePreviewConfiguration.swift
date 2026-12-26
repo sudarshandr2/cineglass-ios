@@ -36,6 +36,31 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var workingAspectRatio: Double = 1.5
     /// Film stock colour saturation (`0` = monochrome B&W, `1` = neutral, `> 1` = Velvia-style).
     var stockSaturation: Float = 1.0
+    /// Selected film stock (drives the asynchronous 33³ live film LUT bake).
+    var filmStock: FilmStockProfile? = nil
+    /// Film Lab overrides included in the live LUT (printer lights, contrast, saturation, fades).
+    var filmOverrides = LabTimingOverrides()
+    /// Target 35mm-equivalent focal length selected in the viewfinder.
+    var targetFocalLengthMm: Double = 24
+    /// Native 35mm-equivalent focal length of the active physical lens (`13` / `24` / `100`).
+    var physicalCameraBaseFocalMm: Double = 24
+    /// Lightweight live film grain strength (`0` = bypass).
+    var grainStrength: Float = 0.0
+
+    /// Exact digital crop ratio from the selected focal length to the physical lens base.
+    /// `27mm` on the `24mm` Main sensor = `1.125×`, `35mm` = `35 / 24`.
+    var cropZoomFactor: Double {
+        let target = targetFocalLengthMm
+        let base = physicalCameraBaseFocalMm
+        guard target.isFinite, base.isFinite, target > 0, base > 0 else { return 1.0 }
+        return max(1.0, target / base)
+    }
+
+    /// Alias used by the live-view framing math and tests.
+    var zoomRatio: Double { cropZoomFactor }
+
+    /// `true` when the live film LUT should be sampled instead of the legacy mode approximation.
+    var usesFilmLUT: Bool { filmStock != nil }
 
     /// Shader mode index: `0` Process Zero, `1` Native Film, `2` ProRAW, `3` Apple Max.
     var modeIndex: Int {
@@ -59,7 +84,10 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         lens: LensProfile?,
         aspectOption: AspectRatioOption,
         orientation: CameraInterfaceOrientation,
-        stock: FilmStockProfile? = nil
+        stock: FilmStockProfile? = nil,
+        targetFocalLength35mm: Double? = nil,
+        physicalCameraBaseFocalMm: Double? = nil,
+        filmLab: FilmLabSettings? = nil
     ) -> LivePreviewConfiguration {
         var config = LivePreviewConfiguration()
         config.processingMode = processingMode
@@ -83,18 +111,28 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         config.glowTintStrength = processingMode == .nativeFilm ? 1.0 : 0.55
         let guide = lens?.aspectRatioGuide ?? "3:2"
         config.workingAspectRatio = AspectCropper.resolvedLandscapeAspectRatio(option: aspectOption, lensNativeGuide: guide)
+        let resolvedTarget = targetFocalLength35mm ?? lens?.equivalentFocalLength35mm ?? 24
+        let resolvedBase = physicalCameraBaseFocalMm ?? resolvedTarget
+        config.targetFocalLengthMm = resolvedTarget
+        config.physicalCameraBaseFocalMm = resolvedBase
+        if let filmLab {
+            config.filmOverrides = filmLab.toOverrides()
+        }
         if let stock {
-            let halation = stock.halation
-            config.halationThreshold = Float(min(max(halation.threshold, 0.45), 0.99))
-            config.halationStrength = Float(min(max(halation.strength, 0.04), 1.0))
-            config.halationRadius = 2.0 + 1.5 * Float(min(max(halation.radiusFraction / 0.014, 0.0), 1.0))
+            config.filmStock = stock
+            config.halationThreshold = Float(min(max(stock.halation.threshold, 0.45), 0.99))
+            config.halationStrength = Float(min(max(stock.halation.strength, 0.04), 1.0))
+            config.halationRadius = 2.0 + 1.5 * Float(min(max(stock.halation.radiusFraction / 0.014, 0.0), 1.0))
             config.stockSaturation = Float(min(max(stock.export.saturation, 0.0), 1.4))
             config.contrast *= Float(min(max(stock.timing.printContrast, 0.75), 1.35))
             // Visible colour-balance cast: tungsten-balanced stocks run warmer than 5500K daylight.
             let warmth = min(max((5500.0 - stock.resolvedColorBalanceKelvin) / 2300.0, -0.35), 0.55)
             let cast = SIMD3<Float>(Float(1.0 + 0.10 * warmth), 1.0, Float(1.0 - 0.10 * warmth))
             config.tintRGB *= cast
-            config.glowTintStrength *= Float(min(max(halation.strength * 1.4 + 0.35, 0.25), 1.2))
+            config.glowTintStrength *= Float(min(max(stock.halation.strength * 1.4 + 0.35, 0.25), 1.2))
+            let grainScale = config.filmOverrides.grainEnabled ? max(config.filmOverrides.grainScale, 0) : 0
+            let sigma = stock.grain.sigmaRGB.max() ?? 0
+            config.grainStrength = Float(min(max(sigma * 4.0 * Double(grainScale), 0.0), 0.16))
         }
         return config
     }

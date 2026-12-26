@@ -119,6 +119,23 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Archive Release dSYM
+        run: |
+          set -euo pipefail
+          DSYM_PATH="build/CineGlass.xcarchive/dSYMs/CineGlass.app.dSYM"
+          test -d "$DSYM_PATH"
+          rm -f build/CineGlass-dSYM.zip
+          (cd build/CineGlass.xcarchive/dSYMs && zip -qry "$GITHUB_WORKSPACE/build/CineGlass-dSYM.zip" CineGlass.app.dSYM)
+          ls -lh build/CineGlass-dSYM.zip
+
+      - name: Upload CineGlass-dSYM
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineGlass-dSYM
+          path: build/CineGlass-dSYM.zip
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Package unsigned IPA
         run: |
           set -euo pipefail

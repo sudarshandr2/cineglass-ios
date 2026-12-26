@@ -79,6 +79,8 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         private var pinchStartFocalLength: Double?
         private var lastReportedAngle: CGFloat = 0
         private var didReportRotation = false
+        private var lutKey: LiveFilmLUTKey?
+        private var lutTask: Task<Void, Never>?
 
         init(parent: LiveMetalViewfinderView) {
             self.parent = parent
@@ -90,6 +92,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 renderer = try? LivePreviewRenderer()
             }
             renderer?.update(configuration: parent.configuration)
+            refreshFilmLUT(for: parent.configuration)
             view.delegate = self
             frameTask?.cancel()
             frameTask = Task { @MainActor [weak self] in
@@ -106,6 +109,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             self.parent = parent
             self.view = view
             renderer?.update(configuration: parent.configuration)
+            refreshFilmLUT(for: parent.configuration)
             if view.delegate == nil {
                 view.delegate = self
             }
@@ -115,7 +119,33 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         func stop() {
             frameTask?.cancel()
             frameTask = nil
+            lutTask?.cancel()
+            lutTask = nil
+            lutKey = nil
             renderer = nil
+        }
+
+        /// Re-bakes the 33³ Film V2 LUT asynchronously whenever the active stock or Film Lab look
+        /// (printer lights, contrast, saturation, exposure, fades) changes. Zero per-frame CPU cost.
+        private func refreshFilmLUT(for configuration: LivePreviewConfiguration) {
+            guard let stock = configuration.filmStock else { return }
+            let key = LiveFilmLUTKey(
+                stock: stock,
+                overrides: configuration.filmOverrides,
+                dimension: LiveFilmLUTData.defaultDimension
+            )
+            guard key != lutKey else { return }
+            lutKey = key
+            lutTask?.cancel()
+            let overrides = configuration.filmOverrides
+            lutTask = Task { @MainActor [weak self] in
+                let data = await LiveFilmLUTBaker.shared.bake(stock: stock, overrides: overrides)
+                guard !Task.isCancelled, let self else { return }
+                guard let device = self.view?.device ?? MTLCreateSystemDefaultDevice() else { return }
+                guard let texture = LiveFilmLUTTextureFactory.makeTexture(device: device, data: data) else { return }
+                self.renderer?.updateFilmLUT(texture)
+                self.view?.draw()
+            }
         }
 
         // MARK: MTKViewDelegate (always invoked by MetalKit on the main thread)
@@ -126,6 +156,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
 
         nonisolated func draw(in view: MTKView) {
             MainActor.assumeIsolated {
+                resolveRotationIfNeeded(for: view)
                 guard let renderer = self.renderer else { return }
                 _ = renderer.render(into: view)
             }
@@ -140,23 +171,30 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 x: min(max(location.x / view.bounds.width, 0), 1),
                 y: min(max(location.y / view.bounds.height, 0), 1)
             )
-            let sensorAspect = parent.resolvedSensorLandscapeAspectRatio
+            // Both the drawable (pixels) and the source frame (texture texels) are normalized
+            // consistently: viewport = drawableSize in pixels, textureSize = frame pixel dims.
+            let sensorAspect = parent.broker.latestFrameLandscapeAspectRatio ?? parent.resolvedSensorLandscapeAspectRatio
+            let steps = parent.configuration.rotationSteps
             let crop = AspectCropper.normalizedDisplayCrop(
                 workingLandscapeAspectRatio: parent.configuration.workingAspectRatio,
-                rotationSteps: parent.rotationSteps,
-                sensorLandscapeAspectRatio: sensorAspect
+                rotationSteps: steps,
+                sensorLandscapeAspectRatio: sensorAspect,
+                cropZoomFactor: parent.configuration.cropZoomFactor
             )
             // Mirror the shader's centered aspect-fit: map the drawable tap into the fitted working
             // frame and ignore taps on Matte Obsidian letterbox / pillarbox bars.
             let workingAspect = LivePreviewUniforms.workingDisplayAspectRatio(
-                rotationSteps: parent.rotationSteps,
+                rotationSteps: steps,
                 sensorLandscapeAspectRatio: sensorAspect,
                 crop: crop
             )
+            let drawable = view.drawableSize.width > 0 && view.drawableSize.height > 0
+                ? view.drawableSize
+                : CGSize(width: view.bounds.width * view.contentScaleFactor, height: view.bounds.height * view.contentScaleFactor)
             let fit = LivePreviewUniforms.aspectFitNormalizedRect(
                 workingDisplayAspect: workingAspect,
-                drawableWidth: max(Int(view.bounds.width.rounded()), 1),
-                drawableHeight: max(Int(view.bounds.height.rounded()), 1)
+                drawableWidth: max(Int(drawable.width.rounded()), 1),
+                drawableHeight: max(Int(drawable.height.rounded()), 1)
             )
             let frameX = (viewNormalized.x - fit.origin.x) / max(fit.width, 1e-6)
             let frameY = (viewNormalized.y - fit.origin.y) / max(fit.height, 1e-6)
@@ -164,7 +202,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             let frameNormalized = CGPoint(x: frameX, y: frameY)
             let sensorPoint = AspectCropper.sensorNormalizedPoint(
                 fromViewNormalized: frameNormalized,
-                rotationSteps: parent.rotationSteps,
+                rotationSteps: steps,
                 normalizedCrop: crop
             )
             parent.onTapToFocusAtPoint(sensorPoint, location)

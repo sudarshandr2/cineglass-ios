@@ -22,6 +22,32 @@ enum PhotoKitSaveError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// One Photos resource planned for a `PHAssetCreationRequest` save (pure, unit-testable).
+struct PhotoKitResourceSpec: Sendable, Equatable {
+    enum Kind: String, Sendable {
+        case photo
+        case alternatePhoto
+    }
+
+    let kind: Kind
+    let data: Data
+    let uniformTypeIdentifier: String?
+}
+
+/// Pure resource plan for one Photos asset: proves the rendered graded image is the primary
+/// `.photo` resource and that any RAW archive can only ever be an alternate resource.
+struct PhotoKitSavePlan: Sendable, Equatable {
+    let resources: [PhotoKitResourceSpec]
+
+    var primaryPhotoData: Data? {
+        resources.first(where: { $0.kind == .photo })?.data
+    }
+
+    var alternateResources: [PhotoKitResourceSpec] {
+        resources.filter { $0.kind == .alternatePhoto }
+    }
+}
+
 /// PhotoKit saver + custom cinema EXIF encoder for Film V2 renders.
 ///
 /// Off-MainActor actor: requests add-only Photos authorization, embeds lens/film metadata
@@ -42,14 +68,12 @@ actor PhotoKitSaver {
     /// paired Photos asset (`PHAssetCreationRequest` with a primary `.photo` resource and a
     /// paired `.alternatePhoto` resource).
     ///
-    /// * `rawIsPrimary == false` (Process Zero / Native Film): rendered 10-bit HEIF is primary,
-    ///   untouched Bayer / ProRAW DNG is attached as the paired RAW resource.
-    /// * `rawIsPrimary == true` (Apple ProRAW Max): untouched full-resolution DNG is the primary
-    ///   resource (Photos shows the ProRAW badge), with the companion HEIF as the alternate.
+    /// * `rawIsPrimary == false` (Darkroom export / Process Zero / Native Film): rendered HEIF is
+    ///   primary, untouched DNG is attached as the paired RAW resource only when explicitly passed.
+    /// * `rawIsPrimary == true` (Apple ProRAW Max capture mode): untouched full-resolution DNG is
+    ///   the primary resource, with the companion HEIF as the alternate.
     func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws {
-        let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
-        let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
-        guard encoded != nil || raw != nil else {
+        guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary) else {
             throw PhotoKitSaveError.encodingFailed
         }
         let status = await Self.requestAddAuthorization()
@@ -59,25 +83,45 @@ actor PhotoKitSaver {
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
-                let rawOptions = PHAssetResourceCreationOptions()
-                rawOptions.uniformTypeIdentifier = UTType.dng.identifier
-                if rawIsPrimary, let raw {
-                    request.addResource(with: .photo, data: raw, options: rawOptions)
-                    if let encoded {
-                        request.addResource(with: .alternatePhoto, data: encoded, options: nil)
-                    }
-                } else {
-                    if let encoded {
-                        request.addResource(with: .photo, data: encoded, options: nil)
-                    }
-                    if let raw {
-                        request.addResource(with: .alternatePhoto, data: raw, options: rawOptions)
+                for resource in plan.resources {
+                    let options = PHAssetResourceCreationOptions()
+                    options.uniformTypeIdentifier = resource.uniformTypeIdentifier
+                    switch resource.kind {
+                    case .photo:
+                        request.addResource(with: .photo, data: resource.data, options: options)
+                    case .alternatePhoto:
+                        request.addResource(with: .alternatePhoto, data: resource.data, options: options)
                     }
                 }
             }
         } catch {
             throw PhotoKitSaveError.saveFailed
         }
+    }
+
+    /// Pure resource planner shared by `save` and tests. Darkroom export always calls this with
+    /// `rawIsPrimary: false` (and omits RAW unless archived), guaranteeing the graded rendered
+    /// image is the primary `.photo` resource. Apple ProRAW Max capture keeps its explicit
+    /// DNG-primary paired-resource behavior.
+    static func savePlan(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) -> PhotoKitSavePlan? {
+        let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
+        let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
+        guard encoded != nil || raw != nil else { return nil }
+        var resources: [PhotoKitResourceSpec] = []
+        if rawIsPrimary, let raw {
+            resources.append(PhotoKitResourceSpec(kind: .photo, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
+            if let encoded {
+                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: encoded, uniformTypeIdentifier: nil))
+            }
+        } else {
+            if let encoded {
+                resources.append(PhotoKitResourceSpec(kind: .photo, data: encoded, uniformTypeIdentifier: nil))
+            }
+            if let raw {
+                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
+            }
+        }
+        return PhotoKitSavePlan(resources: resources)
     }
 
     private static func requestAddAuthorization() async -> PHAuthorizationStatus {
@@ -157,6 +201,32 @@ actor PhotoKitSaver {
             return jpeg
         }
         throw PhotoKitSaveError.encodingFailed
+    }
+
+    /// Color-managed conversion of an sRGB-rendered `CGImage` into a Display P3 `CGImage`
+    /// (preserving exact frame dimensions) so primary Photos exports carry a Display P3 profile.
+    nonisolated static func makeDisplayP3Image(from image: CGImage) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: space,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            return nil
+        }
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 
     // MARK: CGImage creation from Film V2 display pixels

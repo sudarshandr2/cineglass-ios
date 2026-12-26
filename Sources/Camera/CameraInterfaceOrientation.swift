@@ -5,7 +5,7 @@ import Foundation
 ///
 /// `landscapeLeft` follows UIKit's meaning: the Home indicator is on the **left** side. The
 /// equivalent `UIDeviceOrientation` is the opposite case (`.landscapeRight`).
-enum CameraInterfaceOrientation: String, Sendable, Equatable, CaseIterable {
+enum CameraInterfaceOrientation: String, Sendable, Equatable, CaseIterable, Codable {
     case portrait
     case portraitUpsideDown
     case landscapeLeft

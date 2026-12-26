@@ -58,6 +58,8 @@ final class LivePreviewRenderer {
 
     private var glowPyramid: GlowPyramid?
     private var glowKey: (width: Int, height: Int)?
+    private var filmLUTTexture: MTLTexture?
+    private var fallbackIdentityLUT: MTLTexture?
     private(set) var latestFrame: LiveFrameTextures?
     private(set) var configuration = LivePreviewConfiguration()
     private(set) var lastEncodeMilliseconds: Double = 0
@@ -95,6 +97,11 @@ final class LivePreviewRenderer {
         } catch {
             throw LivePreviewRendererError.pipelineCreationFailed("render: \(error.localizedDescription)")
         }
+        self.fallbackIdentityLUT = LiveFilmLUTTextureFactory.makeTexture(
+            device: device,
+            data: LiveFilmLUTBaker.identityData()
+        )
+        self.filmLUTTexture = nil
     }
 
     convenience init() throws {
@@ -124,6 +131,13 @@ final class LivePreviewRenderer {
     func update(configuration: LivePreviewConfiguration) {
         self.configuration = configuration
     }
+
+    func updateFilmLUT(_ texture: MTLTexture?) {
+        filmLUTTexture = texture
+    }
+
+    /// Currently bound 3D film LUT (tests inspect the baked texture).
+    var activeFilmLUTTexture: MTLTexture? { filmLUTTexture ?? fallbackIdentityLUT }
 
     // MARK: - Draw
 
@@ -188,6 +202,9 @@ final class LivePreviewRenderer {
         render.setFragmentTexture(frame.yTexture, index: 0)
         render.setFragmentTexture(frame.cbcrTexture, index: 1)
         render.setFragmentTexture(pyramid.up0, index: 2)
+        if let lut = filmLUTTexture ?? fallbackIdentityLUT {
+            render.setFragmentTexture(lut, index: 3)
+        }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         render.endEncoding()
         commandBuffer.present(drawable)

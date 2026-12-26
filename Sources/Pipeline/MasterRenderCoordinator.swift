@@ -211,16 +211,150 @@ final class MasterRenderCoordinator: Sendable {
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
-        // Cap `.fullCinemaExport` working resolution BEFORE Film V2 / Optical allocate textures:
-        // a 48MP rgba32Float frame alone is 774 MB, so 5-6 transient stages would exceed 6 GB.
+        let sourceWidth = max(inputTexture.width, 1)
+        let sourceHeight = max(inputTexture.height, 1)
+        let hasCropRequest = request.aspectRatioOption != nil || request.cropZoomFactor > 1.0 + 1e-6
+
+        if hasCropRequest {
+            let aspectRatio: Double? = request.aspectRatioOption.map {
+                AspectCropper.resolvedLandscapeAspectRatio(
+                    option: $0,
+                    lensNativeGuide: request.lensNativeGuide
+                )
+            }
+            let geometry = AspectCropper.captureCropGeometry(
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                orientation: request.captureOrientation,
+                aspectLandscapeRatio: aspectRatio,
+                lensNativeGuide: request.lensNativeGuide,
+                cropZoomFactor: request.cropZoomFactor
+            )
+            let qualityCap = request.qualityTier == .fullCinemaExport
+                ? Self.fullExportWorkingLongEdge(totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes)
+                : (request.qualityTier.maxLongEdge ?? Int.max)
+            var targetWidth = geometry.outputWidth
+            var targetHeight = geometry.outputHeight
+            if max(targetWidth, targetHeight) > qualityCap {
+                let scale = Double(qualityCap) / Double(max(targetWidth, targetHeight))
+                targetWidth = max(Int((Double(targetWidth) * scale).rounded()), 1)
+                targetHeight = max(Int((Double(targetHeight) * scale).rounded()), 1)
+            }
+            let rect = geometry.normalizedRect
+            let isIdentityCrop = geometry.rotationSteps == 0
+                && abs(rect.origin.x) < 1e-6 && abs(rect.origin.y) < 1e-6
+                && abs(rect.width - 1.0) < 1e-6 && abs(rect.height - 1.0) < 1e-6
+                && targetWidth == sourceWidth && targetHeight == sourceHeight
+
+            // Keep cached depth in FULL-sensor coordinates: estimate on the uncropped texture
+            // first when needed, then crop/rotate once for this render. The uncropped map is
+            // returned in MasterRenderResult so every later preview/export crops it identically
+            // (never double-cropping an already-cropped depth map).
+            let fullDepthMap: MetricDepthMap?
+            if let depthMap {
+                fullDepthMap = depthMap
+            } else if !isIdentityCrop, request.mode != .filmOnly {
+                fullDepthMap = try await opticalPipeline.estimateMetricDepth(
+                    from: inputTexture,
+                    exifFocalLength35mm: metadata?.exifFocalLength35mm,
+                    depthArchive: depthArchive,
+                    qualityTier: request.qualityTier
+                )
+            } else {
+                fullDepthMap = nil
+            }
+
+            let textureToRender: MTLTexture
+            if isIdentityCrop {
+                textureToRender = inputTexture
+            } else {
+                textureToRender = try await opticalPipeline.cropResample(
+                    texture: inputTexture,
+                    cropNormalized: rect,
+                    rotationSteps: geometry.rotationSteps,
+                    targetWidth: targetWidth,
+                    targetHeight: targetHeight
+                )
+            }
+
+            // Crop/rotate the cached depth map to match the rendered crop exactly.
+            let croppedDepth: MetricDepthMap?
+            if let fullDepthMap, !isIdentityCrop {
+                croppedDepth = AspectCropper.cropDepthMap(
+                    fullDepthMap,
+                    geometry: geometry,
+                    outputWidth: targetWidth,
+                    outputHeight: targetHeight
+                )
+            } else {
+                croppedDepth = fullDepthMap
+            }
+
+            // Transform tap-to-focus into the cropped working texture.
+            var tapX = request.focusTapX
+            var tapY = request.focusTapY
+            if let point = request.focusPointNormalized {
+                tapX = min(max(Int((Double(point.x) * Double(targetWidth)).rounded()), 0), max(targetWidth - 1, 0))
+                tapY = min(max(Int((Double(point.y) * Double(targetHeight)).rounded()), 0), max(targetHeight - 1, 0))
+            } else if let sourceTapX = request.focusTapX, let sourceTapY = request.focusTapY {
+                let normalized = CGPoint(
+                    x: Double(sourceTapX) / Double(sourceWidth),
+                    y: Double(sourceTapY) / Double(sourceHeight)
+                )
+                if let mapped = AspectCropper.sourcePointInCroppedFrame(normalized, geometry: geometry) {
+                    tapX = min(max(Int((Double(mapped.x) * Double(targetWidth)).rounded()), 0), max(targetWidth - 1, 0))
+                    tapY = min(max(Int((Double(mapped.y) * Double(targetHeight)).rounded()), 0), max(targetHeight - 1, 0))
+                } else {
+                    tapX = nil
+                    tapY = nil
+                }
+            }
+            let croppedRequest = Self.withFocusTap(
+                request,
+                focusTapX: tapX,
+                focusTapY: tapY
+            )
+            let rendered = try await dispatchResolved(
+                inputTexture: textureToRender,
+                metadata: metadata,
+                depthMap: croppedDepth,
+                depthArchive: depthArchive,
+                request: croppedRequest,
+                progress: progress,
+                demosaicMilliseconds: demosaicMilliseconds
+            )
+            // Return the full-sensor depth map for caching; only the working copy was cropped.
+            if let fullDepthMap, !isIdentityCrop {
+                return MasterRenderResult(
+                    mode: rendered.mode,
+                    width: rendered.width,
+                    height: rendered.height,
+                    displayTexture: rendered.displayTexture,
+                    linearOutTexture: rendered.linearOutTexture,
+                    cgImage: rendered.cgImage,
+                    encodedData: rendered.encodedData,
+                    filmRender: rendered.filmRender,
+                    optical: rendered.optical,
+                    depthSource: rendered.depthSource,
+                    depthMap: fullDepthMap,
+                    opticalMilliseconds: rendered.opticalMilliseconds,
+                    filmMilliseconds: rendered.filmMilliseconds,
+                    totalMilliseconds: rendered.totalMilliseconds,
+                    pipelineTag: rendered.pipelineTag
+                )
+            }
+            return rendered
+        }
+
+        // Legacy path (no session crop): cap `.fullCinemaExport` working resolution BEFORE Film V2
+        // / Optical allocate textures. A 48MP rgba32Float frame alone is 774 MB, so 5–6 transient
+        // stages would exceed 6 GB.
         if request.qualityTier == .fullCinemaExport,
-           max(inputTexture.width, inputTexture.height) > 1,
+           max(sourceWidth, sourceHeight) > 1,
            let device = MTLCreateSystemDefaultDevice() {
             let cap = Self.fullExportWorkingLongEdge(
                 totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
             )
-            let sourceWidth = max(inputTexture.width, 1)
-            let sourceHeight = max(inputTexture.height, 1)
             if max(sourceWidth, sourceHeight) > cap {
                 let resized = try await opticalPipeline.readDownsampledTextureRGB(
                     inputTexture,
@@ -238,26 +372,14 @@ final class MasterRenderCoordinator: Sendable {
                 // into the capped working texture so retroactive focus stays on the tapped subject.
                 let scaleX = Double(resized.width) / Double(sourceWidth)
                 let scaleY = Double(resized.height) / Double(sourceHeight)
-                let workingRequest = RenderRequest(
-                    mode: request.mode,
-                    stock: request.stock,
-                    lens: request.lens,
-                    aperture: request.aperture,
-                    manualFocalLengthMM: request.manualFocalLengthMM,
-                    manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+                let workingRequest = Self.withFocusTap(
+                    request,
                     focusTapX: request.focusTapX.map {
                         min(max(Int((Double($0) * scaleX).rounded()), 0), max(resized.width - 1, 0))
                     },
                     focusTapY: request.focusTapY.map {
                         min(max(Int((Double($0) * scaleY).rounded()), 0), max(resized.height - 1, 0))
-                    },
-                    overrides: request.overrides,
-                    qualityTier: request.qualityTier,
-                    applyGlare: request.applyGlare,
-                    applyDistortion: request.applyDistortion,
-                    maxCoCPx: request.maxCoCPx,
-                    backgroundSamplesOverride: request.backgroundSamplesOverride,
-                    foregroundSamplesOverride: request.foregroundSamplesOverride
+                    }
                 )
                 return try await dispatchResolved(
                     inputTexture: workingTexture,
@@ -278,6 +400,35 @@ final class MasterRenderCoordinator: Sendable {
             request: request,
             progress: progress,
             demosaicMilliseconds: demosaicMilliseconds
+        )
+    }
+
+    private static func withFocusTap(
+        _ request: RenderRequest,
+        focusTapX: Int?,
+        focusTapY: Int?
+    ) -> RenderRequest {
+        RenderRequest(
+            mode: request.mode,
+            stock: request.stock,
+            lens: request.lens,
+            aperture: request.aperture,
+            manualFocalLengthMM: request.manualFocalLengthMM,
+            manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+            focusTapX: focusTapX,
+            focusTapY: focusTapY,
+            overrides: request.overrides,
+            qualityTier: request.qualityTier,
+            applyGlare: request.applyGlare,
+            applyDistortion: request.applyDistortion,
+            maxCoCPx: request.maxCoCPx,
+            backgroundSamplesOverride: request.backgroundSamplesOverride,
+            foregroundSamplesOverride: request.foregroundSamplesOverride,
+            cropZoomFactor: request.cropZoomFactor,
+            aspectRatioOption: request.aspectRatioOption,
+            lensNativeGuide: request.lensNativeGuide,
+            captureOrientation: request.captureOrientation,
+            focusPointNormalized: nil
         )
     }
 

@@ -106,7 +106,12 @@ actor DarkroomSessionStore {
         filmStockId: String,
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
         pipelineMode: PipelineMode = .cinemaFull,
-        filmEditSidecar: FilmEditSidecar? = nil
+        filmEditSidecar: FilmEditSidecar? = nil,
+        targetFocalLengthMm: Double? = nil,
+        physicalCameraBaseFocalMm: Double? = nil,
+        cropZoomFactor: Double = 1.0,
+        aspectRatio: AspectRatioOption = .native,
+        captureOrientation: CameraInterfaceOrientation = .portrait
     ) throws -> DarkroomSessionRecord {
         let rawData = payload.rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
         let companionData = payload.heifData.flatMap { $0.isEmpty ? nil : $0 }
@@ -161,7 +166,12 @@ actor DarkroomSessionStore {
                 pixelWidth: payload.pixelWidth,
                 pixelHeight: payload.pixelHeight,
                 depthSource: depthMap?.source,
-                filmEditSidecar: filmEditSidecar
+                filmEditSidecar: filmEditSidecar,
+                targetFocalLengthMm: targetFocalLengthMm,
+                physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
+                cropZoomFactor: cropZoomFactor,
+                aspectRatio: aspectRatio,
+                captureOrientation: captureOrientation
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -189,7 +199,12 @@ actor DarkroomSessionStore {
         pipelineMode: PipelineMode = .cinemaFull,
         pixelWidth: Int,
         pixelHeight: Int,
-        filmEditSidecar: FilmEditSidecar? = nil
+        filmEditSidecar: FilmEditSidecar? = nil,
+        targetFocalLengthMm: Double? = nil,
+        physicalCameraBaseFocalMm: Double? = nil,
+        cropZoomFactor: Double = 1.0,
+        aspectRatio: AspectRatioOption = .native,
+        captureOrientation: CameraInterfaceOrientation = .portrait
     ) throws -> DarkroomSessionRecord {
         guard !imageData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -221,7 +236,12 @@ actor DarkroomSessionStore {
                 pixelWidth: max(pixelWidth, 0),
                 pixelHeight: max(pixelHeight, 0),
                 depthSource: nil,
-                filmEditSidecar: filmEditSidecar
+                filmEditSidecar: filmEditSidecar,
+                targetFocalLengthMm: targetFocalLengthMm,
+                physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
+                cropZoomFactor: cropZoomFactor,
+                aspectRatio: aspectRatio,
+                captureOrientation: captureOrientation
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -248,7 +268,12 @@ actor DarkroomSessionStore {
         pipelineMode: PipelineMode = .cinemaFull,
         pixelWidth: Int,
         pixelHeight: Int,
-        filmEditSidecar: FilmEditSidecar? = nil
+        filmEditSidecar: FilmEditSidecar? = nil,
+        targetFocalLengthMm: Double? = nil,
+        physicalCameraBaseFocalMm: Double? = nil,
+        cropZoomFactor: Double = 1.0,
+        aspectRatio: AspectRatioOption = .native,
+        captureOrientation: CameraInterfaceOrientation = .portrait
     ) throws -> (record: DarkroomSessionRecord, negativeURL: URL) {
         guard !dngData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -273,7 +298,12 @@ actor DarkroomSessionStore {
                 pixelWidth: max(pixelWidth, 0),
                 pixelHeight: max(pixelHeight, 0),
                 depthSource: nil,
-                filmEditSidecar: filmEditSidecar
+                filmEditSidecar: filmEditSidecar,
+                targetFocalLengthMm: targetFocalLengthMm,
+                physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
+                cropZoomFactor: cropZoomFactor,
+                aspectRatio: aspectRatio,
+                captureOrientation: captureOrientation
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -371,7 +401,8 @@ actor DarkroomSessionStore {
         labTimingOverrides: LabTimingOverrides,
         pipelineMode: PipelineMode,
         previewJPEGData: Data? = nil,
-        filmEditSidecar: FilmEditSidecar? = nil
+        filmEditSidecar: FilmEditSidecar? = nil,
+        aspectRatio: AspectRatioOption? = nil
     ) throws -> DarkroomSessionRecord {
         let directory = directory(for: id)
         var record = try loadRecordOrThrow(id: id, in: directory)
@@ -383,6 +414,9 @@ actor DarkroomSessionStore {
         record.filmStockId = filmStockId
         record.labTimingOverrides = labTimingOverrides
         record.pipelineMode = pipelineMode
+        if let aspectRatio {
+            record.aspectRatio = aspectRatio
+        }
         if let filmEditSidecar {
             record.filmEditSidecar = filmEditSidecar
         }
@@ -402,7 +436,8 @@ actor DarkroomSessionStore {
         }
     }
 
-    /// Persists (or replaces) the non-destructive `FilmEditSidecar` for a session.
+    /// Legacy Stage 9B sidecar writer (no longer called by app paths; retained for store API
+    /// compatibility and tests of the legacy data model).
     @discardableResult
     func storeFilmEditSidecar(id: UUID, sidecar: FilmEditSidecar?) throws -> DarkroomSessionRecord {
         let directory = directory(for: id)

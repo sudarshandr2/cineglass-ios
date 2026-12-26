@@ -203,7 +203,8 @@ enum AspectCropper {
     static func normalizedDisplayCrop(
         workingLandscapeAspectRatio: Double,
         rotationSteps: Int,
-        sensorLandscapeAspectRatio: Double = 4.0 / 3.0
+        sensorLandscapeAspectRatio: Double = 4.0 / 3.0,
+        cropZoomFactor: Double = 1.0
     ) -> CGRect {
         let sensor = sensorLandscapeAspectRatio.isFinite && sensorLandscapeAspectRatio > 0.05 ? sensorLandscapeAspectRatio : 4.0 / 3.0
         let working = workingLandscapeAspectRatio.isFinite && workingLandscapeAspectRatio > 0.05 ? workingLandscapeAspectRatio : sensor
@@ -211,15 +212,27 @@ enum AspectCropper {
         let portrait = steps % 2 == 1
         let sensorDisplayAspect = portrait ? 1.0 / sensor : sensor
         let targetDisplayAspect = portrait ? 1.0 / working : working
+        let base: CGRect
         if targetDisplayAspect >= sensorDisplayAspect {
             // Working frame is wider than the sensor: keep full width, crop top/bottom.
             let heightFraction = min(1.0, sensorDisplayAspect / targetDisplayAspect)
-            return CGRect(x: 0, y: (1.0 - heightFraction) * 0.5, width: 1.0, height: heightFraction)
+            base = CGRect(x: 0, y: (1.0 - heightFraction) * 0.5, width: 1.0, height: heightFraction)
         } else {
             // Working frame is narrower than the sensor: keep full height, crop left/right.
             let widthFraction = min(1.0, targetDisplayAspect / sensorDisplayAspect)
-            return CGRect(x: (1.0 - widthFraction) * 0.5, y: 0, width: widthFraction, height: 1.0)
+            base = CGRect(x: (1.0 - widthFraction) * 0.5, y: 0, width: widthFraction, height: 1.0)
         }
+        // Focal-length crop: exact centered zoomRatio = max(1, targetFocal / physicalBase).
+        let zoom = cropZoomFactor.isFinite ? max(1.0, cropZoomFactor) : 1.0
+        guard zoom > 1.0 + 1e-9 else { return base }
+        let width = base.width / zoom
+        let height = base.height / zoom
+        return CGRect(
+            x: (1.0 - width) * 0.5,
+            y: (1.0 - height) * 0.5,
+            width: width,
+            height: height
+        )
     }
 
     /// Convenience overload resolving the option against the lens guide for a 4:3 iPhone sensor.
@@ -282,4 +295,217 @@ enum AspectCropper {
         let steps = Int((normalized / 90.0).rounded())
         return ((steps % 4) + 4) % 4
     }
+
+    // MARK: - Focal-length capture/export crop parity (Stage 9B-Fix-1B)
+
+    /// Exact centered digital crop ratio from the selected focal length to the active physical
+    /// lens native base focal length (`max(1, target / base)`).
+    static func cropZoomFactor(targetFocalLengthMm: Double, physicalBaseFocalMm: Double) -> Double {
+        guard targetFocalLengthMm.isFinite, physicalBaseFocalMm.isFinite,
+              targetFocalLengthMm > 0, physicalBaseFocalMm > 0 else {
+            return 1.0
+        }
+        return max(1.0, targetFocalLengthMm / physicalBaseFocalMm)
+    }
+
+    /// Display orientation quarter-turn steps (0 landscape-right, 1 portrait, 2 landscape-left).
+    static func orientationRotationSteps(_ orientation: CameraInterfaceOrientation) -> Int {
+        switch orientation {
+        case .portrait: 1
+        case .portraitUpsideDown: 3
+        case .landscapeLeft: 2
+        case .landscapeRight: 0
+        case .unknown: 0
+        }
+    }
+
+    /// Complete centered crop geometry applied consistently in live view, Darkroom preview and
+    /// export. `sourceWidth × sourceHeight` may be either the raw landscape sensor buffer (the
+    /// geometry rotates it to the capture orientation) or an already-upright texture; the
+    /// orientation mismatch is detected from the dimensions so both paths produce identical
+    /// framing.
+    static func captureCropGeometry(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        orientation: CameraInterfaceOrientation,
+        aspectLandscapeRatio: Double?,
+        lensNativeGuide: String = "3:2",
+        cropZoomFactor: Double = 1.0
+    ) -> CaptureCropGeometry {
+        let w = max(sourceWidth, 1)
+        let h = max(sourceHeight, 1)
+        let sourceIsLandscape = w >= h
+        let desiredPortrait = isPortrait(orientation)
+        let knownOrientation = orientation != .unknown
+        let needsRotation = knownOrientation && (sourceIsLandscape != !desiredPortrait)
+        let displaySteps = needsRotation ? orientationRotationSteps(orientation) : 0
+        let cropFrameSteps = knownOrientation ? orientationRotationSteps(orientation) : 0
+        let sensorLandscape = Double(max(w, h)) / Double(max(min(w, h), 1))
+        let workingLandscape = aspectLandscapeRatio.flatMap { ratio -> Double? in
+            guard ratio.isFinite, ratio > 0.05 else { return nil }
+            return ratio
+        } ?? resolvedLandscapeAspectRatio(option: .native, lensNativeGuide: lensNativeGuide)
+        let zoom = max(1.0, cropZoomFactor.isFinite ? cropZoomFactor : 1.0)
+        let normalized = normalizedDisplayCrop(
+            workingLandscapeAspectRatio: workingLandscape,
+            rotationSteps: cropFrameSteps,
+            sensorLandscapeAspectRatio: sensorLandscape,
+            cropZoomFactor: zoom
+        )
+        let rotatedWidth = (needsRotation && displaySteps % 2 == 1) ? h : w
+        let rotatedHeight = (needsRotation && displaySteps % 2 == 1) ? w : h
+        let outputWidth = max(1, Int((Double(rotatedWidth) * Double(normalized.width)).rounded()))
+        let outputHeight = max(1, Int((Double(rotatedHeight) * Double(normalized.height)).rounded()))
+        return CaptureCropGeometry(
+            sourceWidth: w,
+            sourceHeight: h,
+            orientedWidth: rotatedWidth,
+            orientedHeight: rotatedHeight,
+            outputWidth: outputWidth,
+            outputHeight: outputHeight,
+            normalizedRect: normalized,
+            rotationSteps: displaySteps,
+            sensorLandscapeAspectRatio: sensorLandscape,
+            aspectLandscapeRatio: workingLandscape,
+            cropZoomFactor: zoom
+        )
+    }
+
+    /// Convenience overload resolving a visual aspect-ratio option (`.native` follows the lens).
+    static func captureCropGeometry(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        orientation: CameraInterfaceOrientation,
+        option: AspectRatioOption,
+        lensNativeGuide: String,
+        cropZoomFactor: Double = 1.0
+    ) -> CaptureCropGeometry {
+        let ratio = resolvedLandscapeAspectRatio(option: option, lensNativeGuide: lensNativeGuide)
+        return captureCropGeometry(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            orientation: orientation,
+            aspectLandscapeRatio: ratio,
+            lensNativeGuide: lensNativeGuide,
+            cropZoomFactor: cropZoomFactor
+        )
+    }
+
+    /// Maps a source-buffer normalized point `(u, v)` into the cropped upright output frame
+    /// normalized coordinates. Returns `nil` when the point lies outside the crop.
+    static func sourcePointInCroppedFrame(
+        _ point: CGPoint,
+        geometry: CaptureCropGeometry
+    ) -> CGPoint? {
+        let rawU = min(max(Double(point.x), 0), 1)
+        let rawV = min(max(Double(point.y), 0), 1)
+        let displayU: Double
+        let displayV: Double
+        switch geometry.rotationSteps {
+        case 1: // inverse of forward 90° clockwise display = (1 - raw.y, raw.x)
+            displayU = 1.0 - rawV
+            displayV = rawU
+        case 2:
+            displayU = 1.0 - rawU
+            displayV = 1.0 - rawV
+        case 3:
+            displayU = rawV
+            displayV = 1.0 - rawU
+        default:
+            displayU = rawU
+            displayV = rawV
+        }
+        let rect = geometry.normalizedRect
+        let x = (displayU - Double(rect.origin.x)) / max(Double(rect.width), 1e-9)
+        let y = (displayV - Double(rect.origin.y)) / max(Double(rect.height), 1e-9)
+        guard x >= -1e-6, x <= 1 + 1e-6, y >= -1e-6, y <= 1 + 1e-6 else { return nil }
+        return CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
+    }
+
+    /// Crops (and, when the source is raw landscape for a portrait orientation, rotates) a cached
+    /// `MetricDepthMap` to exactly match the rendered crop so retroactive focus stays aligned.
+    static func cropDepthMap(
+        _ map: MetricDepthMap,
+        geometry: CaptureCropGeometry,
+        outputWidth: Int? = nil,
+        outputHeight: Int? = nil
+    ) -> MetricDepthMap {
+        let outW = max(outputWidth ?? geometry.outputWidth, 1)
+        let outH = max(outputHeight ?? geometry.outputHeight, 1)
+        guard map.width > 0, map.height > 0, map.inverseDepth.count >= map.width * map.height else {
+            return MetricDepthMap(width: outW, height: outH, inverseDepth: [Float](repeating: 0.25, count: outW * outH), focalLengthPx: map.focalLengthPx, source: map.source)
+        }
+        let srcW = map.width
+        let srcH = map.height
+        let rect = geometry.normalizedRect
+        var out = [Float](repeating: 0.25, count: outW * outH)
+        for y in 0..<outH {
+            let dv = (Double(y) + 0.5) / Double(outH)
+            let displayV = Double(rect.origin.y) + dv * Double(rect.height)
+            for x in 0..<outW {
+                let du = (Double(x) + 0.5) / Double(outW)
+                let displayU = Double(rect.origin.x) + du * Double(rect.width)
+                let rawU: Double
+                let rawV: Double
+                switch geometry.rotationSteps {
+                case 1:
+                    rawU = displayV
+                    rawV = 1.0 - displayU
+                case 2:
+                    rawU = 1.0 - displayU
+                    rawV = 1.0 - displayV
+                case 3:
+                    rawU = 1.0 - displayV
+                    rawV = displayU
+                default:
+                    rawU = displayU
+                    rawV = displayV
+                }
+                let sx = min(max(rawU * Double(srcW) - 0.5, 0), Double(srcW - 1))
+                let sy = min(max(rawV * Double(srcH) - 0.5, 0), Double(srcH - 1))
+                let x0 = Int(sx)
+                let y0 = Int(sy)
+                let x1 = min(x0 + 1, srcW - 1)
+                let y1 = min(y0 + 1, srcH - 1)
+                let fx = Float(sx - Double(x0))
+                let fy = Float(sy - Double(y0))
+                let v00 = map.inverseDepth[y0 * srcW + x0]
+                let v10 = map.inverseDepth[y0 * srcW + x1]
+                let v01 = map.inverseDepth[y1 * srcW + x0]
+                let v11 = map.inverseDepth[y1 * srcW + x1]
+                let top = v00 * (1 - fx) + v10 * fx
+                let bottom = v01 * (1 - fx) + v11 * fx
+                out[y * outW + x] = top * (1 - fy) + bottom * fy
+            }
+        }
+        let scale = Double(outW) / Double(max(geometry.orientedWidth, 1))
+        return MetricDepthMap(
+            width: outW,
+            height: outH,
+            inverseDepth: out,
+            focalLengthPx: map.focalLengthPx * scale,
+            source: map.source
+        )
+    }
+}
+
+/// Centered focal-length + aspect-ratio crop geometry in source pixels and normalized display
+/// coordinates, shared by live UV math, Darkroom preview and full-resolution export.
+struct CaptureCropGeometry: Sendable, Equatable {
+    let sourceWidth: Int
+    let sourceHeight: Int
+    /// Upright display dimensions before cropping (sensor dimensions after orientation).
+    let orientedWidth: Int
+    let orientedHeight: Int
+    /// Output pixel dimensions after aspect + focal crop.
+    let outputWidth: Int
+    let outputHeight: Int
+    /// Centered crop in the rotated display frame (`0...1`), identical to `LivePreviewUniforms.crop`.
+    let normalizedRect: CGRect
+    /// Rotation steps applied to the source texture to reach the upright display frame
+    /// (`0` when the source is already upright in the capture orientation).
+    let rotationSteps: Int
+    let sensorLandscapeAspectRatio: Double
+    let aspectLandscapeRatio: Double
+    let cropZoomFactor: Double
 }
