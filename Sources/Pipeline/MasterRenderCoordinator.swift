@@ -102,7 +102,21 @@ final class MasterRenderCoordinator: Sendable {
     ) async throws -> MasterRenderResult {
         let clock = ContinuousClock()
         let start = clock.now
+        let isFullExport = request.qualityTier == .fullCinemaExport
+        if isFullExport {
+            AppSessionLogger.shared.log(
+                .capture,
+                "render:start mode=\(request.mode.rawValue) tier=fullCinemaExport lens=\(request.lens.id) stock=\(request.stock.id) frame=\(payload.pixelWidth)x\(payload.pixelHeight) cachedDepth=\(cachedDepthMap != nil)",
+                flushImmediately: true
+            )
+        }
         guard let metalDevice = MTLCreateSystemDefaultDevice() else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "render:failed mode=\(request.mode.rawValue) Metal unavailable",
+                flushImmediately: true
+            )
             throw MasterRenderError.metalUnavailable
         }
         breadcrumb?("decode")
@@ -114,6 +128,12 @@ final class MasterRenderCoordinator: Sendable {
                 try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice, orientationOverride: .up)
             }
         } catch {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "render:decode-failed mode=\(request.mode.rawValue) frame=\(payload.pixelWidth)x\(payload.pixelHeight) — \(error.localizedDescription)",
+                flushImmediately: true
+            )
             throw MasterRenderError.invalidInput(error.localizedDescription)
         }
         let demosaicMilliseconds = OpticalPipeline.milliseconds(from: start, to: clock.now)
@@ -123,16 +143,34 @@ final class MasterRenderCoordinator: Sendable {
         if let depthData = payload.depthMapData {
             depthArchive = try? PropertyListDecoder().decode(DepthMapArchive.self, from: depthData)
         }
-        return try await renderResolved(
-            frame: frame,
-            metadata: payload.metadata,
-            depthMap: cachedDepthMap,
-            depthArchive: depthArchive,
-            request: request,
-            progress: progress,
-            breadcrumb: breadcrumb,
-            demosaicMilliseconds: demosaicMilliseconds
-        )
+        do {
+            let result = try await renderResolved(
+                frame: frame,
+                metadata: payload.metadata,
+                depthMap: cachedDepthMap,
+                depthArchive: depthArchive,
+                request: request,
+                progress: progress,
+                breadcrumb: breadcrumb,
+                demosaicMilliseconds: demosaicMilliseconds
+            )
+            if isFullExport {
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "render:done mode=\(result.mode.rawValue) \(result.width)x\(result.height) depth=\(result.depthSource?.rawValue ?? "none") demosaic=\(Int(demosaicMilliseconds.rounded()))ms optical=\(Int(result.opticalMilliseconds.rounded()))ms film=\(Int(result.filmMilliseconds.rounded()))ms total=\(Int(result.totalMilliseconds.rounded()))ms pipeline=\(result.pipelineTag) encoded=\(result.encodedData?.count ?? 0)B",
+                    flushImmediately: true
+                )
+            }
+            return result
+        } catch {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "render:failed mode=\(request.mode.rawValue) tier=\(request.qualityTier.rawValue) frame=\(payload.pixelWidth)x\(payload.pixelHeight) — \(error.localizedDescription)",
+                flushImmediately: true
+            )
+            throw error
+        }
     }
 
     /// Demosaics `payload` once and returns a ≤ `maxLongEdge` linear RGB preview source for the
@@ -193,21 +231,53 @@ final class MasterRenderCoordinator: Sendable {
             throw MasterRenderError.invalidInput("Linear RGB buffer must be width * height * 3.")
         }
         guard let device = MTLCreateSystemDefaultDevice() else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "render:failed mode=\(request.mode.rawValue) linear \(width)x\(height) Metal unavailable",
+                flushImmediately: true
+            )
             throw MasterRenderError.metalUnavailable
         }
         var decoded: MTLTexture? = try Self.makeLinearTexture(rgb: linearRGB, width: width, height: height, device: device)
         let frame = RenderFrameSlot(decoded)
         decoded = nil
-        return try await renderResolved(
-            frame: frame,
-            metadata: metadata,
-            depthMap: depthMap,
-            depthArchive: nil,
-            request: request,
-            progress: progress,
-            breadcrumb: breadcrumb,
-            demosaicMilliseconds: 0
-        )
+        let isFullExport = request.qualityTier == .fullCinemaExport
+        if isFullExport {
+            AppSessionLogger.shared.log(
+                .capture,
+                "render:start mode=\(request.mode.rawValue) tier=fullCinemaExport linear=\(width)x\(height) lens=\(request.lens.id) stock=\(request.stock.id) cachedDepth=\(depthMap != nil)",
+                flushImmediately: true
+            )
+        }
+        do {
+            let result = try await renderResolved(
+                frame: frame,
+                metadata: metadata,
+                depthMap: depthMap,
+                depthArchive: nil,
+                request: request,
+                progress: progress,
+                breadcrumb: breadcrumb,
+                demosaicMilliseconds: 0
+            )
+            if isFullExport {
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "render:done mode=\(result.mode.rawValue) \(result.width)x\(result.height) depth=\(result.depthSource?.rawValue ?? "none") optical=\(Int(result.opticalMilliseconds.rounded()))ms film=\(Int(result.filmMilliseconds.rounded()))ms total=\(Int(result.totalMilliseconds.rounded()))ms pipeline=\(result.pipelineTag)",
+                    flushImmediately: true
+                )
+            }
+            return result
+        } catch {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "render:failed mode=\(request.mode.rawValue) tier=\(request.qualityTier.rawValue) linear=\(width)x\(height) — \(error.localizedDescription)",
+                flushImmediately: true
+            )
+            throw error
+        }
     }
 
     // MARK: - Mode dispatch
@@ -268,6 +338,13 @@ final class MasterRenderCoordinator: Sendable {
                 let scale = Double(qualityCap) / Double(max(targetWidth, targetHeight))
                 targetWidth = max(Int((Double(targetWidth) * scale).rounded()), 1)
                 targetHeight = max(Int((Double(targetHeight) * scale).rounded()), 1)
+            }
+            if request.qualityTier == .fullCinemaExport {
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "render:crop source=\(sourceWidth)x\(sourceHeight) target=\(targetWidth)x\(targetHeight) cap=\(qualityCap)px rotation=\(geometry.rotationSteps) cropZoom=\(request.cropZoomFactor) aspect=\(request.aspectRatioOption?.rawValue ?? "native") depth=\(depthMap != nil ? "cached" : "estimate")",
+                    flushImmediately: true
+                )
             }
             let rect = geometry.normalizedRect
             let isIdentityCrop = geometry.rotationSteps == 0
@@ -422,6 +499,11 @@ final class MasterRenderCoordinator: Sendable {
                 totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
             )
             if max(sourceWidth, sourceHeight) > cap {
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "render:cap source=\(sourceWidth)x\(sourceHeight) cap=\(cap)px tier=fullCinemaExport",
+                    flushImmediately: true
+                )
                 let resized = try await opticalPipeline.readDownsampledTextureRGB(
                     sourceTexture,
                     maxLongEdge: cap

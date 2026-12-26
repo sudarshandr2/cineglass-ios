@@ -158,14 +158,32 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
     }
 
-    private func watchdogCallbacks() -> (
+    private func watchdogCallbacks(
+        operation: String
+    ) -> (
         onTimeout: @Sendable () -> Void,
         onLateFinish: @Sendable () -> Void
     ) {
         let stall = workerStall
         return (
-            { stall.increment() },
-            { stall.decrement() }
+            {
+                stall.increment()
+                AppSessionLogger.shared.log(
+                    .depth,
+                    level: .error,
+                    "depth:watchdog-timeout operation=\(operation) — CoreML worker stalled; falling back to native depth",
+                    flushImmediately: true
+                )
+            },
+            {
+                stall.decrement()
+                AppSessionLogger.shared.log(
+                    .depth,
+                    level: .warning,
+                    "depth:watchdog-late-finish operation=\(operation) — abandoned CoreML work returned",
+                    flushImmediately: true
+                )
+            }
         )
     }
 
@@ -291,6 +309,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     /// Drops the cached `MLModel` inside `autoreleasepool` and resets runtime state to `.unloaded`.
     /// Downloaded weights stay on disk; the next inference lazily reloads them.
     func unloadModel() {
+        let hadModel = loaded != nil || loadedFOVModel != nil
+        let previousTier: DepthPro2ModelTier? = loadedTier != nil ? loadedTier : runtime.lastTier
         unloadGeneration += 1
         autoreleasepool {
             loaded = nil
@@ -304,6 +324,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         runtime.loadState = .unloaded
         runtime.residentMemoryEstimateMB = nil
         publishRuntime()
+        if hadModel {
+            AppSessionLogger.shared.log(
+                .depth,
+                "depth:unloaded previousTier=\(previousTier?.shortName ?? "none") generation=\(unloadGeneration)"
+            )
+        }
     }
 
     private func clearLoadedModel() {
@@ -479,7 +505,21 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             runtime.loadState = .failed(message)
             runtime.residentMemoryEstimateMB = nil
             publishRuntime()
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .error,
+                "depth:memory-rejected tier=\(target.tier.shortName) desired=\(desiredFunction.rawValue) neededMB=\(neededMB) freeMB=\(freeMB) — falling back to native depth",
+                flushImmediately: true
+            )
             throw DepthEstimationError.inferenceFailed(message)
+        }
+        if fittedFunction != desiredFunction {
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .warning,
+                "depth:resolution-stepdown tier=\(target.tier.shortName) desired=\(desiredFunction.rawValue) fitted=\(fittedFunction.rawValue) availableMB=\(Int(memorySnapshot.availableBytes / 1_000_000))",
+                flushImmediately: true
+            )
         }
         if let loaded, loadedModelURL == target.compiledURL, loadedTier == target.tier,
            loaded.function == fittedFunction {
@@ -499,7 +539,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         let started = ContinuousClock.now
         let timeout = DepthInferenceWatchdog.timeoutSeconds(for: qualityMode)
         let compiledURL = target.compiledURL
-        let callbacks = watchdogCallbacks()
+        let callbacks = watchdogCallbacks(operation: "load \(target.tier.shortName) \(fittedFunction.rawValue)")
+        AppSessionLogger.shared.log(
+            .depth,
+            "depth:load-start tier=\(target.tier.shortName) function=\(fittedFunction.rawValue) quality=\(qualityMode.rawValue) backend=\(DepthPro2TierPolicy.backendLabel) timeoutS=\(Int(timeout))",
+            flushImmediately: true
+        )
         do {
             let loadedModel = try await DepthInferenceWatchdog.run(
                 timeoutSeconds: timeout,
@@ -538,11 +583,22 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 function: actualFunction
             )
             publishRuntime()
+            AppSessionLogger.shared.log(
+                .depth,
+                "depth:tier-loaded tier=\(target.tier.shortName) function=\(actualFunction.rawValue) loadMs=\(Int(elapsed.rounded())) estimateMB=\(runtime.residentMemoryEstimateMB ?? 0)",
+                flushImmediately: true
+            )
             return loadedModel
         } catch {
             runtime.loadState = .failed(Self.fallbackMessage(for: error))
             runtime.residentMemoryEstimateMB = nil
             publishRuntime()
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .error,
+                "depth:load-failed tier=\(target.tier.shortName) function=\(fittedFunction.rawValue) \(Self.fallbackMessage(for: error)) — \(error.localizedDescription)",
+                flushImmediately: true
+            )
             throw error
         }
     }
@@ -683,6 +739,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             runtime.lastOutputResolution = "\(result.map.width)×\(result.map.height)"
             runtime.residentMemoryEstimateMB = estimate
             publishRuntime()
+            AppSessionLogger.shared.log(
+                .depth,
+                "depth:self-test tier=\(result.tier.shortName) function=\(result.function.rawValue) loadMs=\(Int(result.loadMs.rounded())) inferenceMs=\(Int(result.inferenceMs.rounded())) depthRange=\(String(format: "%.2f", minMeters))m-\(String(format: "%.2f", maxMeters))m estimateMB=\(estimate)",
+                flushImmediately: true
+            )
             return DepthEngineSelfTestResult(
                 tier: result.tier,
                 function: result.function,
@@ -738,6 +799,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         let modelHeight = loadedModel.inputHeight
         let timeoutSeconds = DepthInferenceWatchdog.timeoutSeconds(for: qualityMode)
         let inferenceStart = ContinuousClock.now
+        AppSessionLogger.shared.log(
+            .depth,
+            "depth:infer tier=\(activeTier.shortName) function=\(function.rawValue) quality=\(qualityMode.rawValue) input=\(input.width)x\(input.height) tiles=\(plan.tileGridSide) focal=\(Int(equivalentFocalMM.rounded()))mm timeoutS=\(Int(timeoutSeconds))",
+            flushImmediately: true
+        )
 
         // --- Stage 1: global metric baseline (multi-res float16, fresh MLState) ----
         let globalCrop = Self.aspectFillCrop(
@@ -1009,6 +1075,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             function: function
         )
         publishRuntime()
+        AppSessionLogger.shared.log(
+            .depth,
+            "depth:inference tier=\(tier.shortName) function=\(function.rawValue) source=\(map.source.rawValue) output=\(map.width)x\(map.height) inferenceMs=\(Int(inferenceMs.rounded())) loadMs=\(Int(loadMs.rounded())) estimateMB=\(runtime.residentMemoryEstimateMB ?? 0)",
+            flushImmediately: true
+        )
         return ModelInferenceResult(
             map: map,
             tier: tier,
@@ -1029,7 +1100,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         timeoutSeconds: Double
     ) async throws -> ModelDepthOutput {
         try requireHealthyWorker()
-        let callbacks = watchdogCallbacks()
+        let callbacks = watchdogCallbacks(operation: "predict \(inputWidth)x\(inputHeight)")
         let modelBox = QueueConfinedBox(model)
         let inputBox = QueueConfinedBox(inputRGBHalf)
         return try await DepthInferenceWatchdog.run(
@@ -1080,12 +1151,33 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         runtime.lastDepthSource = map.source
         runtime.lastOutputResolution = "\(map.width)×\(map.height)"
         publishRuntime()
+        if let error {
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .error,
+                "depth:fallback source=\(map.source.rawValue) output=\(map.width)x\(map.height) elapsedMs=\(Int(elapsedMs.rounded())) reason=\(Self.fallbackMessage(for: error)) detail=\(error.localizedDescription)",
+                flushImmediately: true
+            )
+        } else {
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .warning,
+                "depth:fallback source=\(map.source.rawValue) output=\(map.width)x\(map.height) elapsedMs=\(Int(elapsedMs.rounded())) reason=no-installed-model",
+                flushImmediately: true
+            )
+        }
     }
 
     private func recordFailure(_ error: Error) {
         runtime.loadState = .failed(Self.fallbackMessage(for: error))
         runtime.residentMemoryEstimateMB = nil
         publishRuntime()
+        AppSessionLogger.shared.log(
+            .depth,
+            level: .error,
+            "depth:failure \(Self.fallbackMessage(for: error)) — \(error.localizedDescription)",
+            flushImmediately: true
+        )
     }
 
     // MARK: - Self-test fixture
@@ -1303,6 +1395,21 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
               input.width > 0, input.height > 0,
               let sourceRGB = input.rgbLinear,
               sourceRGB.count >= input.width * input.height * 3 else {
+            let reason: String
+            if workerStall.isStalled {
+                reason = "worker-stalled"
+            } else if !FileManager.default.fileExists(atPath: compiledURL.path) {
+                reason = "depthpro2-fov-not-installed"
+            } else if MemoryBudgetMonitor.current().availableBytes < 600_000_000 {
+                reason = "low-memory"
+            } else {
+                reason = "invalid-input"
+            }
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .warning,
+                "depth:fov-head-skipped reason=\(reason) — using metadata / 50mm focal fallback"
+            )
             return nil
         }
         let fov = DepthPro2FOVModel.shared
@@ -1318,7 +1425,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
         do {
             let fovModel = try await loadFOVModelIfNeeded(at: compiledURL)
-            let callbacks = watchdogCallbacks()
+            let callbacks = watchdogCallbacks(operation: "fov-predict")
             let modelBox = QueueConfinedBox(fovModel)
             let inputBox = QueueConfinedBox(half)
             let degrees = try await DepthInferenceWatchdog.run(
@@ -1344,6 +1451,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 modelHeight: fov.inputHeight
             )
         } catch {
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .warning,
+                "depth:fov-head-failed — \(error.localizedDescription); using metadata / 50mm focal fallback",
+                flushImmediately: true
+            )
             return nil
         }
     }
@@ -1362,7 +1475,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         isFOVModelLoading = true
         defer { isFOVModelLoading = false }
         let generation = unloadGeneration
-        let callbacks = watchdogCallbacks()
+        let callbacks = watchdogCallbacks(operation: "fov-load")
         let boxed = try await DepthInferenceWatchdog.run(
             timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds,
             onTimeout: callbacks.onTimeout,

@@ -993,14 +993,34 @@ final class DarkroomState {
         guard !isExporting else { return }
         guard let coordinator else {
             exportErrorMessage = MasterRenderError.metalUnavailable.errorDescription
+            AppSessionLogger.shared.log(
+                .export,
+                level: .error,
+                "export:rejected Metal unavailable — \(exportErrorMessage ?? "unknown")",
+                flushImmediately: true
+            )
             return
         }
         guard let sessionId = activeSessionId, let lens = selectedLens, let stock = selectedFilmStock,
               let payload = makePayload() else {
             exportErrorMessage = "Open a session before exporting."
+            AppSessionLogger.shared.log(
+                .export,
+                level: .error,
+                "export:rejected no active session / lens / stock / payload",
+                flushImmediately: true
+            )
             return
         }
         ActionBreadcrumb.write("export:prepare")
+        let exportCap = MemoryBudgetMonitor.fullExportWorkingLongEdge(
+            totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
+        )
+        AppSessionLogger.shared.log(
+            .export,
+            "export:start session=\(sessionId.uuidString) lens=\(lens.id) aperture=\(String(format: "f/%.1f", aperture)) stock=\(stock.id) source=\(fullPixelWidth)x\(fullPixelHeight) tier=fullCinemaExport cap=\(exportCap)px cachedDepth=\(depthMap != nil) pipeline=\(pipelineMode.pipelineTag)",
+            flushImmediately: true
+        )
         // Free the resident CoreML Depth Pro 2 model BEFORE `.fullCinemaExport` allocates
         // full-resolution Metal textures: depth is already cached, so CoreML RAM never overlaps
         // the optical/film render heaps.
@@ -1050,6 +1070,11 @@ final class DarkroomState {
             )
             guard generation == exportGeneration else { return }
             exportPhaseTask?.cancel()
+            AppSessionLogger.shared.log(
+                .export,
+                "export:rendered \(result.width)x\(result.height) depth=\(result.depthSource?.rawValue ?? "none") optical=\(Int(result.opticalMilliseconds.rounded()))ms film=\(Int(result.filmMilliseconds.rounded()))ms total=\(Int(result.totalMilliseconds.rounded()))ms pipeline=\(result.pipelineTag)",
+                flushImmediately: true
+            )
             if let map = result.depthMap, depthMap == nil {
                 depthMap = map
                 depthSourceLabel = Self.depthSourceLabel(for: map.source)
@@ -1092,13 +1117,31 @@ final class DarkroomState {
             let megapixels = Double(result.width * result.height) / 1_000_000.0
             let megapixelText = megapixels.formatted(.number.precision(.fractionLength(1)).grouping(.never))
             exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · Display P3 · \(Int(result.totalMilliseconds.rounded())) ms"
+            AppSessionLogger.shared.log(
+                .export,
+                "export:saved \(result.width)x\(result.height) mp=\(megapixelText) displayP3 encoded=\(exportData.count)B total=\(Int(result.totalMilliseconds.rounded()))ms",
+                flushImmediately: true
+            )
             haptics.play(.lensDetent)
         } catch let error as PhotoKitSaveError {
             guard generation == exportGeneration else { return }
             exportErrorMessage = error.errorDescription ?? "Couldn't save to Photos."
+            AppSessionLogger.shared.log(
+                .export,
+                level: .error,
+                "export:save-failed \(error.errorDescription ?? "PhotoKitSaveError")",
+                flushImmediately: true
+            )
         } catch {
             guard generation == exportGeneration else { return }
-            exportErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            exportErrorMessage = message
+            AppSessionLogger.shared.log(
+                .export,
+                level: .error,
+                "export:render-failed \(message)",
+                flushImmediately: true
+            )
         }
     }
 

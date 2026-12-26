@@ -22,6 +22,7 @@ struct ModelDownloadSheet: View {
     @State private var showsFileImporter = false
     @State private var showsRemoveConfirmation = false
     @State private var showsCustomMirror = false
+    @State private var showsDebugLogs = false
     @State private var importErrorMessage: String?
     @State private var incompleteBreadcrumb: String?
 
@@ -54,6 +55,7 @@ struct ModelDownloadSheet: View {
                         }
                         .accessibilityLabel("Previous session stopped during \(crumb)")
                     }
+                    diagnosticsCard
                     DepthRuntimeCard(installer: installer)
                     tierSelectorCard
                     VStack(alignment: .leading, spacing: 14) {
@@ -110,6 +112,63 @@ struct ModelDownloadSheet: View {
         } message: {
             Text("Removes every installed Depth Pro 2 package (S / B / L / H+) plus the shared FOV head and frees their storage. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
         }
+        .sheet(isPresented: $showsDebugLogs) {
+            DebugLogsSheet()
+        }
+    }
+
+    // MARK: - Diagnostics (crash breadcrumb context + persistent Debug Logs viewer)
+
+    private var diagnosticsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("DIAGNOSTICS")
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .accessibilityAddTraits(.isHeader)
+            Text("Capture, camera, Depth Pro 2 and export events persist to Application Support/CineGlassLogs across the current and previous session.")
+                .font(.footnote)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                showsDebugLogs = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Debug Logs")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(ThemeTokens.opticalWhite)
+                        Text("Current · Previous · System (OSLog)")
+                            .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
+                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.74))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.7))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(ThemeTokens.obsidianElevated.opacity(0.9), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Debug Logs")
+            .accessibilityValue("Opens current, previous and system logs with copy all, share and clear")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cineGlassCard(cornerRadius: 24, tone: .canvas)
     }
 
     // MARK: - Package tier selector (S / B / L / H+)

@@ -248,12 +248,24 @@ final class AppState {
             await refreshTelemetry()
             startTelemetryPolling()
             startLiveHistogram()
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                flushImmediately: true
+            )
         } catch {
             isCameraAvailable = false
-            cameraError = Self.typedCameraError(error)
+            let typed = Self.typedCameraError(error)
+            cameraError = typed
             installReferencePhysicalLenses()
             telemetry = simulatedTelemetry()
             liveHistogramBins = LiveHistogramMath.placeholderBins()
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .error,
+                "camera:start-failed \(typed.errorDescription ?? error.localizedDescription)",
+                flushImmediately: true
+            )
         }
     }
 
@@ -318,9 +330,21 @@ final class AppState {
             await refreshTelemetry()
             startTelemetryPolling()
             startLiveHistogram()
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout)",
+                flushImmediately: true
+            )
         } catch {
             isCameraAvailable = false
-            cameraError = Self.typedCameraError(error)
+            let typed = Self.typedCameraError(error)
+            cameraError = typed
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .error,
+                "camera:resume-failed \(typed.errorDescription ?? error.localizedDescription)",
+                flushImmediately: true
+            )
         }
     }
 
@@ -764,6 +788,11 @@ final class AppState {
         showPhotoSaveNotice("\(mode.displayName) · \(effectiveCaptureResolutionLabel)")
         let resolution = selectedResolution
         let wasAuto48 = isUsingAuto48MPReadout
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:mode mode=\(mode.rawValue) requested=\(resolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(wasAuto48) lens=\(activePhysicalLensSummary)",
+            flushImmediately: true
+        )
         Task {
             let resolved = await camera.setCaptureMode(mode, resolution: resolution)
             // Keep the stored resolution at the mode default when the camera resolved an
@@ -772,6 +801,10 @@ final class AppState {
                 selectedResolution = resolved
             }
             await refreshCameraHardwareSnapshot()
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:mode-resolved resolved=\(resolved?.label ?? "unchanged") effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout)"
+            )
         }
     }
 
@@ -783,6 +816,11 @@ final class AppState {
         selectedResolution = resolution
         haptics.play(.manualTick)
         showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary)",
+            flushImmediately: true
+        )
         let mode = captureMode
         Task {
             _ = await camera.setCaptureMode(mode, resolution: resolution, allowsAuto48MPReadout: false)
@@ -1597,6 +1635,12 @@ final class AppState {
             // (permission, stopped session, missing active device, or AVFoundation message).
             captureError = realDeviceCameraFailureMessage()
             #endif
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:rejected camera unavailable — \(captureError ?? "unknown")",
+                flushImmediately: true
+            )
             return
         }
         isCapturing = true
@@ -1606,6 +1650,11 @@ final class AppState {
         // Darkroom session share these exact values on every capture mode.
         let framing = currentCaptureFraming()
         ActionBreadcrumb.write("capture:prepare")
+        AppSessionLogger.shared.log(
+            .capture,
+            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineMode.pipelineTag)",
+            flushImmediately: true
+        )
         Task {
             defer {
                 isCapturing = false
@@ -1620,6 +1669,11 @@ final class AppState {
                     allowsAuto48MPReadout: !hasExplicitResolutionSelection
                 )
                 cameraError = nil
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "capture:photo-ok frame=\(payload.pixelWidth)x\(payload.pixelHeight) raw=\(payload.rawDNGData?.count ?? 0)B heif=\(payload.heifData?.count ?? 0)B depth=\(payload.depthMapData?.count ?? 0)B",
+                    flushImmediately: true
+                )
                 ActionBreadcrumb.write(
                     mode == .nativeFilm ? "capture:render-nativefilm" : "capture:render-\(mode.rawValue)"
                 )
@@ -1638,7 +1692,14 @@ final class AppState {
                 ActionBreadcrumb.write("capture:done")
                 await refreshTelemetry()
             } catch {
-                captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
+                let message = (error as? CameraError)?.errorDescription ?? error.localizedDescription
+                captureError = message
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .error,
+                    "capture:failed mode=\(mode.rawValue) resolution=\(resolution.label) \(message)",
+                    flushImmediately: true
+                )
             }
         }
     }
@@ -1670,6 +1731,12 @@ final class AppState {
     /// Process Zero HEIF are saved paired to Photos and persisted to the Darkroom session store.
     private func captureProcessZero(payload: CapturedFramePayload, framing: CaptureFraming) async {
         guard let pipeline = ProcessZeroPipeline.shared else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:process-zero unavailable — Metal engine missing; saving RAW capture",
+                flushImmediately: true
+            )
             lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
             lastThumbnailData = payload.heifData ?? payload.rawDNGData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -1686,6 +1753,12 @@ final class AppState {
         do {
             render = try await pipeline.render(payload: payload)
         } catch {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:process-zero render failed — \(error.localizedDescription); RAW capture saved",
+                flushImmediately: true
+            )
             lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
             lastThumbnailData = payload.heifData ?? payload.rawDNGData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -1767,8 +1840,20 @@ final class AppState {
             case .saveFailed(let reason):
                 showPhotoSaveNotice("Couldn't save to Photos · \(reason)")
             }
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:photo-save-failed \(error.errorDescription ?? "PhotoKitSaveError")",
+                flushImmediately: true
+            )
         } catch {
             showPhotoSaveNotice("Couldn't save to Photos · \(error.localizedDescription)")
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:photo-save-failed \(error.localizedDescription)",
+                flushImmediately: true
+            )
         }
     }
 
@@ -1798,6 +1883,12 @@ final class AppState {
             let lens = selectedLens,
             let coordinator = MasterRenderCoordinator.shared
         else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .warning,
+                "capture:render-fallback master coordinator/stock/lens unavailable — using Film V2 path",
+                flushImmediately: true
+            )
             await renderAndSaveFilmV2(payload: payload, framing: framing)
             return
         }
@@ -1840,6 +1931,12 @@ final class AppState {
             // Never swallow a Metal / depth / film failure: surface it in the viewfinder banner
             // and still fall back to Film V2 so the capture produces an image.
             captureError = "Optical render failed · \(error.localizedDescription)"
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:render-failed master pipeline mode=\(pipelineMode.pipelineTag) — \(error.localizedDescription); falling back to Film V2",
+                flushImmediately: true
+            )
             await renderAndSaveFilmV2(payload: payload, framing: framing, stage: tracker)
             return
         }
@@ -1963,6 +2060,12 @@ final class AppState {
         let breadcrumb: @Sendable (String) -> Void = { stage in tracker.mark(stage) }
         guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
             captureError = "Film V2 Metal engine unavailable · showing RAW preview."
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:film-v2 unavailable (stock=\(selectedFilmStockProfile != nil) pipeline=\(FilmPipeline.shared != nil)) — showing RAW preview",
+                flushImmediately: true
+            )
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -2019,8 +2122,20 @@ final class AppState {
                     return
                 }
                 captureError = "Film V2 render returned no image."
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .error,
+                    "capture:film-v2 coordinator returned no image",
+                    flushImmediately: true
+                )
             } catch {
                 captureError = "Film V2 render failed · \(error.localizedDescription)"
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .error,
+                    "capture:film-v2 coordinator render failed — \(error.localizedDescription)",
+                    flushImmediately: true
+                )
             }
         }
         let render: FilmRenderOutput
@@ -2033,6 +2148,12 @@ final class AppState {
             )
         } catch {
             captureError = "Film V2 render failed · \(error.localizedDescription)"
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "capture:film-v2 render failed — \(error.localizedDescription)",
+                flushImmediately: true
+            )
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -2279,6 +2400,11 @@ final class CaptureStageTracker: @unchecked Sendable {
         Self.logger.notice(
             "\(marker, privacy: .public) +\(Int(stageMS))ms total \(Int(totalMS))ms"
         )
+        AppSessionLogger.shared.log(
+            .capture,
+            "\(marker) +\(Int(stageMS))ms total \(Int(totalMS))ms",
+            flushImmediately: true
+        )
     }
 
     private static func milliseconds(
@@ -2332,6 +2458,22 @@ enum ActionBreadcrumb {
             return archived
         }
         return readFileStage()
+    }
+
+    /// Raw last breadcrumb line stored on disk (including a completed `complete` marker), used
+    /// by `AppSessionLogger`'s environment header on launch.
+    static func lastRecorded() -> String? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let first = text
+            .split(separator: "\n")
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return first.isEmpty ? nil : first
     }
 
     /// Clears the stored breadcrumb after the user acknowledges the Settings notice.
