@@ -165,7 +165,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         // MARK: Gestures
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            guard let view = gesture.view as? MTKView, view.bounds.width > 0, view.bounds.height > 0 else { return }
             let location = gesture.location(in: view)
             let viewNormalized = CGPoint(
                 x: min(max(location.x / view.bounds.width, 0), 1),
