@@ -255,7 +255,7 @@ final class MasterRenderCoordinator: Sendable {
                 fullDepthMap = depthMap
             } else if !isIdentityCrop, request.mode != .filmOnly {
                 fullDepthMap = try await opticalPipeline.estimateMetricDepth(
-                    from: inputTexture,
+                    from: QueueConfinedBox(inputTexture),
                     exifFocalLength35mm: metadata?.exifFocalLength35mm,
                     depthArchive: depthArchive,
                     qualityTier: request.qualityTier

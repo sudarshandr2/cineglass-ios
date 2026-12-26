@@ -1230,12 +1230,12 @@ actor OpticalPipeline {
     /// running the optical graph. Used by `MasterRenderCoordinator` to keep cached session depth
     /// in full-sensor coordinates before applying the centered focal/aspect crop.
     func estimateMetricDepth(
-        from texture: MTLTexture,
+        from texture: QueueConfinedBox<MTLTexture>,
         exifFocalLength35mm: Double?,
         depthArchive: DepthMapArchive?,
         qualityTier: RenderQualityTier
     ) async throws -> MetricDepthMap {
-        let probe = try await makeDepthRGBProbe(from: texture)
+        let probe = try await makeDepthRGBProbe(from: texture.value)
         let input = DepthEstimationInput(
             width: probe.width,
             height: probe.height,
