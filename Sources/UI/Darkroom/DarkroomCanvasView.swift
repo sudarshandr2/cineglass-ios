@@ -26,6 +26,12 @@ struct DarkroomCanvasView: View {
 
     private let photoCornerRadius: CGFloat = 18
 
+    /// Depth Pro 2 inference is actively running and the `Cinema Full` render has not landed yet.
+    private var isReadingDepth: Bool {
+        guard renderedImage == nil || isRendering else { return false }
+        return isEstimatingDepth || darkroom.depthRuntime.loadState.isRunning
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let fit = DarkroomCanvasGeometry.aspectFitRect(
@@ -41,7 +47,14 @@ struct DarkroomCanvasView: View {
                         .overlay(alignment: .topLeading) {
                             reticleOverlay(size: fitted.size)
                         }
+                        .overlay {
+                            if isReadingDepth {
+                                DepthScanOverlay()
+                                    .transition(.opacity)
+                            }
+                        }
                         .clipShape(RoundedRectangle(cornerRadius: photoCornerRadius, style: .continuous))
+                        .animation(.easeOut(duration: 0.35), value: isReadingDepth)
                         .overlay {
                             RoundedRectangle(cornerRadius: photoCornerRadius, style: .continuous)
                                 .strokeBorder(ThemeTokens.specularRim, lineWidth: 1)
@@ -200,16 +213,14 @@ struct DarkroomCanvasView: View {
 
     @ViewBuilder
     private var statusChip: some View {
-        if isRendering {
+        if isReadingDepth {
+            // The Dot-Matrix "Reading the depth" overlay pill owns this slot while scanning.
+            EmptyView()
+        } else if isRendering {
             pill {
                 chipContent(text: "Rendering preview…", showsSpinner: true, showsBolt: false)
             }
             .accessibilityLabel("Rendering preview")
-        } else if isEstimatingDepth {
-            pill {
-                chipContent(text: "Estimating depth…", showsSpinner: true, showsBolt: false)
-            }
-            .accessibilityLabel("Estimating depth with Depth Pro 2")
         } else if let milliseconds = darkroom.previewRenderMilliseconds {
             let text = "\(Int(milliseconds.rounded())) ms · \(darkroom.pipelineMode.displayName)"
             pill {
@@ -221,7 +232,7 @@ struct DarkroomCanvasView: View {
 
     @ViewBuilder
     private var focusHintChip: some View {
-        if focusPoint == nil {
+        if focusPoint == nil, !isReadingDepth {
             pill {
                 HStack(spacing: 5) {
                     Image(systemName: "scope")
@@ -277,6 +288,9 @@ struct DarkroomCanvasView: View {
             parts.append(stock.displayName)
         }
         parts.append(darkroom.depthSourceLabel)
+        if isReadingDepth {
+            parts.append("Reading the depth")
+        }
         return parts.joined(separator: ", ")
     }
 }

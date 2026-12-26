@@ -83,6 +83,9 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let sidePillWidthAccessibility: CGFloat = 56
     static let panelGap: CGFloat = 8
     static let maximumLandscapePanelWidth: CGFloat = 420
+    /// Compact film-canister swipe strip heights (Portrait under top deck / Landscape above bar).
+    static let filmStripHeight: CGFloat = 96
+    static let filmStripHeightLandscape: CGFloat = 92
 
     // MARK: - Inputs
 
@@ -540,6 +543,30 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             y: top,
             width: min(availableWidth, Self.maximumLandscapePanelWidth),
             height: max(bottom - top, 0)
+        )
+    }
+
+    /// Compact horizontal film-canister swipe strip (Stage 9B-Fix-1C), docked cleanly so the
+    /// live viewfinder stays visible and unobstructed while swiping/previewing stocks.
+    /// Portrait docks directly under the top deck; Landscape docks rail-cleared just above the
+    /// bottom bar so it never sits under the right rail or Dynamic Island.
+    var filmStripRect: CGRect {
+        let gap = Self.panelGap
+        if orientation == .portrait {
+            let top = topBarRect.maxY + gap
+            let available = max(portraitDeckRect.minY - gap - top, 0)
+            let height = min(Self.filmStripHeight, available)
+            return CGRect(x: contentRect.minX, y: top, width: contentRect.width, height: max(height, 0))
+        }
+        let railClearance = landscapeRailRect.width > 0 ? landscapeRailRect.minX - gap : contentRect.maxX
+        let stripWidth = min(max(min(contentRect.maxX, railClearance) - contentRect.minX, 0), Self.maximumLandscapePanelWidth)
+        let preferredTop = max(topBarRect.maxY + gap, landscapeBottomBarRect.minY - gap - Self.filmStripHeightLandscape)
+        let maxHeight = max(landscapeBottomBarRect.minY - gap - preferredTop, 0)
+        return CGRect(
+            x: contentRect.minX,
+            y: preferredTop,
+            width: stripWidth,
+            height: min(Self.filmStripHeightLandscape, maxHeight)
         )
     }
 

@@ -51,6 +51,8 @@ final class AppState {
 
     /// Floating glass panel / precision ruler currently presented above the deck (single source of truth).
     var activePanel: ViewfinderPanel?
+    /// Compact horizontal film-canister swipe strip under the top Film pill (Stage 9B-Fix-1C).
+    var isFilmStripPresented = false
     var selectedFrameGuide: FrameGuideMode = .lensNative
     var showsRuleOfThirds = false
     var focusReticle: FocusReticleState?
@@ -1110,12 +1112,30 @@ final class AppState {
             activePanel = nil
         } else {
             activePanel = panel
+            // Opening any floating panel auto-dismisses the film-canister swipe strip.
+            isFilmStripPresented = false
             haptics.play(.manualTick)
         }
     }
 
     func dismissPanel() {
         activePanel = nil
+    }
+
+    /// Toggles the compact horizontal 23-stock film-canister swipe strip under the top Film pill.
+    /// Keeps the live view open while swiping and previewing real-time 3D LUT film looks.
+    func toggleFilmStrip() {
+        if isFilmStripPresented {
+            isFilmStripPresented = false
+        } else {
+            activePanel = nil
+            isFilmStripPresented = true
+            haptics.play(.manualTick)
+        }
+    }
+
+    func dismissFilmStrip() {
+        isFilmStripPresented = false
     }
 
     func scale(for parameter: ActiveParameterPopover) -> ParameterScale {
@@ -1206,7 +1226,7 @@ final class AppState {
         case .scrubber(let parameter): scale(for: parameter)
         case .exposureBias: .exposureBias
         case .manualFocus: .manualFocus
-        case .filmStockPicker, .lensAperture, .optics, .filmLab: .focal
+        case .lensAperture, .optics: .focal
         }
     }
 
@@ -1218,9 +1238,7 @@ final class AppState {
             ParameterScale.exposureBias.index(nearestTo: controlState.exposureBiasEV)
         case .manualFocus:
             ParameterScale.manualFocus.index(nearestTo: Double(controlState.focusLensPosition ?? 0.5))
-        case .filmStockPicker:
-            filmCatalog.firstIndex(where: { $0.id == selectedFilmStockProfile?.id }) ?? 0
-        case .lensAperture, .optics, .filmLab:
+        case .lensAperture, .optics:
             ParameterScale.aperture(for: selectedLens).index(nearestTo: controlState.aperture)
         }
     }
@@ -1246,13 +1264,6 @@ final class AppState {
                 setManualFocus(lensPosition: Float(activeScale.values[index]))
                 haptics.play(.manualTick)
             }
-        case .filmStockPicker:
-            guard !filmCatalog.isEmpty else { return }
-            let index = min(max(stepIndex, 0), filmCatalog.count - 1)
-            let profile = filmCatalog[index]
-            if profile.id != selectedFilmStockProfile?.id {
-                selectFilmStock(id: profile.id)
-            }
         case .lensAperture:
             let activeScale = ParameterScale.aperture(for: selectedLens)
             let index = activeScale.clampedIndex(stepIndex)
@@ -1262,7 +1273,7 @@ final class AppState {
             if currentStepIndex(for: .optics) != previous {
                 haptics.play(.manualTick)
             }
-        case .optics, .filmLab:
+        case .optics:
             break
         }
     }
@@ -1278,9 +1289,7 @@ final class AppState {
         case .lensAperture:
             resetApertureToAuto()
             resetAutoFocal()
-        case .filmStockPicker:
-            selectFilmStock(.default)
-        case .optics, .filmLab:
+        case .optics:
             break
         }
     }
@@ -1295,9 +1304,7 @@ final class AppState {
             controlState.focusMode == .manual
         case .lensAperture:
             controlState.isApertureManual || controlState.isFocalLengthManual
-        case .filmStockPicker:
-            selectedFilmStockProfile?.id != FilmStockOption.default.rawValue
-        case .optics, .filmLab:
+        case .optics:
             false
         }
     }
@@ -1322,9 +1329,7 @@ final class AppState {
                 }
                 return meters.formatted(.number.precision(.fractionLength(1)).grouping(.never)) + " m"
             } ?? "∞"
-        case .filmStockPicker:
-            selectedFilmStockProfile?.resolvedShortCode ?? selectedFilmStock.shortName
-        case .lensAperture, .optics, .filmLab:
+        case .lensAperture, .optics:
             ParameterScale.formatAperture(controlState.aperture)
         }
     }
@@ -1333,7 +1338,7 @@ final class AppState {
         switch panel {
         case .manualFocus:
             controlState.focusMode == .manual ? "MANUAL" : "AUTO"
-        case .scrubber(.filmStock), .filmStockPicker:
+        case .scrubber(.filmStock):
             "STOCK"
         case .exposureBias:
             abs(controlState.exposureBiasEV) > 1e-6 ? "MANUAL" : "ZERO"
@@ -1362,6 +1367,7 @@ final class AppState {
         guard let lens = selectedLens else { return }
         controlState.resetAllToAuto(for: lens)
         activePanel = nil
+        isFilmStripPresented = false
         mapping = previewMapping(for: lens.equivalentFocalLength35mm)
 
         lensSwitchGeneration += 1
@@ -1397,9 +1403,6 @@ final class AppState {
         let didChange = selectedFilmStock != option || selectedFilmStockID != option.rawValue
         selectedFilmStock = option
         selectedFilmStockID = option.rawValue
-        if activePanel == .filmStockPicker {
-            activePanel = nil
-        }
         if didChange {
             haptics.play(.manualTick)
         }
@@ -1413,15 +1416,12 @@ final class AppState {
         if let option = profile.option {
             selectedFilmStock = option
         }
-        if activePanel == .filmStockPicker {
-            activePanel = nil
-        }
         if didChange {
             haptics.play(.manualTick)
         }
     }
 
-    /// Quick Film Lab look helpers (bound by `FilmLabPopover`).
+    /// Quick Film Lab look helpers (bound by `FilmStudioSheet` Film Lab).
     var printerLightsAreManual: Bool {
         get { filmLab.printerLights != nil }
         set { filmLab.printerLights = newValue ? (filmLab.printerLights ?? FilmLabSettings.neutralPrinterLights) : nil }

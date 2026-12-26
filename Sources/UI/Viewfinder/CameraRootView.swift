@@ -25,6 +25,7 @@ struct CameraRootView: View {
     @State private var appState = AppState()
     @State private var installer = ModelInstallerModel.shared
     @State private var isDarkroomPresented = false
+    @State private var isFilmStudioPresented = false
     @State private var showsModelInstaller = false
     @State private var fallbackSafeInsets = ViewfinderSafeInsets.zero
     @Environment(\.scenePhase) private var scenePhase
@@ -46,7 +47,7 @@ struct CameraRootView: View {
 
                 viewfinderCanvas(layout: layout, size: proxy.size)
 
-                if appState.activePanel != nil {
+                if appState.activePanel != nil || appState.isFilmStripPresented {
                     tapOutsideScrim
                 }
 
@@ -54,8 +55,19 @@ struct CameraRootView: View {
                     layout: layout,
                     appState: appState,
                     isDepthModelReady: installer.isReady,
-                    onOpenSettings: { showsModelInstaller = true },
-                    onOpenDarkroom: { isDarkroomPresented = true }
+                    onOpenSettings: {
+                        appState.dismissFilmStrip()
+                        showsModelInstaller = true
+                    },
+                    onOpenDarkroom: {
+                        appState.dismissFilmStrip()
+                        isDarkroomPresented = true
+                    },
+                    onOpenFilmStudio: {
+                        appState.dismissPanel()
+                        appState.dismissFilmStrip()
+                        isFilmStudioPresented = true
+                    }
                 )
                 .dynamicTypeSize(...DynamicTypeSize.accessibility2)
             }
@@ -95,6 +107,9 @@ struct CameraRootView: View {
         }
         .fullScreenCover(isPresented: $isDarkroomPresented) {
             DarkroomEditorView(initialSessionId: appState.lastCaptureSessionId)
+        }
+        .fullScreenCover(isPresented: $isFilmStudioPresented) {
+            FilmStudioSheet(appState: appState)
         }
         .sheet(isPresented: $showsModelInstaller) {
             ModelDownloadSheet(installer: installer)
@@ -308,6 +323,7 @@ struct CameraRootView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 appState.dismissPanel()
+                appState.dismissFilmStrip()
             }
             .accessibilityHidden(true)
     }

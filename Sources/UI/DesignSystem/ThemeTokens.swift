@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// CineGlass visual language tokens (PLAN.md §7 + Stage 8 refractive glass redesign).
@@ -152,5 +153,39 @@ enum ThemeTokens {
     /// SF Mono with tabular digits for live optical and exposure readouts.
     static func monoDigits(_ style: Font.TextStyle, weight: Font.Weight = .regular) -> Font {
         .system(style, design: .monospaced, weight: weight).monospacedDigit()
+    }
+
+    // MARK: - Deterministic vector palette helpers
+
+    /// Parses `#RRGGBB` and shifts brightness by `brightness` in `-1...1` (positive lightens toward
+    /// white, negative darkens toward black). Malformed hex falls back to Tungsten Amber.
+    static func hex(_ hex: String, brightness: Double = 0) -> Color {
+        let trimmed = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard trimmed.count == 6, let value = UInt64(trimmed, radix: 16) else {
+            return tungstenAmber
+        }
+        let red = Double((value >> 16) & 0xFF) / 255.0
+        let green = Double((value >> 8) & 0xFF) / 255.0
+        let blue = Double(value & 0xFF) / 255.0
+        let shift = min(max(brightness, -1), 1)
+        let adjust: (Double) -> Double = { channel in
+            if shift >= 0 {
+                return min(1, channel + (1 - channel) * shift)
+            }
+            return max(0, channel * (1 + shift))
+        }
+        return Color(red: adjust(red), green: adjust(green), blue: adjust(blue))
+    }
+
+    /// WCAG contrast-flip test for `#RRGGBB` strings: `true` when Obsidian ink gives the higher
+    /// contrast against the colour (relative luminance above the ≈0.179 crossover), `false` when
+    /// Optical White ink is more legible. Used by the procedural vector icons.
+    static func hexIsLight(_ hex: String) -> Bool {
+        let trimmed = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard trimmed.count == 6, let value = UInt64(trimmed, radix: 16) else { return false }
+        let red = Double((value >> 16) & 0xFF) / 255.0
+        let green = Double((value >> 8) & 0xFF) / 255.0
+        let blue = Double(value & 0xFF) / 255.0
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.179
     }
 }

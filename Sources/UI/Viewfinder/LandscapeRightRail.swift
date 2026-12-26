@@ -6,6 +6,7 @@ import SwiftUI
 struct LandscapeRightRail: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
+    let onOpenFilmStudio: () -> Void
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -65,14 +66,13 @@ struct LandscapeRightRail: View {
     }
 
     private var filmReelButton: some View {
-        let isActive = appState.activePanel == .filmLab || appState.filmLab.isCustomized
         return GlassCircleButton(
-            label: "Film Lab",
+            label: "Film Studio",
             value: "\(appState.selectedFilmStockDisplayName)\(appState.filmLab.isCustomized ? ", custom timing" : "")",
-            hint: "Opens stock, printer lights, halation, and grain.",
+            hint: "Opens the full-screen Film Studio film catalog and film lab.",
             diameter: layout.railReelButton.width,
-            isActive: isActive,
-            action: { appState.togglePanel(.filmLab) }
+            isActive: appState.filmLab.isCustomized,
+            action: onOpenFilmStudio
         ) {
             FilmReelIcon(size: layout.railReelButton.width * 0.58)
         }

@@ -134,7 +134,7 @@ final class DarkroomState {
     var errorMessage: String?
     var noticeMessage: String?
     var isCompareEnabled = false
-    var activeTab: DarkroomTab = .lens
+    var activeTab: DarkroomTab = .presets
 
     // MARK: - Internal state
 

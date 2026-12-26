@@ -19,6 +19,7 @@ struct ViewfinderHUD: View {
     let isDepthModelReady: Bool
     let onOpenSettings: () -> Void
     let onOpenDarkroom: () -> Void
+    let onOpenFilmStudio: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -35,10 +36,15 @@ struct ViewfinderHUD: View {
                 PortraitBottomDeck(
                     layout: layout,
                     appState: appState,
-                    onOpenDarkroom: onOpenDarkroom
+                    onOpenDarkroom: onOpenDarkroom,
+                    onOpenFilmStudio: onOpenFilmStudio
                 )
             } else {
-                LandscapeRightRail(layout: layout, appState: appState)
+                LandscapeRightRail(
+                    layout: layout,
+                    appState: appState,
+                    onOpenFilmStudio: onOpenFilmStudio
+                )
                 LandscapeBottomBar(
                     layout: layout,
                     appState: appState,
@@ -46,10 +52,35 @@ struct ViewfinderHUD: View {
                 )
             }
 
+            filmStripOverlay
             toastStack
             panelHost
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
+    }
+
+    // MARK: - Compact horizontal film canister swipe strip
+
+    @ViewBuilder
+    private var filmStripOverlay: some View {
+        let rect = layout.filmStripRect
+        ZStack(alignment: .topLeading) {
+            if appState.isFilmStripPresented, rect.height > 40 {
+                FilmStockStripView(appState: appState)
+                    .frame(width: rect.width, height: rect.height)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: -8))
+                    )
+            }
+        }
+        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+        .offset(x: rect.minX, y: rect.minY)
+        .animation(
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
+            value: appState.isFilmStripPresented
+        )
     }
 
     // MARK: - Floating status notice / landscape auto-zoom toast

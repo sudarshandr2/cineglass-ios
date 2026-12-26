@@ -92,11 +92,6 @@ extension ParameterScale {
         return "\(number)K"
     }
 
-    /// Compact focal label without the unit (`"51"`), used by the six-stop focal capsule.
-    static func formatFocalShort(_ focalLength35mm: Double) -> String {
-        focalLength35mm.formatted(.number.precision(.fractionLength(0)).grouping(.never))
-    }
-
     /// Formats exposure compensation with an explicit sign for positive values (`+0.3`, `0.0`, `-1.0`).
     static func formatExposureBias(_ ev: Double) -> String {
         let value = ev.isFinite ? ev : 0

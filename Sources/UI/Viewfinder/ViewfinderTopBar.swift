@@ -82,31 +82,36 @@ struct ViewfinderTopBar: View {
     // MARK: - Film stock pill
 
     private var filmStockPill: some View {
-        Button {
-            appState.togglePanel(.filmStockPicker)
+        let style = FilmCanisterStyle.style(for: appState.selectedFilmStockProfile)
+        return Button {
+            appState.toggleFilmStrip()
         } label: {
             HStack(spacing: 5) {
-                FilmCanisterIcon(size: min(19, max(15, layout.filmStockPill.height * 0.42)))
+                FilmCanisterIcon(
+                    style: style,
+                    size: min(20, max(16, layout.filmStockPill.height * 0.44)),
+                    mode: .compact
+                )
                 Text(appState.selectedFilmStockPillLabel)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(ThemeTokens.tungstenAmber)
                     .lineLimit(1)
                     .minimumScaleFactor(0.68)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.down")
+                Image(systemName: appState.isFilmStripPresented ? "chevron.up" : "chevron.down")
                     .font(.system(size: 9, weight: .heavy))
                     .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.88))
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 9)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .cineGlassPill(isActive: appState.activePanel == .filmStockPicker, tone: .control)
+            .cineGlassPill(isActive: appState.isFilmStripPresented, tone: .control)
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel("Film stock")
         .accessibilityValue(appState.selectedFilmStockDisplayName)
-        .accessibilityHint("Opens the film stock selector.")
+        .accessibilityHint("Toggles the horizontal film canister swipe strip.")
     }
 
     // MARK: - Aspect ratio pill

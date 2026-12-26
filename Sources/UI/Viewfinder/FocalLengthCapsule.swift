@@ -1,18 +1,20 @@
 import SwiftUI
 
-/// Always-centered horizontal lens wheel shared by Portrait and Landscape viewfinders.
+/// Always-centered horizontal `ScrollViewReader` Lens Barrel strip shared by Portrait and Landscape
+/// viewfinders (Stage 9B-Fix-1C).
 ///
 /// Lists every loaded lens profile widest-first (all 26 catalog lenses) inside a refractive-glass
-/// pill with a stationary Tungsten Amber center indicator. Tapping a stop auto-zooms hardware and
-/// loads its optical profile; the wheel always scrolls the active lens directly under the center
-/// indicator (`ScrollViewReader` + symmetric half-cell side insets).
+/// pill. Each cell shows the procedural `LensBarrelIcon`, the 35mm-equivalent focal length, the
+/// disambiguated short model name, and the lens's max `f/` stop. A stationary Tungsten Amber
+/// rounded highlight auto-centers the active lens (`ScrollViewReader` + symmetric half-cell side
+/// insets). Tapping a lens auto-zooms hardware and loads its optical profile.
 struct FocalLengthCapsule: View {
     let appState: AppState
     let height: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private let cellWidth: CGFloat = 52
+    private let cellWidth: CGFloat = 96
 
     private var stops: [LensProfile] { appState.focalOrderedLenses }
 
@@ -26,50 +28,56 @@ struct FocalLengthCapsule: View {
                     .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                wheel
+                strip
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .cineGlassPill(tone: .control)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Lens focal wheel")
+        .accessibilityLabel("Lens barrel strip")
     }
 
-    // MARK: - Centered wheel
+    // MARK: - Centered strip
 
-    private var wheel: some View {
+    private var strip: some View {
         GeometryReader { proxy in
             // Symmetric half-cell insets let both the widest and longest lenses scroll exactly
-            // under the stationary center indicator.
+            // under the stationary center highlight.
             let sideInset = max((proxy.size.width - cellWidth) / 2, 0)
-            let haloDiameter = max(36, min(40, height - 6))
+            let highlightWidth = max(cellWidth - 6, 0)
+            let highlightHeight = max(min(proxy.size.height - 4, height), 36)
             ScrollViewReader { reader in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 0) {
                         Color.clear
                             .frame(width: sideInset, height: 1)
-                            .id("wheel-leading")
+                            .id("lens-strip-leading")
                         ForEach(stops) { lens in
                             FocalStopButton(
                                 lens: lens,
                                 isActive: lens.id == appState.selectedLens?.id,
-                                diameter: haloDiameter,
                                 width: cellWidth,
+                                height: height,
                                 onTap: { appState.tapFocalStop(lens) }
                             )
                             .id(lens.id)
                         }
                         Color.clear
                             .frame(width: sideInset, height: 1)
-                            .id("wheel-trailing")
+                            .id("lens-strip-trailing")
                     }
                     .frame(height: proxy.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .overlay(alignment: .center) {
-                    Circle()
-                        .strokeBorder(ThemeTokens.tungstenAmber.opacity(0.95), lineWidth: 1.5)
-                        .frame(width: haloDiameter, height: haloDiameter)
+                    RoundedRectangle(cornerRadius: highlightHeight * 0.42, style: .continuous)
+                        .fill(Color.black.opacity(0.22))
+                        .frame(width: highlightWidth, height: highlightHeight)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: highlightHeight * 0.42, style: .continuous)
+                                .strokeBorder(ThemeTokens.tungstenAmber.opacity(0.95), lineWidth: 1.5)
+                        }
+                        .shadow(color: ThemeTokens.tungstenAmber.opacity(0.38), radius: 5)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
@@ -101,7 +109,7 @@ struct FocalLengthCapsule: View {
     }
 }
 
-/// Portrait deck entry point (retained name): renders the same always-centered lens wheel.
+/// Portrait deck entry point (retained name): renders the same always-centered Lens Barrel strip.
 struct HardwareFocalStopsStrip: View {
     let appState: AppState
     let height: CGFloat

@@ -1,186 +1,190 @@
 import SwiftUI
 
-/// Lens tab: mount ANY of the 26 calibrated lenses (6 legacy + 20 Surface & Stop patent glass)
-/// retroactively — grouped cleanly by 35mm-equivalent focal length — scrub the virtual aperture
-/// (`open stop … f/16`), and choose the pipeline mode (`Cinema Full` / `Optical Only` / `Film Only`).
+/// Darkroom `LENS` tab (Stage 9B-Fix-1C): horizontal swipeable 26-lens `LensBarrelIcon` cards
+/// (widest lens first) showing model name, focal length, and max `f/` stop, auto-centering the
+/// active lens, above a compact single-row virtual aperture slider and pipeline-mode menu.
+/// (No tall stacked vertical list.)
 struct LensEditorPanel: View {
     @Bindable var darkroom: DarkroomState
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 108), spacing: ThemeTokens.Spacing.sm)
-    ]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let cellWidth: CGFloat = 104
+    private let cardHeight: CGFloat = 82
+
+    private var orderedLenses: [LensProfile] {
+        darkroom.lensCatalog.sorted { lhs, rhs in
+            if lhs.equivalentFocalLength35mm != rhs.equivalentFocalLength35mm {
+                return lhs.equivalentFocalLength35mm < rhs.equivalentFocalLength35mm
+            }
+            return lhs.id < rhs.id
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.md) {
-            lensRoster
-            apertureControl
-            pipelinePicker
+        VStack(spacing: 6) {
+            lensStrip
+            controlsRow
         }
     }
 
-    // MARK: - Lens roster (all 26 catalog lenses, grouped by focal length)
+    // MARK: - Horizontal lens barrel strip
 
-    private var focalGroups: [(focal: Int, lenses: [LensProfile])] {
-        let grouped = Dictionary(grouping: darkroom.lensCatalog) { lens in
-            Int(lens.equivalentFocalLength35mm.rounded())
-        }
-        return grouped.keys.sorted().map { focal in
-            (focal, (grouped[focal] ?? []).sorted { $0.id < $1.id })
-        }
-    }
-
-    private var lensRoster: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("LENS · RETROACTIVE SWAP · \(darkroom.lensCatalog.count) PROFILES")
-            if darkroom.lensCatalog.isEmpty {
-                Text("No lens profiles bundled.")
-                    .font(.footnote)
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
-            } else {
-                ForEach(focalGroups, id: \.focal) { group in
-                    VStack(alignment: .leading, spacing: ThemeTokens.Spacing.xs) {
-                        Text("\(group.focal)mm · \(group.lenses.count)")
-                            .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.80))
-                            .accessibilityAddTraits(.isHeader)
-                        LazyVGrid(columns: columns, spacing: ThemeTokens.Spacing.sm) {
-                            ForEach(group.lenses) { lens in
-                                lensChip(lens)
+    @ViewBuilder
+    private var lensStrip: some View {
+        if orderedLenses.isEmpty {
+            Text("No lens profiles bundled.")
+                .font(.footnote)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+                .frame(maxWidth: .infinity, minHeight: cardHeight, alignment: .leading)
+        } else {
+            GeometryReader { proxy in
+                let sideInset = max((proxy.size.width - cellWidth) / 2, 0)
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Color.clear
+                                .frame(width: sideInset, height: 1)
+                                .id("lens-card-leading")
+                            ForEach(orderedLenses) { lens in
+                                lensCard(lens)
+                                    .id(lens.id)
                             }
+                            Color.clear
+                                .frame(width: sideInset, height: 1)
+                                .id("lens-card-trailing")
                         }
+                        .frame(height: proxy.size.height)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onAppear {
+                        scrollToSelected(reader, animated: false)
+                    }
+                    .onChange(of: darkroom.selectedLensId) { _, _ in
+                        scrollToSelected(reader, animated: true)
                     }
                 }
             }
+            .frame(height: cardHeight)
         }
     }
 
-    private func lensChip(_ lens: LensProfile) -> some View {
+    private func lensCard(_ lens: LensProfile) -> some View {
+        let style = LensBarrelStyle.style(for: lens)
         let isSelected = lens.id == darkroom.selectedLensId
-        let focal = lens.equivalentFocalLength35mm.formatted(
-            .number.precision(.fractionLength(0)).grouping(.never)
-        )
-        let caption = "\(focal)mm · \(ParameterScale.formatAperture(lens.defaultAperture))"
         return Button {
             darkroom.selectLens(lens)
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(spacing: 2) {
+                LensBarrelIcon(style: style, size: CGSize(width: 76, height: 34))
                 HStack(spacing: 4) {
-                    Text(lens.dialName)
-                        .font(.footnote.weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                    Text(lens.formatTag)
+                    Text(style.focalLabel)
                         .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.72) : ThemeTokens.tungstenAmber)
+                    Text(style.maxApertureLabel)
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+                        .opacity(0.84)
                 }
-                Text(caption)
+                .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+                .lineLimit(1)
+                Text(style.shortName)
                     .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.opticalWhite.opacity(0.84))
+                    .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .minimumScaleFactor(0.6)
             }
-            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .frame(width: cellWidth, height: cardHeight)
             .background(
-                isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.07),
+                isSelected ? Color.white.opacity(0.10) : Color.white.opacity(0.05),
                 in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
-                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16), lineWidth: 1)
+                    .strokeBorder(
+                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.12),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+                    .shadow(color: isSelected ? ThemeTokens.tungstenAmber.opacity(0.35) : .clear, radius: 5)
             }
             .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel(lens.engravingLabel)
-        .accessibilityValue("\(focal) millimeter equivalent, \(caption). \(isSelected ? "Selected" : "")")
+        .accessibilityLabel(style.displayTitle)
+        .accessibilityValue("\(lens.displayName). \(isSelected ? "Selected" : "Not selected")")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
-    // MARK: - Aperture
-
-    private var apertureControl: some View {
-        let range = darkroom.apertureRange
-        let displayed = ParameterScale.formatAperture(darkroom.aperture)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: ThemeTokens.Spacing.sm) {
-                sectionTitle("VIRTUAL APERTURE")
-                Spacer(minLength: 4)
-                Text(displayed)
-                    .font(ThemeTokens.monoDigits(.body, weight: .semibold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .contentTransition(.numericText())
+    private func scrollToSelected(_ reader: ScrollViewProxy, animated: Bool) {
+        let activeID = darkroom.selectedLensId
+        guard orderedLenses.contains(where: { $0.id == activeID }) else { return }
+        if animated {
+            withAnimation(
+                reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.32, bounce: 0.08)
+            ) {
+                reader.scrollTo(activeID, anchor: .center)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Virtual aperture")
-            .accessibilityValue(displayed)
+        } else {
+            reader.scrollTo(activeID, anchor: .center)
+        }
+    }
 
-            Slider(value: $darkroom.aperture, in: range, step: 0.1)
+    // MARK: - Compact aperture + pipeline row
+
+    private var controlsRow: some View {
+        HStack(spacing: 8) {
+            Text(ParameterScale.formatAperture(darkroom.aperture))
+                .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
+                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .frame(minWidth: 44, alignment: .leading)
+                .contentTransition(.numericText())
+            Slider(value: $darkroom.aperture, in: darkroom.apertureRange, step: 0.1)
                 .tint(ThemeTokens.tungstenAmber)
-                .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+                .frame(minHeight: 44)
                 .accessibilityLabel("Virtual aperture")
-                .accessibilityValue(displayed)
-
-            HStack {
-                Text(ParameterScale.formatAperture(range.lowerBound))
-                Spacer(minLength: 4)
-                Text("f/16")
-            }
-            .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
-            .accessibilityHidden(true)
+                .accessibilityValue(ParameterScale.formatAperture(darkroom.aperture))
+            pipelineMenu
         }
     }
 
-    // MARK: - Pipeline mode
-
-    private var pipelinePicker: some View {
-        VStack(alignment: .leading, spacing: ThemeTokens.Spacing.sm) {
-            sectionTitle("PIPELINE MODE")
-            HStack(spacing: ThemeTokens.Spacing.xs) {
-                ForEach(PipelineMode.allCases, id: \.self) { mode in
-                    pipelineButton(mode)
+    private var pipelineMenu: some View {
+        Menu {
+            ForEach(PipelineMode.allCases, id: \.self) { mode in
+                Button {
+                    if darkroom.pipelineMode != mode {
+                        darkroom.setPipelineMode(mode)
+                        darkroom.haptics.play(.manualTick)
+                    }
+                } label: {
+                    Text("\(darkroom.pipelineMode == mode ? "✓ " : "")\(mode.displayName)")
                 }
-            }
-        }
-    }
-
-    private func pipelineButton(_ mode: PipelineMode) -> some View {
-        let isSelected = darkroom.pipelineMode == mode
-        return Button {
-            darkroom.setPipelineMode(mode)
-            if !isSelected {
-                HapticsEngine.shared.play(.manualTick)
             }
         } label: {
-            Text(mode.displayName)
-                .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
-                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-                .background(
-                    isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.07),
-                    in: Capsule()
-                )
-                .overlay {
-                    Capsule().strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16), lineWidth: 1)
-                }
-                .contentShape(Capsule())
+            HStack(spacing: 3) {
+                Text(compactPipelineName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(ThemeTokens.opticalWhite)
+            .padding(.horizontal, 9)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(Color.white.opacity(0.07), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            }
+            .contentShape(Capsule())
         }
-        .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel("\(mode.displayName) pipeline")
-        .accessibilityValue(mode.accessibilityDescription)
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityLabel("Pipeline mode")
+        .accessibilityValue(darkroom.pipelineMode.displayName)
     }
 
-    private func sectionTitle(_ text: String) -> some View {
-        Text(text)
-            .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-            .foregroundStyle(ThemeTokens.tungstenAmber)
-            .accessibilityAddTraits(.isHeader)
+    private var compactPipelineName: String {
+        switch darkroom.pipelineMode {
+        case .cinemaFull: "CINEMA"
+        case .opticalOnly: "OPTICAL"
+        case .filmOnly: "FILM"
+        }
     }
 }
