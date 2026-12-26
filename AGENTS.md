@@ -1,6 +1,6 @@
 # AGENTS.md — CineGlass Engineering Contract
 
-CineGlass is a native iOS 18+ photography app (Swift 6, SwiftUI, AVFoundation, Metal 3, CoreML) that physically models real lens optics (23-stage pipeline + Surface & Stop patent ray-tracing) and photochemical film (Film V2 + Chromagraph scene-linear pipeline). It is authored **100% on Windows**; macOS builds happen only in GitHub Actions (`macos-15`) and produce an unsigned `.ipa` for sideloading via Sideloadly / SideStore.
+CineGlass is a native iOS 18+ photography app (Swift 6, SwiftUI, AVFoundation, Metal 3, CoreML) that physically models real lens optics (23-stage pipeline + Surface & Stop patent ray-tracing) and photochemical film (Film V2 + Chromagraph scene-linear pipeline). It is authored **100% on Windows**; macOS builds happen only in GitHub Actions (`xcode-27`, Apple Silicon arm64 macOS 27 with default Xcode 27.1 / iOS 27 SDK) and produce an unsigned `.ipa` for sideloading via Sideloadly / SideStore.
 
 **Authoritative documents**
 
@@ -51,7 +51,7 @@ CineGlass is a native iOS 18+ photography app (Swift 6, SwiftUI, AVFoundation, M
 ## 4. Zero Skipped or Stubbed Metal Shaders
 
 - Every `.metal` kernel must contain **real, complete math** matching `PLAN.md` — no pass-through stubs, `TODO` branches, `#if false`, or fake CPU fallbacks pretending to be GPU paths.
-- All kernels must compile with **zero Metal warnings** on `macos-15` CI and be exercised by numerical tests.
+- All kernels must compile with **zero Metal warnings** on `xcode-27` CI and be exercised by numerical tests.
 - Keep Swift ↔ Metal uniform structs strictly 16-byte-aligned and field-mirrored.
 - Preserve Film V2 golden parity against `Tests/PythonReference` (32/32 tests, PSNR > 45 dB) and optical PSF RGB energy conservation ($\sum R = \sum G = \sum B = 1.0 \pm 10^{-4}$).
 
@@ -132,7 +132,7 @@ Sideload on Windows: drag `CineGlass-unsigned.ipa` into **Sideloadly** (or SideS
 - [ ] Scope matches the active single-concern slice (≤ 800 net LOC / ≤ 10 code files unless explicitly approved).
 - [ ] `project.yml`, `Info.plist`, `Contents.json`, `swiftc -parse`, and `pytest Tests/PythonReference -q` (32/32) pass locally.
 - [ ] Read-only `verifier` subagent returns `PASS`.
-- [ ] `macos-15` CI builds with **0 Swift warnings and 0 Metal warnings** and all Simulator tests pass.
+- [ ] `xcode-27` CI builds with **0 Swift warnings and 0 Metal warnings** and all Simulator tests pass.
 - [ ] UI review gate passed for any `Sources/UI/` change.
 - [ ] `REPO_MAP.md` and `ROADMAP.md` updated (`🟡 CI Green — Awaiting Device Check` until physical iPhone test passes; `🟢 Complete` + git tag **only after** physical iPhone verification).
 

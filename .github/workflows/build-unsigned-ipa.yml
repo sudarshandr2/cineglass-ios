@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - ROADMAP.md
+      - REPO_MAP.md
   workflow_dispatch:
 
 permissions:
@@ -16,7 +19,9 @@ concurrency:
 jobs:
   build:
     name: Build, test & package unsigned IPA
-    runs-on: macos-15
+    # Apple Silicon arm64 macOS 27 runner (default Xcode_27.1.app / iOS 27 SDK), matching the
+    # iPhone 17 Pro Max on iOS 27.0.1. Do not pin DEVELOPER_DIR unless a 27.x workaround needs it.
+    runs-on: xcode-27
     timeout-minutes: 45
     # GitHub does not allow the `secrets` context inside `if:` expressions, so the signing
     # credentials are surfaced as job-level env vars and tested via `env.*` below.
@@ -30,7 +35,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Show Xcode version
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+          xcrun --find xcodebuild
+          xcrun simctl list runtimes
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -60,6 +69,9 @@ jobs:
           def device_rank(name):
               generation = re.search(r"iPhone\s+(\d+)", name)
               generation_number = int(generation.group(1)) if generation else 0
+              # Prefer an available iPhone 17-class simulator when the image provides one, then
+              # fall back to the latest generation / Pro Max tier dynamically.
+              prefers_17 = 1 if "iPhone 17" in name else 0
               if "Pro Max" in name:
                   tier = 5
               elif "Pro" in name:
@@ -72,7 +84,7 @@ jobs:
                   tier = 0
               else:
                   tier = 2
-              return (generation_number, tier, name)
+              return (prefers_17, generation_number, tier, name)
 
 
           candidates = []
@@ -80,15 +92,16 @@ jobs:
               version = runtime_version(runtime_id)
               if version is None:
                   continue
+              is_ios_27 = 1 if version[0] == 27 else 0
               for device in devices:
                   if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
-                      candidates.append((version, device_rank(device["name"]), device["udid"], device["name"]))
+                      candidates.append((is_ios_27, version, device_rank(device["name"]), device["udid"], device["name"]))
 
           if not candidates:
               sys.exit("No available iPhone Simulator found")
 
-          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-          version, _, udid, name = candidates[0]
+          candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+          _, version, _, udid, name = candidates[0]
           print(f"Selected {name} on iOS {version[0]}.{version[1]} ({udid})", file=sys.stderr)
           print(f"sim_id={udid}")
           PY
