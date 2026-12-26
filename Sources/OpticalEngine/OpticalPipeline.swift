@@ -307,6 +307,86 @@ private final class OpticalTextureArena {
     }
 }
 
+/// Non-actor resampler for `OpticalPipeline.cropResample` so the non-`Sendable` `MTLTexture`
+/// input/output never cross an actor boundary. Owns only immutable Metal handles (queue/pipeline)
+/// shared with the serial `OpticalPipeline` actor; command buffers execute in FIFO GPU order.
+final class OpticalCropResampler: @unchecked Sendable {
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipelineState: MTLComputePipelineState
+
+    init(device: MTLDevice, commandQueue: MTLCommandQueue, pipelineState: MTLComputePipelineState) {
+        self.device = device
+        self.commandQueue = commandQueue
+        self.pipelineState = pipelineState
+    }
+
+    func crop(
+        texture: MTLTexture,
+        cropNormalized: CGRect,
+        rotationSteps: Int,
+        targetWidth: Int,
+        targetHeight: Int
+    ) async throws -> MTLTexture {
+        let outW = max(targetWidth, 1)
+        let outH = max(targetHeight, 1)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: outW,
+            height: outH,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let output = device.makeTexture(descriptor: descriptor) else {
+            throw OpticalPipelineError.textureAllocationFailed
+        }
+        let steps = UInt32(((rotationSteps % 4) + 4) % 4)
+        var uniforms = BlurUniforms(
+            image: SIMD4<UInt32>(UInt32(clamping: outW), UInt32(clamping: outH), steps, 0),
+            params: SIMD4<Float>(
+                Float(cropNormalized.origin.x),
+                Float(cropNormalized.origin.y),
+                Float(cropNormalized.size.width),
+                Float(cropNormalized.size.height)
+            )
+        )
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            throw OpticalPipelineError.commandBufferFailed("Unable to allocate a crop command buffer.")
+        }
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw OpticalPipelineError.encoderUnavailable
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(texture, index: 0)
+        encoder.setBytes(&uniforms, length: MemoryLayout<BlurUniforms>.stride, index: 0)
+        encoder.setTexture(output, index: 1)
+        let groupWidth = 16
+        let groupHeight = 16
+        encoder.dispatchThreadgroups(
+            MTLSize(
+                width: max((outW + groupWidth - 1) / groupWidth, 1),
+                height: max((outH + groupHeight - 1) / groupHeight, 1),
+                depth: 1
+            ),
+            threadsPerThreadgroup: MTLSize(width: groupWidth, height: groupHeight, depth: 1)
+        )
+        encoder.endEncoding()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            commandBuffer.addCompletedHandler { _ in
+                continuation.resume()
+            }
+            commandBuffer.commit()
+        }
+        if commandBuffer.status != .completed {
+            throw OpticalPipelineError.commandBufferFailed(
+                commandBuffer.error?.localizedDescription ?? "GPU crop command buffer did not complete."
+            )
+        }
+        return output
+    }
+}
+
 /// Owns transient `MTLBuffer`s (weights, histograms, scratch) for one render.
 private final class OpticalBufferCache {
     private let device: MTLDevice
@@ -372,6 +452,7 @@ actor OpticalPipeline {
     private let lutGenerator: DistortionLUTGenerator
     private let depthEstimator: any DepthEstimatorProtocol
     private let dummyLayerTexture: MTLTexture
+    nonisolated let cropResampler: OpticalCropResampler
     private var pipelines: [String: MTLComputePipelineState] = [:]
 
     init(depthEstimator: (any DepthEstimatorProtocol)? = nil) throws {
@@ -427,6 +508,15 @@ actor OpticalPipeline {
                 dummy.replace(region: zeroRegion, mipmapLevel: 0, withBytes: base, bytesPerRow: 4)
             }
         }
+        guard let cropFunction = library.makeFunction(name: OpticalKernelName.opticalCropResample) else {
+            throw OpticalPipelineError.functionMissing(OpticalKernelName.opticalCropResample)
+        }
+        let cropPSO: MTLComputePipelineState
+        do {
+            cropPSO = try device.makeComputePipelineState(function: cropFunction)
+        } catch {
+            throw OpticalPipelineError.pipelineCreationFailed("\(OpticalKernelName.opticalCropResample): \(error.localizedDescription)")
+        }
         self.device = device
         self.commandQueue = queue
         self.library = library
@@ -435,6 +525,7 @@ actor OpticalPipeline {
         self.lutGenerator = DistortionLUTGenerator()
         self.depthEstimator = depthEstimator ?? DepthPro2CoreMLEstimator.shared
         self.dummyLayerTexture = dummy
+        self.cropResampler = OpticalCropResampler(device: device, commandQueue: queue, pipelineState: cropPSO)
     }
 
     // MARK: - Public API
@@ -1118,44 +1209,21 @@ actor OpticalPipeline {
     /// Crops (and optionally quarter-turn rotates) a scene-linear texture to an exact centered
     /// focal-length + aspect-ratio rectangle, bilinearly resampled into `targetWidth × targetHeight`.
     /// Shared by Darkroom preview and full-resolution export so both match Live View 1:1.
-    func cropResample(
-        texture: sending MTLTexture,
+    /// Non-isolated so the non-Sendable `MTLTexture` result never crosses the actor boundary.
+    nonisolated func cropResample(
+        texture: MTLTexture,
         cropNormalized: CGRect,
         rotationSteps: Int,
         targetWidth: Int,
         targetHeight: Int
-    ) async throws -> sending MTLTexture {
-        let outW = max(targetWidth, 1)
-        let outH = max(targetHeight, 1)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba32Float,
-            width: outW,
-            height: outH,
-            mipmapped: false
+    ) async throws -> MTLTexture {
+        try await cropResampler.crop(
+            texture: texture,
+            cropNormalized: cropNormalized,
+            rotationSteps: rotationSteps,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
         )
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .shared
-        guard let output = device.makeTexture(descriptor: descriptor) else {
-            throw OpticalPipelineError.textureAllocationFailed
-        }
-        let steps = UInt32(((rotationSteps % 4) + 4) % 4)
-        let uniforms = BlurUniforms(
-            image: SIMD4<UInt32>(UInt32(clamping: outW), UInt32(clamping: outH), steps, 0),
-            params: SIMD4<Float>(
-                Float(cropNormalized.origin.x),
-                Float(cropNormalized.origin.y),
-                Float(cropNormalized.size.width),
-                Float(cropNormalized.size.height)
-            )
-        )
-        let commandBuffer = try makeCommandBuffer()
-        try encode2D(commandBuffer, kernel: OpticalKernelName.opticalCropResample, width: outW, height: outH) { encoder in
-            encoder.setTexture(texture, index: 0)
-            bindUniform(uniforms, to: encoder, index: 0)
-            encoder.setTexture(output, index: 1)
-        }
-        try await commitAndWait(commandBuffer)
-        return output
     }
 
     /// Estimates full-frame metric depth for `texture` (Stage 1–5 CoreML / fallback) without
