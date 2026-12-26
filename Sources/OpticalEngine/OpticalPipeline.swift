@@ -86,6 +86,8 @@ enum OpticalKernelName {
     static let psfWeightNormalize = "psfWeightNormalizeKernel"
     static let psfGather = "psfGatherKernel"
     static let psfLayerComposite = "psfLayerCompositeKernel"
+    static let bokehFieldCocDownsample = "bokehFieldCocDownsampleKernel"
+    static let bokehFieldComposite = "bokehFieldCompositeKernel"
     // BokehSplatRL.metal
     static let rlPreparePatch = "rlPreparePatchKernel"
     static let rlConvolve = "rlConvolveKernel"
@@ -127,6 +129,7 @@ enum OpticalKernelName {
         layerMedian, layerFillIndex, layerCount, layerRemap,
         bgCocSeedInit, jfaStep, bgCocResolve, psfSupportSeedInit, psfSupportResolve,
         psfWeightRaw, psfWeightNormalize, psfGather, psfLayerComposite,
+        bokehFieldCocDownsample, bokehFieldComposite,
         rlPreparePatch, rlConvolve, rlRatio, rlUpdate, rlWriteback,
         bokehSplatNorm, bokehSplatLink, bokehSplatAccumulate,
         mapDefringeMorph, mapDefringeMeanPartials, mapDefringeMeanFinalize,
@@ -243,12 +246,16 @@ struct OpticalRenderResult: @unchecked Sendable {
 private final class OpticalTextureArena {
     private let device: MTLDevice
     private var heaps: [MTLHeap] = []
-    private var heapTextureIDs: Set<ObjectIdentifier> = []
+    private var heapTextures: [ObjectIdentifier: MTLTexture] = [:]
     private let preferredHeapSize: Int
 
     init(device: MTLDevice, pixelCount: Int) {
         self.device = device
-        let bytesPerTexture = max(pixelCount, 1) * 16
+        // One `rgba16Float` working texture is 8 bytes/pixel. A heap sized for two full-res
+        // working textures + 32 MB covers every live stage-group pair (Stage 21 + Stage 22 at
+        // the 24 MP cap) without reserving a second heap, while a single 6000 px texture
+        // (composite / finishing destination) still fits comfortably.
+        let bytesPerTexture = max(pixelCount, 1) * 8
         let target = bytesPerTexture * 2 + (32 << 20)
         self.preferredHeapSize = max((32 << 20), min(target, 480 << 20))
     }
@@ -284,14 +291,14 @@ private final class OpticalTextureArena {
         let sizeAlign = device.heapTextureSizeAndAlign(descriptor: descriptor)
         for heap in heaps where heap.maxAvailableSize(alignment: sizeAlign.align) >= sizeAlign.size {
             if let texture = heap.makeTexture(descriptor: descriptor) {
-                heapTextureIDs.insert(ObjectIdentifier(texture as AnyObject))
+                heapTextures[ObjectIdentifier(texture as AnyObject)] = texture
                 return texture
             }
         }
         let heapSize = max(preferredHeapSize, Int(sizeAlign.size) + (16 << 20))
         if let heap = makeHeap(size: heapSize), heap.maxAvailableSize(alignment: sizeAlign.align) >= sizeAlign.size,
            let texture = heap.makeTexture(descriptor: descriptor) {
-            heapTextureIDs.insert(ObjectIdentifier(texture as AnyObject))
+            heapTextures[ObjectIdentifier(texture as AnyObject)] = texture
             return texture
         }
         // Fallback: device-private texture outside the heap (never aliased).
@@ -301,10 +308,24 @@ private final class OpticalTextureArena {
         return texture
     }
 
+    /// Marks every still-live heap texture `makeAliasable()` except the kept set. Call ONLY after
+    /// `commitAndWait` has completed every command buffer that references those textures (no
+    /// GPU work in flight): tracked-heap barriers cover intra-command-buffer dependencies and
+    /// this releases consumed heap slices immediately for the next stage group.
     func makeAliasable(_ textures: [MTLTexture]) {
         for texture in textures {
             let identifier = ObjectIdentifier(texture as AnyObject)
-            if heapTextureIDs.remove(identifier) != nil {
+            if let owned = heapTextures.removeValue(forKey: identifier) {
+                owned.makeAliasable()
+            }
+        }
+    }
+
+    func makeAllAliasable(except kept: [MTLTexture] = []) {
+        let keptIDs = Set(kept.map { ObjectIdentifier($0 as AnyObject) })
+        let identifiers = heapTextures.keys.filter { !keptIDs.contains($0) }
+        for identifier in identifiers {
+            if let texture = heapTextures.removeValue(forKey: identifier) {
                 texture.makeAliasable()
             }
         }
@@ -315,8 +336,241 @@ private final class OpticalTextureArena {
             _ = heap.setPurgeableState(.empty)
         }
         heaps.removeAll()
-        heapTextureIDs.removeAll()
+        heapTextures.removeAll()
     }
+}
+
+/// Outcome statistics of one awaited Metal command buffer submission.
+struct MetalCommandBufferStats: Sendable {
+    /// `gpuEndTime - gpuStartTime` in milliseconds when both timestamps are available, else 0.
+    let gpuMilliseconds: Double
+    let statusLabel: String
+}
+
+/// Failure raised by `commitAndAwaitMetalCommandBuffer` (carries the full Metal error text).
+enum MetalCommandBufferFailure: Error, LocalizedError, Sendable, Equatable {
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .failed(let detail): detail
+        }
+    }
+}
+
+/// First-wins completion gate shared by the Metal command-buffer completion handler and timeout
+/// timer. Supports any number of concurrent waiters and guarantees every checked continuation is
+/// resumed exactly once with the first outcome — even if the GPU never completes or the caller's
+/// task is cancelled.
+final class MetalCommandBufferGate: @unchecked Sendable {
+    enum Outcome: Sendable {
+        case finished(statusLabel: String, errorDescription: String?, gpuMilliseconds: Double)
+        case timedOut
+    }
+
+    private let lock = NSLock()
+    private var outcome: Outcome?
+    private var waiters: [CheckedContinuation<Outcome, Never>] = []
+
+    func resume(_ value: Outcome) {
+        lock.lock()
+        if outcome != nil {
+            lock.unlock()
+            return
+        }
+        outcome = value
+        let parked = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for continuation in parked {
+            continuation.resume(returning: value)
+        }
+    }
+
+    func wait() async -> Outcome {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
+            lock.lock()
+            if let outcome {
+                lock.unlock()
+                continuation.resume(returning: outcome)
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+}
+
+private func metalCommandBufferStatusLabel(_ status: MTLCommandBufferStatus) -> String {
+    switch status {
+    case .notEnqueued: return "notEnqueued"
+    case .enqueued: return "enqueued"
+    case .committed: return "committed"
+    case .scheduled: return "scheduled"
+    case .completed: return "completed"
+    case .error: return "error"
+    @unknown default: return "unknown"
+    }
+}
+
+private func metalErrorDescription(_ error: (any Error)?) -> String? {
+    guard let error else { return nil }
+    let ns = error as NSError
+    return "domain=\(ns.domain) code=\(ns.code) description=\(error.localizedDescription) raw=\(String(describing: error))"
+}
+
+/// Commits a Metal command buffer and awaits its completion handler under a hard timeout, so a
+/// GPU stall / device removal can never leave a Swift continuation unresumed. Every command
+/// buffer outcome is checked for `status == .error`, non-nil `error`, or non-`.completed` status
+/// and thrown with the full `commandBuffer.error` description (never silently ignored).
+func commitAndAwaitMetalCommandBuffer(
+    _ commandBuffer: MTLCommandBuffer,
+    timeoutSeconds: TimeInterval,
+    label: String
+) async throws -> MetalCommandBufferStats {
+    let gate = MetalCommandBufferGate()
+    commandBuffer.addCompletedHandler { buffer in
+        let start = buffer.gpuStartTime
+        let end = buffer.gpuEndTime
+        let gpuMs = (start > 0 && end > start) ? (end - start) * 1000.0 : 0.0
+        gate.resume(.finished(
+            statusLabel: metalCommandBufferStatusLabel(buffer.status),
+            errorDescription: metalErrorDescription(buffer.error),
+            gpuMilliseconds: gpuMs
+        ))
+    }
+    commandBuffer.commit()
+
+    // Unstructured timeout timer (does NOT inherit parent-task cancellation, so the 20 s bound
+    // still fires even when Darkroom cancels the render task mid-preview). Awaiting the gate's
+    // checked continuation is itself cancellation-safe and always resumes once.
+    let timeoutMilliseconds = Int64(max(timeoutSeconds, 0.001) * 1000.0)
+    let timer = Task {
+        do {
+            try await Task.sleep(for: .milliseconds(timeoutMilliseconds))
+        } catch {
+            return
+        }
+        gate.resume(.timedOut)
+    }
+    let outcome = await gate.wait()
+    timer.cancel()
+
+    let observedStatus = metalCommandBufferStatusLabel(commandBuffer.status)
+    let observedError = metalErrorDescription(commandBuffer.error)
+    switch outcome {
+    case .finished(let handlerStatus, let handlerError, let gpuMilliseconds):
+        let completedOK = handlerStatus == "completed"
+            && commandBuffer.status == .completed
+            && commandBuffer.error == nil
+            && handlerError == nil
+        if completedOK {
+            let stats = MetalCommandBufferStats(gpuMilliseconds: gpuMilliseconds, statusLabel: "completed")
+            OpticalTelemetryContext.recorder?.record(stats)
+            return stats
+        }
+        let detail = "\(label) status=\(handlerStatus) error=\(handlerError ?? observedError ?? "nil")"
+        OpticalTelemetryContext.recorder?.recordFailure(detail)
+        throw MetalCommandBufferFailure.failed(detail)
+    case .timedOut:
+        let detail = "\(label) timed out after \(Int((timeoutSeconds * 1000.0).rounded()))ms status=\(observedStatus) error=\(observedError ?? "nil")"
+        OpticalTelemetryContext.recorder?.recordFailure(detail)
+        throw MetalCommandBufferFailure.failed(detail)
+    }
+}
+
+/// Lock-protected per-render optical telemetry accumulator: per-sub-stage GPU execution time
+/// (`gpuEndTime - gpuStartTime`), command-buffer count and last observed status.
+final class OpticalTelemetryRecorder: @unchecked Sendable {
+    struct StageSnapshot: Sendable {
+        let gpuMilliseconds: Double
+        let bufferCount: Int
+        let statusLabel: String
+    }
+
+    private let lock = NSLock()
+    private var currentStage = "coc"
+    private var stageGPU: [String: Double] = ["coc": 0]
+    private var stageBuffers: [String: Int] = ["coc": 0]
+    private var stageStatus: [String: String] = ["coc": "n/a"]
+    private var totalGPU: Double = 0
+    private var totalBuffers: Int = 0
+    private var lastStatus = "n/a"
+    private var lastFailure: String?
+
+    func beginStage(_ stage: String) {
+        lock.lock()
+        currentStage = stage
+        if stageGPU[stage] == nil {
+            stageGPU[stage] = 0
+            stageBuffers[stage] = 0
+            stageStatus[stage] = "n/a"
+        }
+        lock.unlock()
+    }
+
+    func record(_ stats: MetalCommandBufferStats) {
+        lock.lock()
+        let stage = currentStage
+        stageGPU[stage, default: 0] += stats.gpuMilliseconds
+        stageBuffers[stage, default: 0] += 1
+        stageStatus[stage] = stats.statusLabel
+        totalGPU += stats.gpuMilliseconds
+        totalBuffers += 1
+        lastStatus = stats.statusLabel
+        lock.unlock()
+    }
+
+    func recordFailure(_ detail: String) {
+        lock.lock()
+        let stage = currentStage
+        stageBuffers[stage, default: 0] += 1
+        stageStatus[stage] = "error"
+        totalBuffers += 1
+        lastStatus = "error"
+        lastFailure = detail
+        lock.unlock()
+    }
+
+    func snapshot(_ stage: String) -> StageSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return StageSnapshot(
+            gpuMilliseconds: stageGPU[stage] ?? 0,
+            bufferCount: stageBuffers[stage] ?? 0,
+            statusLabel: stageStatus[stage] ?? "n/a"
+        )
+    }
+
+    var totalGPUMilliseconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalGPU
+    }
+
+    var totalBufferCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalBuffers
+    }
+
+    var lastStatusLabel: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastStatus
+    }
+
+    var lastFailureDescription: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastFailure
+    }
+}
+
+/// Task-local carrier so every `commitAndWait` in the active `OpticalPipeline.render` task
+/// reports GPU execution time / status to that render's `OpticalTelemetryRecorder`.
+enum OpticalTelemetryContext {
+    @TaskLocal static var recorder: OpticalTelemetryRecorder?
 }
 
 /// Non-actor resampler for `OpticalPipeline.cropResample` so the non-`Sendable` `MTLTexture`
@@ -384,16 +638,14 @@ final class OpticalCropResampler: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: groupWidth, height: groupHeight, depth: 1)
         )
         encoder.endEncoding()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
-            throw OpticalPipelineError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "GPU crop command buffer did not complete."
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "opticalCropResample"
             )
+        } catch let failure as MetalCommandBufferFailure {
+            throw OpticalPipelineError.commandBufferFailed(failure.localizedDescription)
         }
         return output
     }
@@ -438,6 +690,16 @@ private final class OpticalBufferCache {
         return buffer
     }
 
+    func float2Buffer(_ values: [SIMD2<Float>]) throws -> MTLBuffer {
+        let buffer = try make(length: values.count * MemoryLayout<SIMD2<Float>>.stride)
+        values.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                buffer.contents().copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        return buffer
+    }
+
     func clear() {
         buffers.removeAll()
     }
@@ -455,6 +717,56 @@ actor OpticalPipeline {
     static let shared: OpticalPipeline? = try? OpticalPipeline()
 
     static let totalStages = 23
+
+    // MARK: Bokeh-field performance & watchdog bounds (Stage 9B-Fix-2D)
+
+    /// Long-edge cap of the reduced-resolution bokeh field (Stages 10–20). At the 6000 px
+    /// full-cinema export this runs the heavy out-of-focus gather/scatter field at ≤ 2048 px
+    /// (≈ 2.8 MP instead of 24 MP) and composites full-resolution in-focus pixels back with
+    /// `bokehFieldCompositeKernel`, so in-focus subjects keep 100% native 24 MP detail while
+    /// the GPU never executes a multi-billion-tap full-resolution gather (iOS GPU watchdog).
+    static let bokehFieldLongEdgeCap = 2048
+    /// Full-resolution |CoC| (px) below which the composite keeps the native sharp pixel.
+    static let bokehFieldInFocusCoC = 0.75
+    /// Full-resolution |CoC| (px) above which the composite uses the reduced bokeh field.
+    static let bokehFieldBlurredCoC = 2.5
+    /// Pixel budget for one split `psfGatherKernel` row-band command buffer.
+    static let gatherBandPixelBudget = 512_000
+    /// Pixel budget for one split `bokehSplatAccumulateKernel` row-band command buffer.
+    static let splatBandPixelBudget = 512_000
+    /// Hard cap on specular points splatted (strongest by energy) for bounded scatter cost.
+    static let maximumSplatPoints = 2_048
+    /// Hard cap on tile linked-list entries (8 B each) so the splat never balloons RAM.
+    static let maximumSplatEntries = 2_000_000
+    /// Points per `bokehSplatNormKernel` command buffer.
+    static let splatNormChunkPoints = 256
+    /// Hard timeout for any single optical Metal command buffer wait.
+    static let commandBufferTimeoutSeconds: TimeInterval = 20.0
+
+    /// Scale applied to the working frame to obtain the bokeh-field resolution (`1.0` when the
+    /// frame's long edge already fits `bokehFieldLongEdgeCap`).
+    nonisolated static func bokehFieldScale(width: Int, height: Int) -> Double {
+        let longEdge = max(width, height)
+        guard longEdge > bokehFieldLongEdgeCap else { return 1.0 }
+        return Double(bokehFieldLongEdgeCap) / Double(longEdge)
+    }
+
+    /// Emits one `optical:<stage>` sub-stage log line with elapsed ms, accumulated GPU execution
+    /// time (`gpuEndTime - gpuStartTime` when > 0), last command-buffer status, buffer count,
+    /// current RAM footprint (MB) and stage-specific details. Synchronous flush survives a hang.
+    nonisolated static func logOpticalStage(
+        _ stage: String,
+        elapsedMilliseconds: Double,
+        recorder: OpticalTelemetryRecorder,
+        details: String
+    ) {
+        let snapshot = recorder.snapshot(stage)
+        let gpuText = snapshot.gpuMilliseconds > 0
+            ? String(format: "%.1f", snapshot.gpuMilliseconds)
+            : "0"
+        let message = "optical:\(stage) elapsedMs=\(Int(elapsedMilliseconds.rounded())) gpuMs=\(gpuText) status=\(snapshot.statusLabel) buffers=\(snapshot.bufferCount) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) \(details)"
+        AppSessionLogger.shared.log(.capture, message, flushImmediately: true)
+    }
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -550,13 +862,40 @@ actor OpticalPipeline {
 
     // MARK: - Public API
 
-    /// Runs Optical Stages 1–23 on a linear scene-radiance texture.
+    /// Runs Optical Stages 1–23 on a linear scene-radiance texture. Wraps the render in an
+    /// `OpticalTelemetryContext` recorder task-local so every awaited command buffer reports its
+    /// GPU time/status to the `optical:*` sub-stage logs, and emits `optical:error` with the full
+    /// Metal `commandBuffer.error` description on any failure.
     func render(
         request: OpticalRenderRequest,
         progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
     ) async throws -> OpticalRenderResult {
+        let start = ContinuousClock.now
+        let recorder = OpticalTelemetryRecorder()
+        do {
+            return try await OpticalTelemetryContext.$recorder.withValue(recorder) {
+                try await self.performRender(request: request, progress: progress, recorder: recorder)
+            }
+        } catch {
+            let elapsed = Self.milliseconds(from: start, to: ContinuousClock.now)
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "optical:error elapsedMs=\(Int(elapsed.rounded())) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) error=\(error.localizedDescription) commandBufferError=\(recorder.lastFailureDescription ?? "none")",
+                flushImmediately: true
+            )
+            throw error
+        }
+    }
+
+    private func performRender(
+        request: OpticalRenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        recorder: OpticalTelemetryRecorder
+    ) async throws -> OpticalRenderResult {
         let clock = ContinuousClock()
         let totalStart = clock.now
+        var stageStart = totalStart
         let sourceWidth = request.linearTexture.width
         let sourceHeight = request.linearTexture.height
         guard sourceWidth > 0, sourceHeight > 0 else {
@@ -736,7 +1075,7 @@ actor OpticalPipeline {
             request: cocRequest
         )
         let atlasPair: PSFAtlasPair
-        let cocResult: CoCRenderResult
+        var cocResult: CoCRenderResult
         do {
             atlasPair = try await atlasTask
             emit(progress, 7, "Baking Dual-Sign Chromatic PSF Atlases")
@@ -763,6 +1102,15 @@ actor OpticalPipeline {
         let shortEdge = min(width, height)
         let physicalMaxCoCPx = max(Float(shortEdge) * 0.12, 2.0)
         let maxCoCPx = min(Float(cocResult.maxCoCPx), physicalMaxCoCPx)
+        // Drop the Stage 8 refined inverse-depth texture (96 MB at 24 MP): Stages 10–23 only
+        // consume `cocPxTexture`. `dummyLayerTexture` is a 1×1 placeholder, never read.
+        cocResult = replacingCoCTextures(
+            cocResult,
+            inverseDepthTexture: dummyLayerTexture,
+            cocTexture: cocResult.cocPxTexture
+        )
+        let focusDistanceMeters = cocResult.focusDistanceMeters
+        let usedManualFocus = cocResult.usedManualFocus
         let tileBoundsBuffer = try buffers.make(length: max(cocResult.dilatedTileBounds.count, 1) * MemoryLayout<TileBoundsRecord>.stride)
         cocResult.dilatedTileBounds.withUnsafeBytes { raw in
             if let base = raw.baseAddress, !cocResult.dilatedTileBounds.isEmpty {
@@ -778,9 +1126,77 @@ actor OpticalPipeline {
         let foregroundSamples = request.foregroundSamples
             ?? (qualityTier.isInteractive ? qualityTier.foregroundGatherSamples : min(qualityTier.fullForegroundSamples, budgetSamples.foreground))
         let rlIterations = request.rlIterations ?? qualityTier.rlIterations
+
+        // Stage 9B-Fix-2D: reduced-resolution bokeh field policy. At 4000×6000 (24 MP) the naive
+        // full-res Stages 15/19 gather (448/384 taps × 24 M px) is ~11 billion samples in ONE
+        // command buffer and exceeds the iOS GPU watchdog; run Stages 10–20 at ≤ 2048 px long
+        // edge (~2.8 MP, 8.6× fewer gather samples) and composite full-resolution in-focus pixels
+        // back by CoC weight in `bokehFieldCompositeKernel`.
+        let fieldScale = Self.bokehFieldScale(width: width, height: height)
+        let usesBokehField = fieldScale < 0.999
+        let fieldWidth = max(Int((Double(width) * fieldScale).rounded()), 1)
+        let fieldHeight = max(Int((Double(height) * fieldScale).rounded()), 1)
+
+        Self.logOpticalStage(
+            "coc",
+            elapsedMilliseconds: Self.milliseconds(from: stageStart, to: clock.now),
+            recorder: recorder,
+            details: "dims=\(width)x\(height) field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) maxCoC=\(String(format: "%.1f", maxCoCPx)) focus=\(String(format: "%.2f", focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
+        )
+        stageStart = clock.now
+        recorder.beginStage("pullpush")
+
+        var graphRGB = workingTexture
+        var graphCoc = cocResult.cocPxTexture
+        var graphWidth = width
+        var graphHeight = height
+        var graphMaxCoCPx = maxCoCPx
+        if usesBokehField {
+            let fieldRGB = try makeWorkingTexture(
+                width: fieldWidth,
+                height: fieldHeight,
+                pixelFormat: .rgba16Float,
+                arena: arena,
+                transient: &transient,
+                shared: false,
+                persistent: true
+            )
+            let fieldCoc = try makeWorkingTexture(
+                width: fieldWidth,
+                height: fieldHeight,
+                pixelFormat: .r32Float,
+                arena: arena,
+                transient: &transient,
+                shared: false,
+                persistent: true
+            )
+            let resampleBuffer = try makeCommandBuffer()
+            let rgbUniforms = BlurUniforms.make(width: fieldWidth, height: fieldHeight, radius: 0)
+            try encode2D(resampleBuffer, kernel: OpticalKernelName.opticalResample, width: fieldWidth, height: fieldHeight) { encoder in
+                encoder.setTexture(workingTexture, index: 0)
+                bindUniform(rgbUniforms, to: encoder, index: 0)
+                encoder.setTexture(fieldRGB, index: 1)
+            }
+            let cocUniforms = BlurUniforms(
+                image: SIMD4<UInt32>(UInt32(fieldWidth), UInt32(fieldHeight), 0, 0),
+                params: SIMD4<Float>(Float(fieldScale), 0, 0, 0)
+            )
+            try encode2D(resampleBuffer, kernel: OpticalKernelName.bokehFieldCocDownsample, width: fieldWidth, height: fieldHeight) { encoder in
+                encoder.setTexture(cocResult.cocPxTexture, index: 0)
+                bindUniform(cocUniforms, to: encoder, index: 0)
+                encoder.setTexture(fieldCoc, index: 1)
+            }
+            try await commitAndWait(resampleBuffer, label: "bokehFieldResample")
+            graphRGB = fieldRGB
+            graphCoc = fieldCoc
+            graphWidth = fieldWidth
+            graphHeight = fieldHeight
+            graphMaxCoCPx = maxCoCPx * Float(fieldScale)
+        }
+        let graphShortEdge = min(graphWidth, graphHeight)
         let maxSplatRadius = min(
-            0.18 * Float(max(width, height)),
-            max(Float(shortEdge) * 0.06, 1.0)
+            0.18 * Float(max(graphWidth, graphHeight)),
+            max(Float(graphShortEdge) * 0.06, 1.0)
         )
 
         // =====================================================================
@@ -788,9 +1204,9 @@ actor OpticalPipeline {
         // =====================================================================
         emit(progress, 10, "Cutting Foreground & Pull-Push Inpainting")
         let holeMask = try await runHoleMask(
-            coc: cocResult.cocPxTexture,
-            width: width,
-            height: height,
+            coc: graphCoc,
+            width: graphWidth,
+            height: graphHeight,
             dilationRadius: 2,
             cocThreshold: -0.5,
             arena: arena,
@@ -799,7 +1215,7 @@ actor OpticalPipeline {
             buffers: buffers
         )
         let inpaintResult = try await runInpaintStructure(
-            rgbSource: workingTexture,
+            rgbSource: graphRGB,
             holeMask: holeMask,
             arena: arena,
             transient: &transient,
@@ -810,9 +1226,18 @@ actor OpticalPipeline {
         let bgInpainted = inpaintResult.filled
         emit(progress, 11, "Propagating Structure Tensor Along Background Edges")
 
+        Self.logOpticalStage(
+            "pullpush",
+            elapsedMilliseconds: Self.milliseconds(from: stageStart, to: clock.now),
+            recorder: recorder,
+            details: "dims=\(width)x\(height) graph=\(graphWidth)x\(graphHeight) fieldScale=\(String(format: "%.4f", fieldScale))"
+        )
+        stageStart = clock.now
+        recorder.beginStage("bokeh")
+
         emit(progress, 12, "Extracting Background Specular Points")
         let specBlurs = try await computeSpecularBlurs(
-            rgbSource: workingTexture,
+            rgbSource: graphRGB,
             arena: arena,
             transient: &transient,
             shared: false,
@@ -820,15 +1245,15 @@ actor OpticalPipeline {
             persistentOutputs: true
         )
         let bgParams = SpecularExtractUniforms.make(
-            width: width,
-            height: height,
+            width: graphWidth,
+            height: graphHeight,
             sign: 0,
             maxPoints: 65_536,
             layerMaskEnable: false
         )
         let bgDetection = try await detectSpeculars(
-            rgbSource: workingTexture,
-            coc: cocResult.cocPxTexture,
+            rgbSource: graphRGB,
+            coc: graphCoc,
             luma: specBlurs.luma,
             localMean: specBlurs.localMean,
             logBlur: specBlurs.logBlur,
@@ -846,8 +1271,8 @@ actor OpticalPipeline {
                 points: bgPointsIn,
                 count: bgCount,
                 luma: specBlurs.luma,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 removeRadius: 3,
                 removeThresholdRatio: 0.35,
                 fillSigma: 5.0,
@@ -886,10 +1311,10 @@ actor OpticalPipeline {
         // =====================================================================
         emit(progress, 14, "Partitioning Foreground Into Discontinuity Layers")
         let partition = try await partitionForegroundLayers(
-            coc: cocResult.cocPxTexture,
-            width: width,
-            height: height,
-            maxCoCPx: max(maxCoCPx, 1.0),
+            coc: graphCoc,
+            width: graphWidth,
+            height: graphHeight,
+            maxCoCPx: max(graphMaxCoCPx, 1.0),
             maxLayers: 4,
             bgThreshold: 0.5,
             jumpThreshold: 1.5,
@@ -905,9 +1330,9 @@ actor OpticalPipeline {
 
         emit(progress, 15, "Gathering Background Bokeh (\(backgroundSamples) samples)")
         let bgCoc = try await runBackgroundCocFill(
-            coc: cocResult.cocPxTexture,
-            width: width,
-            height: height,
+            coc: graphCoc,
+            width: graphWidth,
+            height: graphHeight,
             bgThreshold: 0.5,
             arena: arena,
             transient: &transient,
@@ -920,18 +1345,21 @@ actor OpticalPipeline {
             tileBounds: tileBoundsBuffer,
             atlas: atlasPair.rearAtlas,
             samples: backgroundSamples,
-            width: width,
-            height: height,
+            width: graphWidth,
+            height: graphHeight,
             tileSize: 16,
             qualityIndex: qualityTier.gatherQualityIndex,
-            maxCoCPx: maxCoCPx,
+            maxCoCPx: graphMaxCoCPx,
             arena: arena,
             transient: &transient,
             shared: false,
             buffers: buffers,
             // The background base is the live composite whenever no background specular
             // splat replaces it; keep it alive across the foreground layers.
-            persistentOutput: bgCount == 0
+            persistentOutput: bgCount == 0,
+            // The dilated tile bounds belong to the full-resolution working frame; the reduced
+            // bokeh field relies on the per-pixel CoC early-out instead.
+            useTileBounds: !usesBokehField
         )
 
         emit(progress, 16, "Richardson-Lucy Specular Refinement & Bokeh Splat")
@@ -940,7 +1368,7 @@ actor OpticalPipeline {
             bgPointsForSplat = try await refineSpeculars(
                 pointsIn: bgPointsIn,
                 count: bgCount,
-                source: workingTexture,
+                source: graphRGB,
                 iterations: rlIterations,
                 nativeSigmaPx: 1.4,
                 patchRadius: 5,
@@ -957,8 +1385,8 @@ actor OpticalPipeline {
                 atlas: atlasPair.rearAtlas,
                 energyScale: 1.0,
                 maxRadius: maxSplatRadius,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 arena: arena,
                 transient: &transient,
                 shared: false,
@@ -987,11 +1415,11 @@ actor OpticalPipeline {
         for layer in 0..<layerCount {
             let centerSigned = partition.centersCoc[layer]
             // `centersCoc` is already Float; clamp the layer blur magnitude to the physical cap.
-            let centerMagnitude = min(max(-centerSigned, 0.0), maxCoCPx)
+            let centerMagnitude = min(max(-centerSigned, 0.0), graphMaxCoCPx)
 
             emit(progress, 17, "MAP Defringing Foreground Layer L\(layer)")
             let fgCleanAlpha = try await runMapDefringe(
-                obs: workingTexture,
+                obs: graphRGB,
                 background: bgInpainted,
                 layerIndex: layerIndexTexture,
                 activeLayer: layer,
@@ -1008,16 +1436,16 @@ actor OpticalPipeline {
 
             emit(progress, 18, "Preparing Foreground Speculars L\(layer)")
             let fgParams = SpecularExtractUniforms.make(
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 sign: 1,
                 maxPoints: 65_536,
                 layerMaskEnable: true,
                 layerIndex: layer
             )
             let fgDetection = try await detectSpeculars(
-                rgbSource: workingTexture,
-                coc: cocResult.cocPxTexture,
+                rgbSource: graphRGB,
+                coc: graphCoc,
                 luma: specBlurs.luma,
                 localMean: specBlurs.localMean,
                 logBlur: specBlurs.logBlur,
@@ -1032,8 +1460,8 @@ actor OpticalPipeline {
             // Localized Pull-Push fill behind the layer silhouette.
             let behindHole = try await runAlphaHoleMask(
                 fgAlphaTexture: fgCleanAlpha,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 dilationRadius: 2,
                 arena: arena,
                 transient: &transient,
@@ -1042,8 +1470,8 @@ actor OpticalPipeline {
             )
             let behindCoverage = try await runCoverageFromHoleMask(
                 holeMask: behindHole,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 arena: arena,
                 transient: &transient,
                 shared: false,
@@ -1064,8 +1492,8 @@ actor OpticalPipeline {
             let fgPremul = try await runPremultiplyLayer(
                 filled: fgFilled,
                 cleanAlpha: fgCleanAlpha,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 arena: arena,
                 transient: &transient,
                 shared: false,
@@ -1083,10 +1511,10 @@ actor OpticalPipeline {
             )
             let support = try await runSupportMask(
                 alphaTexture: fgCleanAlpha,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 layerCocMagnitude: centerMagnitude,
-                maxCoCPx: maxCoCPx,
+                maxCoCPx: graphMaxCoCPx,
                 arena: arena,
                 transient: &transient,
                 shared: false,
@@ -1098,11 +1526,11 @@ actor OpticalPipeline {
                 support: support,
                 atlas: atlasPair.frontAtlas,
                 samples: foregroundSamples,
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 tileSize: 16,
                 qualityIndex: qualityTier.gatherQualityIndex,
-                maxCoCPx: maxCoCPx,
+                maxCoCPx: graphMaxCoCPx,
                 layerCocMagnitude: centerMagnitude,
                 arena: arena,
                 transient: &transient,
@@ -1117,7 +1545,7 @@ actor OpticalPipeline {
                     fgPointsForSplat = try await refineSpeculars(
                         pointsIn: fgDetection.points,
                         count: fgCount,
-                        source: workingTexture,
+                        source: graphRGB,
                         iterations: rlIterations,
                         nativeSigmaPx: 1.4,
                         patchRadius: 5,
@@ -1132,8 +1560,8 @@ actor OpticalPipeline {
                     atlas: atlasPair.frontAtlas,
                     energyScale: 1.0,
                     maxRadius: maxSplatRadius,
-                    width: width,
-                    height: height,
+                    width: graphWidth,
+                    height: graphHeight,
                     arena: arena,
                     transient: &transient,
                     shared: false,
@@ -1146,8 +1574,8 @@ actor OpticalPipeline {
             // Far-to-near premultiplied Porter-Duff "over".
             let compositeInput = composite
             let compositeOut = try makeWorkingTexture(
-                width: width,
-                height: height,
+                width: graphWidth,
+                height: graphHeight,
                 pixelFormat: .rgba16Float,
                 arena: arena,
                 transient: &transient,
@@ -1155,7 +1583,7 @@ actor OpticalPipeline {
                 persistent: true
             )
             let compositeBuffer = try makeCommandBuffer()
-            try encode2D(compositeBuffer, kernel: OpticalKernelName.psfLayerComposite, width: width, height: height) { encoder in
+            try encode2D(compositeBuffer, kernel: OpticalKernelName.psfLayerComposite, width: graphWidth, height: graphHeight) { encoder in
                 encoder.setTexture(compositeInput, index: 0)
                 encoder.setTexture(layerWithSpec, index: 1)
                 encoder.setTexture(compositeOut, index: 2)
@@ -1172,12 +1600,57 @@ actor OpticalPipeline {
         }
         let compositeFinal = composite
 
+        Self.logOpticalStage(
+            "bokeh",
+            elapsedMilliseconds: Self.milliseconds(from: stageStart, to: clock.now),
+            recorder: recorder,
+            details: "dims=\(width)x\(height) graph=\(graphWidth)x\(graphHeight) fieldScale=\(String(format: "%.4f", fieldScale)) layers=\(layerCount) bgSpec=\(bgCount) fgSpec=\(foregroundSpecularTotal) bgSamples=\(backgroundSamples) fgSamples=\(foregroundSamples) rl=\(rlIterations)"
+        )
+        stageStart = clock.now
+        recorder.beginStage("composite")
+
         // =====================================================================
-        // Stage group C: Stages 21-23 (finishing), output to result textures
+        // Stage group C: full-res bokeh composite (field path) + Stages 21-23 finishing
         // =====================================================================
+        let compositeForFinishing: MTLTexture
+        if usesBokehField {
+            // Device-private result texture (never part of the arena) so the full-res composite
+            // survives `makeAllAliasable()` and the arena returns to a clean zeroed heap for the
+            // Stage 21/22 full-resolution transients.
+            let fullComposite = try makeResultTexture(width: width, height: height, pixelFormat: .rgba16Float)
+            let compositeBuffer = try makeCommandBuffer()
+            let compositeUniforms = BlurUniforms(
+                image: SIMD4<UInt32>(UInt32(width), UInt32(height), UInt32(fieldWidth), UInt32(fieldHeight)),
+                params: SIMD4<Float>(Float(Self.bokehFieldInFocusCoC), Float(Self.bokehFieldBlurredCoC), 0, 0)
+            )
+            try encode2D(compositeBuffer, kernel: OpticalKernelName.bokehFieldComposite, width: width, height: height) { encoder in
+                encoder.setTexture(workingTexture, index: 0)
+                encoder.setTexture(compositeFinal, index: 1)
+                encoder.setTexture(cocResult.cocPxTexture, index: 2)
+                bindUniform(compositeUniforms, to: encoder, index: 0)
+                encoder.setTexture(fullComposite, index: 3)
+            }
+            try await commitAndWait(compositeBuffer, label: "bokehFieldComposite")
+            // Every reduced-resolution bokeh-field texture is consumed by the full-resolution
+            // composite; release the entire arena before the finishing transients allocate.
+            arena.makeAllAliasable()
+            compositeForFinishing = fullComposite
+        } else {
+            // Keep only the live composite for finishing; drop every other arena intermediate.
+            arena.makeAllAliasable(except: [compositeFinal])
+            compositeForFinishing = compositeFinal
+        }
+        // The signed CoC map has been consumed by the bokeh graph + full-res composite; release
+        // both Stage 8 textures (2 × 96 MB at 24 MP) before the finishing work allocates.
+        cocResult = replacingCoCTextures(
+            cocResult,
+            inverseDepthTexture: dummyLayerTexture,
+            cocTexture: dummyLayerTexture
+        )
+
         let resultLinear = try makeResultTexture(width: width, height: height, pixelFormat: .rgba16Float)
         let finalLinear = try await runFinishing(
-            composite: compositeFinal,
+            composite: compositeForFinishing,
             lens: request.lens,
             aperture: request.aperture,
             width: width,
@@ -1207,7 +1680,7 @@ actor OpticalPipeline {
                 bindUniform(uniforms, to: encoder, index: 0)
                 encoder.setTexture(display, index: 1)
             }
-            try await commitAndWait(displayBuffer)
+            try await commitAndWait(displayBuffer, label: "opticalSrgbExport")
             displayTexture = display
         }
         if !transient.isEmpty {
@@ -1215,14 +1688,28 @@ actor OpticalPipeline {
             transient.removeAll()
         }
 
-        let renderMilliseconds = Self.milliseconds(from: totalStart, to: clock.now)
+        Self.logOpticalStage(
+            "composite",
+            elapsedMilliseconds: Self.milliseconds(from: stageStart, to: clock.now),
+            recorder: recorder,
+            details: "dims=\(width)x\(height) mode=\(usesBokehField ? "bokehFieldComposite" : "nativeFullRes") field=\(fieldWidth)x\(fieldHeight) display=\(request.produceDisplayOutput)"
+        )
+
+        let totalMilliseconds = Self.milliseconds(from: totalStart, to: clock.now)
+        let totalGpuMilliseconds = recorder.totalGPUMilliseconds
+        let totalGpuText = totalGpuMilliseconds > 0 ? String(format: "%.1f", totalGpuMilliseconds) : "0"
+        AppSessionLogger.shared.log(
+            .capture,
+            "optical:done elapsedMs=\(Int(totalMilliseconds.rounded())) gpuMs=\(totalGpuText) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) dims=\(width)x\(height) graph=\(graphWidth)x\(graphHeight) fieldScale=\(String(format: "%.4f", fieldScale)) layers=\(layerCount) bgSpec=\(bgCount) fgSpec=\(foregroundSpecularTotal) bgSamples=\(backgroundSamples) fgSamples=\(foregroundSamples) rl=\(rlIterations)",
+            flushImmediately: true
+        )
         return OpticalRenderResult(
             width: width,
             height: height,
             linearTexture: finalLinear,
             displayTexture: displayTexture,
-            focusDistanceMeters: cocResult.focusDistanceMeters,
-            usedManualFocus: cocResult.usedManualFocus,
+            focusDistanceMeters: focusDistanceMeters,
+            usedManualFocus: usedManualFocus,
             depthSource: depthMap.source,
             depthMap: depthMap,
             refinedDepthMap: refinedDepthMap,
@@ -1232,7 +1719,7 @@ actor OpticalPipeline {
             backgroundSamples: backgroundSamples,
             foregroundSamples: foregroundSamples,
             rlIterations: rlIterations,
-            renderMilliseconds: renderMilliseconds
+            renderMilliseconds: totalMilliseconds
         )
     }
 
@@ -1502,17 +1989,19 @@ actor OpticalPipeline {
         return buffer
     }
 
-    private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
-            throw OpticalPipelineError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "GPU command buffer did not complete."
+    @discardableResult
+    private func commitAndWait(
+        _ commandBuffer: MTLCommandBuffer,
+        label: String = "optical"
+    ) async throws -> MetalCommandBufferStats {
+        do {
+            return try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: Self.commandBufferTimeoutSeconds,
+                label: label
             )
+        } catch let failure as MetalCommandBufferFailure {
+            throw OpticalPipelineError.commandBufferFailed(failure.localizedDescription)
         }
     }
 
@@ -1748,6 +2237,9 @@ actor OpticalPipeline {
             }
             let nextW = max((w + 1) / 2, 1)
             let nextH = max((h + 1) / 2, 1)
+            if nextW >= w && nextH >= h {
+                break
+            }
             let next = try makeWorkingTexture(
                 width: nextW,
                 height: nextH,
@@ -1872,6 +2364,33 @@ private extension OpticalPipeline {
         let points: MTLBuffer
         let counter: MTLBuffer
         let count: Int
+    }
+
+    /// Copy of a `CoCRenderResult` with swapped texture references so consumed Stage 8 textures
+    /// (`inverseDepthRefinedTexture` / `cocPxTexture`, 96 MB each at 24 MP) can be released early.
+    func replacingCoCTextures(
+        _ result: CoCRenderResult,
+        inverseDepthTexture: MTLTexture,
+        cocTexture: MTLTexture
+    ) -> CoCRenderResult {
+        CoCRenderResult(
+            width: result.width,
+            height: result.height,
+            tileSize: result.tileSize,
+            tileCols: result.tileCols,
+            tileRows: result.tileRows,
+            focusDistanceMeters: result.focusDistanceMeters,
+            usedManualFocus: result.usedManualFocus,
+            focusSampleCount: result.focusSampleCount,
+            guideScale: result.guideScale,
+            equivalentFocalLengthMM: result.equivalentFocalLengthMM,
+            equivalentAperture: result.equivalentAperture,
+            maxCoCPx: result.maxCoCPx,
+            inverseDepthRefinedTexture: inverseDepthTexture,
+            cocPxTexture: cocTexture,
+            rawTileBounds: result.rawTileBounds,
+            dilatedTileBounds: result.dilatedTileBounds
+        )
     }
 
     // MARK: Encoding helpers
@@ -2064,6 +2583,9 @@ private extension OpticalPipeline {
             }
             let nextW = max((w + 1) / 2, 1)
             let nextH = max((h + 1) / 2, 1)
+            if nextW >= w && nextH >= h {
+                break
+            }
             let nextColor = try makeWorkingTexture(
                 width: nextW,
                 height: nextH,
@@ -2991,17 +3513,37 @@ private extension OpticalPipeline {
         return table
     }
 
-    func encodeGather(
+    /// Precomputes the normalized Vogel disk sample directions `(v, u)` once on the CPU so the
+    /// gather kernel never executes `sqrt/sin/cos` per tap per pixel (448 × 24 M transcendentals
+    /// were a major part of the 24 MP stall). Rotation by the per-pixel IGN jitter is a cheap
+    /// 2D rotation of these precomputed offsets.
+    func makeVogelOffsets(samples: Int, buffers: OpticalBufferCache) throws -> MTLBuffer {
+        let count = max(samples, 1)
+        let goldenAngle: Float = 2.3999632297286533
+        var offsets: [SIMD2<Float>] = []
+        offsets.reserveCapacity(count)
+        for s in 0..<count {
+            let k = Float(s) + 0.5
+            let r = (k / Float(count)).squareRoot()
+            let theta = k * goldenAngle
+            offsets.append(SIMD2<Float>(r * sin(theta), r * cos(theta)))
+        }
+        return try buffers.float2Buffer(offsets)
+    }
+
+    func encodeGatherPass(
         _ commandBuffer: MTLCommandBuffer,
         mips: [MTLTexture],
         cocTexture: MTLTexture,
         supportTexture: MTLTexture,
         tileBounds: MTLBuffer,
         weightTable: MTLBuffer,
+        vogelOffsets: MTLBuffer,
         uniforms: GatherUniforms,
         output: MTLTexture,
         width: Int,
-        height: Int
+        rowStart: Int,
+        rowCount: Int
     ) throws {
         guard !mips.isEmpty else {
             throw OpticalPipelineError.invalidInput("Gather requires at least one mip level.")
@@ -3009,7 +3551,8 @@ private extension OpticalPipeline {
         func mip(_ index: Int) -> MTLTexture {
             index < mips.count ? mips[index] : mips[mips.count - 1]
         }
-        try encode2D(commandBuffer, kernel: OpticalKernelName.psfGather, width: width, height: height) { encoder in
+        let band = SIMD2<UInt32>(UInt32(clamping: rowStart), UInt32(clamping: rowCount))
+        try encode2D(commandBuffer, kernel: OpticalKernelName.psfGather, width: width, height: rowCount) { encoder in
             encoder.setTexture(mip(0), index: 0)
             encoder.setTexture(mip(1), index: 1)
             encoder.setTexture(mip(2), index: 2)
@@ -3021,7 +3564,50 @@ private extension OpticalPipeline {
             bindUniform(uniforms, to: encoder, index: 0)
             encoder.setBuffer(tileBounds, offset: 0, index: 1)
             encoder.setBuffer(weightTable, offset: 0, index: 2)
+            encoder.setBuffer(vogelOffsets, offset: 0, index: 3)
+            bindUniform(band, to: encoder, index: 4)
             encoder.setTexture(output, index: 8)
+        }
+    }
+
+    /// Runs the radial gather in bounded row-band command buffers (`gatherBandPixelBudget` px per
+    /// buffer) so no single Metal command buffer can approach the iOS GPU watchdog budget.
+    func performGather(
+        mips: [MTLTexture],
+        cocTexture: MTLTexture,
+        supportTexture: MTLTexture,
+        tileBounds: MTLBuffer,
+        weightTable: MTLBuffer,
+        uniforms: GatherUniforms,
+        output: MTLTexture,
+        width: Int,
+        height: Int,
+        buffers: OpticalBufferCache
+    ) async throws {
+        guard height > 0, width > 0, !mips.isEmpty else { return }
+        let samples = Int(uniforms.kernelParams.x)
+        let vogelOffsets = try makeVogelOffsets(samples: samples, buffers: buffers)
+        let rowsPerBand = max(Self.gatherBandPixelBudget / max(width, 1), 1)
+        var rowStart = 0
+        while rowStart < height {
+            let rowCount = min(rowsPerBand, height - rowStart)
+            let commandBuffer = try makeCommandBuffer()
+            try encodeGatherPass(
+                commandBuffer,
+                mips: mips,
+                cocTexture: cocTexture,
+                supportTexture: supportTexture,
+                tileBounds: tileBounds,
+                weightTable: weightTable,
+                vogelOffsets: vogelOffsets,
+                uniforms: uniforms,
+                output: output,
+                width: width,
+                rowStart: rowStart,
+                rowCount: rowCount
+            )
+            try await commitAndWait(commandBuffer, label: "psfGather rows \(rowStart)..<\(rowStart + rowCount)")
+            rowStart += rowCount
         }
     }
 
@@ -3040,7 +3626,8 @@ private extension OpticalPipeline {
         transient: inout [MTLTexture],
         shared: Bool,
         buffers: OpticalBufferCache,
-        persistentOutput: Bool
+        persistentOutput: Bool,
+        useTileBounds: Bool = true
     ) async throws -> MTLTexture {
         let uniforms = GatherUniforms.make(
             width: width,
@@ -3069,20 +3656,18 @@ private extension OpticalPipeline {
             shared: shared,
             persistent: persistentOutput
         )
-        let commandBuffer = try makeCommandBuffer()
-        try encodeGather(
-            commandBuffer,
+        try await performGather(
             mips: sourceMips,
             cocTexture: bgCoc,
             supportTexture: bgCoc,
             tileBounds: tileBounds,
             weightTable: weightTable,
-            uniforms: uniforms,
+            uniforms: useTileBounds ? uniforms : withTileBoundsDisabled(uniforms),
             output: output,
             width: width,
-            height: height
+            height: height,
+            buffers: buffers
         )
-        try await commitAndWait(commandBuffer)
         return output
     }
 
@@ -3130,9 +3715,7 @@ private extension OpticalPipeline {
             shared: shared
         )
         let dummyCoc = sourceMips.first ?? support
-        let commandBuffer = try makeCommandBuffer()
-        try encodeGather(
-            commandBuffer,
+        try await performGather(
             mips: sourceMips,
             cocTexture: dummyCoc,
             supportTexture: support,
@@ -3141,9 +3724,9 @@ private extension OpticalPipeline {
             uniforms: withTileBoundsDisabled(uniforms),
             output: output,
             width: width,
-            height: height
+            height: height,
+            buffers: buffers
         )
-        try await commitAndWait(commandBuffer)
         return output
     }
 
@@ -3260,7 +3843,7 @@ private extension OpticalPipeline {
         tileSize: Int
     ) -> Int {
         var total = 0
-        let capLimit = 12_000_000
+        let capLimit = OpticalPipeline.maximumSplatEntries
         for record in records {
             let rad = min(abs(record.coc) * 0.5, max(maxRadius, 0))
             if rad < 1.2 {
@@ -3306,25 +3889,49 @@ private extension OpticalPipeline {
         if count <= 0 {
             return canvas
         }
-        // CPU-side read of the sparse shared point buffer sizes the tile lists exactly.
+        // CPU-side read of the sparse shared point buffer sizes the tile lists exactly and
+        // bounds the scatter cost: only the `maximumSplatPoints` strongest highlights are splatted
+        // (a dense 24 MP highlight field can otherwise queue 65,536 PSF discs across the field).
         let records = readPointRecords(points, count: count)
+        var effectivePoints = points
+        var effectiveRecords = records
+        if records.count > Self.maximumSplatPoints {
+            let ranked = records.enumerated().sorted { lhs, rhs in
+                let left = lhs.element.energy.x * 0.2126 + lhs.element.energy.y * 0.7152 + lhs.element.energy.z * 0.0722
+                let right = rhs.element.energy.x * 0.2126 + rhs.element.energy.y * 0.7152 + rhs.element.energy.z * 0.0722
+                if left == right { return lhs.offset < rhs.offset }
+                return left > right
+            }
+            let kept = ranked.prefix(Self.maximumSplatPoints).map(\.element)
+            let pruned = try buffers.make(length: kept.count * MemoryLayout<SpecularPointRecord>.stride)
+            kept.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    pruned.contents().copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+            effectivePoints = pruned
+            effectiveRecords = kept
+        }
+        let effectiveCount = effectiveRecords.count
+        guard effectiveCount > 0 else { return canvas }
+
+        let capLimit = Self.maximumSplatEntries
         var tileSize = 64
-        var capacity = estimateSplatEntries(records: records, width: width, height: height, maxRadius: maxRadius, tileSize: tileSize)
-        let capLimit = 12_000_000
+        var capacity = estimateSplatEntries(records: effectiveRecords, width: width, height: height, maxRadius: maxRadius, tileSize: tileSize)
         while capacity > capLimit && tileSize < 1024 {
             tileSize *= 2
-            capacity = estimateSplatEntries(records: records, width: width, height: height, maxRadius: maxRadius, tileSize: tileSize)
+            capacity = estimateSplatEntries(records: effectiveRecords, width: width, height: height, maxRadius: maxRadius, tileSize: tileSize)
         }
         if capacity <= capLimit {
             // Safety margin for any estimate drift; kept under the hard cap.
-            capacity = min(capacity * 2 + count, capLimit)
+            capacity = min(capacity * 2 + effectiveCount, capLimit)
         }
         capacity = min(max(capacity, 1), capLimit)
         let tileCols = max((width + tileSize - 1) / tileSize, 1)
         let tileRows = max((height + tileSize - 1) / tileSize, 1)
         let tileCount = tileCols * tileRows
         let uniforms = RLDeconvUniforms.make(
-            pointCount: count,
+            pointCount: effectiveCount,
             width: width,
             height: height,
             iterations: 0,
@@ -3344,7 +3951,7 @@ private extension OpticalPipeline {
         let tileHead = try buffers.filled(length: tileCount * MemoryLayout<UInt32>.stride, byte: 0xFF)
         let entryCounter = try buffers.zeroed(length: MemoryLayout<UInt32>.stride)
         let entries = try buffers.make(length: capacity * MemoryLayout<SplatTileEntry>.stride)
-        let norm = try buffers.make(length: count * MemoryLayout<SIMD4<Float>>.stride)
+        let norm = try buffers.make(length: effectiveCount * MemoryLayout<SIMD4<Float>>.stride)
         let output = try makeWorkingTexture(
             width: width,
             height: height,
@@ -3354,36 +3961,61 @@ private extension OpticalPipeline {
             shared: shared,
             persistent: persistentOutput
         )
-        let commandBuffer = try makeCommandBuffer()
-        try encodeThreadgroups(
-            commandBuffer,
-            kernel: OpticalKernelName.bokehSplatNorm,
-            groups: MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        ) { encoder in
-            encoder.setTexture(atlas, index: 0)
-            encoder.setBuffer(points, offset: 0, index: 0)
-            encoder.setBuffer(norm, offset: 0, index: 1)
-            bindUniform(uniforms, to: encoder, index: 2)
+        // Stage 16/20: normalize per-point splat weights in bounded chunks of points (one
+        // command buffer each), then bin points into tile lists in one cheap pass.
+        let pointStride = MemoryLayout<SpecularPointRecord>.stride
+        let normStride = MemoryLayout<SIMD4<Float>>.stride
+        var pointStart = 0
+        while pointStart < effectiveCount {
+            let batchCount = min(Self.splatNormChunkPoints, effectiveCount - pointStart)
+            let commandBuffer = try makeCommandBuffer()
+            try encodeThreadgroups(
+                commandBuffer,
+                kernel: OpticalKernelName.bokehSplatNorm,
+                groups: MTLSize(width: batchCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+            ) { encoder in
+                encoder.setTexture(atlas, index: 0)
+                encoder.setBuffer(effectivePoints, offset: pointStart * pointStride, index: 0)
+                encoder.setBuffer(norm, offset: pointStart * normStride, index: 1)
+                bindUniform(uniforms, to: encoder, index: 2)
+            }
+            try await commitAndWait(commandBuffer, label: "bokehSplatNorm \(pointStart)..<\(pointStart + batchCount)")
+            pointStart += batchCount
         }
-        try encode1D(commandBuffer, kernel: OpticalKernelName.bokehSplatLink, threads: count, threadsPerThreadgroup: 64) { encoder in
-            encoder.setBuffer(points, offset: 0, index: 0)
+        let linkBuffer = try makeCommandBuffer()
+        try encode1D(linkBuffer, kernel: OpticalKernelName.bokehSplatLink, threads: effectiveCount, threadsPerThreadgroup: 64) { encoder in
+            encoder.setBuffer(effectivePoints, offset: 0, index: 0)
             encoder.setBuffer(tileHead, offset: 0, index: 1)
             encoder.setBuffer(entries, offset: 0, index: 2)
             encoder.setBuffer(entryCounter, offset: 0, index: 3)
             bindUniform(uniforms, to: encoder, index: 4)
         }
-        try encode2D(commandBuffer, kernel: OpticalKernelName.bokehSplatAccumulate, width: width, height: height) { encoder in
-            encoder.setTexture(canvas, index: 0)
-            encoder.setTexture(atlas, index: 1)
-            encoder.setBuffer(points, offset: 0, index: 0)
-            encoder.setBuffer(norm, offset: 0, index: 1)
-            encoder.setBuffer(entries, offset: 0, index: 2)
-            encoder.setBuffer(tileHead, offset: 0, index: 3)
-            bindUniform(uniforms, to: encoder, index: 4)
-            encoder.setTexture(output, index: 2)
+        try await commitAndWait(linkBuffer, label: "bokehSplatLink")
+
+        // Stage 20 accumulate in bounded row-band command buffers (extra.y = rowStart,
+        // extra.z = rowCount); the kernel also caps visited tile entries per pixel.
+        let rowsPerBand = max(Self.splatBandPixelBudget / max(width, 1), 1)
+        var rowStart = 0
+        while rowStart < height {
+            let rowCount = min(rowsPerBand, height - rowStart)
+            var bandUniforms = uniforms
+            bandUniforms.extra.y = Float(rowStart)
+            bandUniforms.extra.z = Float(rowCount)
+            let commandBuffer = try makeCommandBuffer()
+            try encode2D(commandBuffer, kernel: OpticalKernelName.bokehSplatAccumulate, width: width, height: rowCount) { encoder in
+                encoder.setTexture(canvas, index: 0)
+                encoder.setTexture(atlas, index: 1)
+                encoder.setBuffer(effectivePoints, offset: 0, index: 0)
+                encoder.setBuffer(norm, offset: 0, index: 1)
+                encoder.setBuffer(entries, offset: 0, index: 2)
+                encoder.setBuffer(tileHead, offset: 0, index: 3)
+                bindUniform(bandUniforms, to: encoder, index: 4)
+                encoder.setTexture(output, index: 2)
+            }
+            try await commitAndWait(commandBuffer, label: "bokehSplatAccumulate rows \(rowStart)..<\(rowStart + rowCount)")
+            rowStart += rowCount
         }
-        try await commitAndWait(commandBuffer)
         return output
     }
 
@@ -4094,8 +4726,31 @@ extension OpticalPipeline {
         } else {
             bgDiffuse = rgbTexture
         }
+        // Hardware bilinear sampling requires a filterable pixel format; the debug entry point
+        // may hand us an `rgba32Float` shared source (raw test arrays), so convert it to
+        // `rgba16Float` once before building the mip chain.
+        let mipSource: MTLTexture
+        if bgDiffuse.pixelFormat == .rgba16Float {
+            mipSource = bgDiffuse
+        } else {
+            let converted = try makeWorkingTexture(
+                width: width,
+                height: height,
+                pixelFormat: .rgba16Float,
+                arena: nil,
+                transient: &transient,
+                shared: true
+            )
+            let copyBuffer = try makeCommandBuffer()
+            try encode2D(copyBuffer, kernel: OpticalKernelName.opticalCopy, width: width, height: height) { encoder in
+                encoder.setTexture(bgDiffuse, index: 0)
+                encoder.setTexture(converted, index: 1)
+            }
+            try await commitAndWait(copyBuffer, label: "debugBokehCopy")
+            mipSource = converted
+        }
         let mips = try await buildMipChain(
-            source: bgDiffuse,
+            source: mipSource,
             maxLevels: 6,
             arena: nil,
             transient: &transient,
@@ -4131,9 +4786,7 @@ extension OpticalPipeline {
             shared: true
         )
         let dummyBounds = try buffers.zeroed(length: MemoryLayout<TileBoundsRecord>.stride)
-        let gatherBuffer = try makeCommandBuffer()
-        try encodeGather(
-            gatherBuffer,
+        try await performGather(
             mips: mips,
             cocTexture: cocTexture,
             supportTexture: cocTexture,
@@ -4142,9 +4795,9 @@ extension OpticalPipeline {
             uniforms: gatherUniforms,
             output: gatherOutput,
             width: width,
-            height: height
+            height: height,
+            buffers: buffers
         )
-        try await commitAndWait(gatherBuffer)
 
         let maxRadius = 0.18 * Float(max(width, height))
         let splatted: MTLTexture

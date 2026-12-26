@@ -579,16 +579,16 @@ actor CoCAndTileEngine {
     }
 
     private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
-            throw CoCAndTileError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "GPU command buffer did not complete."
+        // Shared Stage 9B-Fix-2D helper: hard timeout + full status/error check so a stalled GPU
+        // command buffer can never leave the render task waiting forever.
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "coc"
             )
+        } catch let failure as MetalCommandBufferFailure {
+            throw CoCAndTileError.commandBufferFailed(failure.localizedDescription)
         }
     }
 

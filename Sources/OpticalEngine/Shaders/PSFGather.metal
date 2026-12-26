@@ -56,6 +56,20 @@ static inline float4 psfBilinearRead(
     return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
 }
 
+// Hardware bilinear read for `access::sample` textures (1 filtered texture fetch instead of 4
+// manual reads). Pixel coordinate convention matches `psfBilinearRead`: integer p = texel center,
+// clamped to the texture edge.
+static inline float4 psfSampleBilinear(
+    texture2d<float, access::sample> tex,
+    float2 p
+) {
+    constexpr sampler psfLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float w = float(max(int(tex.get_width()), 1));
+    float h = float(max(int(tex.get_height()), 1));
+    float2 uv = (p + 0.5f) / float2(w, h);
+    return tex.sample(psfLinearClamp, uv);
+}
+
 // Bilinear lookup inside one atlas cell at unit-ball coordinates (v,u).
 static inline float3 psfAtlasCellSample(
     texture2d<float, access::read> atlas,
@@ -315,31 +329,40 @@ kernel void psfWeightNormalizeKernel(
 // Stage 15 / 19: radial-rotated stratified PSF gather
 // ---------------------------------------------------------------------------
 
+// Bound per-command-buffer work: the host splits the gather into row bands (`band.x` = row
+// offset, `band.y` = rows in this band) and precomputes the Vogel sample offsets on the CPU
+// (`vogelOffsets`, float2(v, u)), so no single Metal command buffer can approach the iOS GPU
+// watchdog budget and no per-sample transcendentals run on the GPU.
 kernel void psfGatherKernel(
-    texture2d<float, access::read> mip0 [[texture(0)]],
-    texture2d<float, access::read> mip1 [[texture(1)]],
-    texture2d<float, access::read> mip2 [[texture(2)]],
-    texture2d<float, access::read> mip3 [[texture(3)]],
-    texture2d<float, access::read> mip4 [[texture(4)]],
-    texture2d<float, access::read> mip5 [[texture(5)]],
+    texture2d<float, access::sample> mip0 [[texture(0)]],
+    texture2d<float, access::sample> mip1 [[texture(1)]],
+    texture2d<float, access::sample> mip2 [[texture(2)]],
+    texture2d<float, access::sample> mip3 [[texture(3)]],
+    texture2d<float, access::sample> mip4 [[texture(4)]],
+    texture2d<float, access::sample> mip5 [[texture(5)]],
     texture2d<float, access::read> cocTexture [[texture(6)]],
     texture2d<float, access::read> supportTexture [[texture(7)]],
     constant GatherUniforms& u [[buffer(0)]],
     device const TileBoundsRecord* tileBounds [[buffer(1)]],
     device const float4* weightTable [[buffer(2)]],
+    device const float2* vogelOffsets [[buffer(3)]],
+    constant uint2& band [[buffer(4)]],
     texture2d<float, access::write> outputTexture [[texture(8)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint width = u.image.x;
     uint height = u.image.y;
-    if (gid.x >= width || gid.y >= height) {
+    uint px = gid.x;
+    uint gy = gid.y + band.x;
+    if (px >= width || gid.y >= band.y || gy >= height) {
         return;
     }
+    uint2 coord = uint2(px, gy);
     uint layerMode = (u.selector.y > 0.5f) ? 1u : 0u;
 
     // Foreground layers gather only inside the dilated alpha support.
-    if (layerMode == 1u && supportTexture.read(gid).r < 0.5f) {
-        outputTexture.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
+    if (layerMode == 1u && supportTexture.read(coord).r < 0.5f) {
+        outputTexture.write(float4(0.0f, 0.0f, 0.0f, 0.0f), coord);
         return;
     }
 
@@ -347,16 +370,16 @@ kernel void psfGatherKernel(
     float tileRadiusCap = 3.4e38f;
     if (u.selector.x > 0.5f) {
         uint tileSize = max(uint(u.selector.x), 1u);
-        uint tx = min(gid.x / tileSize, max(u.image.z, 1u) - 1u);
-        uint ty = min(gid.y / tileSize, max(u.image.w, 1u) - 1u);
+        uint tx = min(px / tileSize, max(u.image.z, 1u) - 1u);
+        uint ty = min(gy / tileSize, max(u.image.w, 1u) - 1u);
         TileBoundsRecord bounds = tileBounds[ty * u.image.z + tx];
         tileRadiusCap = (layerMode == 0u) ? bounds.bounds.x : bounds.bounds.y;
         if (!(tileRadiusCap >= 0.5f)) {
-            float4 src = mip0.read(gid);
+            float4 src = psfSampleBilinear(mip0, float2(float(px), float(gy)));
             if (layerMode == 0u) {
-                outputTexture.write(float4(src.rgb, 1.0f), gid);
+                outputTexture.write(float4(src.rgb, 1.0f), coord);
             } else {
-                outputTexture.write(src, gid);
+                outputTexture.write(src, coord);
             }
             return;
         }
@@ -364,16 +387,16 @@ kernel void psfGatherKernel(
 
     float diameter;
     if (layerMode == 0u) {
-        diameter = cocTexture.read(gid).r;
+        diameter = cocTexture.read(coord).r;
     } else {
         diameter = max(u.selector.w, 0.0f);
     }
     if (!(diameter >= u.coc.y)) {
-        float4 src = mip0.read(gid);
+        float4 src = psfSampleBilinear(mip0, float2(float(px), float(gy)));
         if (layerMode == 0u) {
-            outputTexture.write(float4(src.rgb, 1.0f), gid);
+            outputTexture.write(float4(src.rgb, 1.0f), coord);
         } else {
-            outputTexture.write(src, gid);
+            outputTexture.write(src, coord);
         }
         return;
     }
@@ -384,11 +407,11 @@ kernel void psfGatherKernel(
         radiusPx = min(radiusPx, max(tileRadiusCap, 1e-3f));
     }
     if (!(radiusPx >= 0.25f)) {
-        float4 src = mip0.read(gid);
+        float4 src = psfSampleBilinear(mip0, float2(float(px), float(gy)));
         if (layerMode == 0u) {
-            outputTexture.write(float4(src.rgb, 1.0f), gid);
+            outputTexture.write(float4(src.rgb, 1.0f), coord);
         } else {
-            outputTexture.write(src, gid);
+            outputTexture.write(src, coord);
         }
         return;
     }
@@ -403,8 +426,8 @@ kernel void psfGatherKernel(
     float rows = max(float(u.kernelParams.w), 1.0f);
     float halfW = max(float(width) * 0.5f, 1.0f);
     float halfH = max(float(height) * 0.5f, 1.0f);
-    float dxF = (float(gid.x) - 0.5f * float(width - 1u)) / halfW;
-    float dyF = (float(gid.y) - 0.5f * float(height - 1u)) / halfH;
+    float dxF = (float(px) - 0.5f * float(width - 1u)) / halfW;
+    float dyF = (float(gy) - 0.5f * float(height - 1u)) / halfH;
     float field = clamp(sqrt(dxF * dxF + dyF * dyF) / 1.4142135623730951f, 0.0f, 1.0f);
     float dxC = (cols - 0.5f - cols * 0.5f) / (cols * 0.5f);
     float dyC = (rows - 0.5f - rows * 0.5f) / (rows * 0.5f);
@@ -418,8 +441,8 @@ kernel void psfGatherKernel(
     // Radial / tangential frame basis (top of atlas points radially outward).
     float cx = 0.5f * float(width - 1u);
     float cy = 0.5f * float(height - 1u);
-    float rx = float(gid.x) - cx;
-    float ry = float(gid.y) - cy;
+    float rx = float(px) - cx;
+    float ry = float(gy) - cy;
     float rho = sqrt(rx * rx + ry * ry);
     float ex = (rho > 1e-6f) ? (rx / rho) : 1.0f;
     float ey = (rho > 1e-6f) ? (ry / rho) : 0.0f;
@@ -433,10 +456,13 @@ kernel void psfGatherKernel(
     }
 
     uint samples = max(u.kernelParams.x, 1u);
-    float jitterAngle = 0.0f;
+    float cosJ = 1.0f;
+    float sinJ = 0.0f;
     if (u.options.w != 0u) {
-        float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));
-        jitterAngle = ign * 6.283185307179586f * u.jitter.x;
+        float ign = fract(52.9829189f * fract(0.06711056f * float(px) + 0.00583715f * float(gy)));
+        float jitterAngle = ign * 6.283185307179586f * u.jitter.x;
+        cosJ = cos(jitterAngle);
+        sinJ = sin(jitterAngle);
     }
 
     float rejectStrength = clamp(u.coc.w, 0.0f, 1.0f);
@@ -454,11 +480,9 @@ kernel void psfGatherKernel(
     // the accumulator can never amplify past the source or invent a hollow bright rim
     // when the foreground silhouette hugs the frame border.
     for (uint s = 0; s < samples; ++s) {
-        float k = float(s) + 0.5f;
-        float rr = sqrt(k / float(samples));
-        float th = k * 2.3999632297286533f + jitterAngle;
-        float v = rr * sin(th);
-        float uCoord = rr * cos(th);
+        float2 basis = vogelOffsets[s];
+        float v = basis.x * cosJ + basis.y * sinJ;
+        float uCoord = basis.y * cosJ - basis.x * sinJ;
         float4 w0 = weightTable[c0 * int(samples) + int(s)];
         float4 w1 = weightTable[c1 * int(samples) + int(s)];
         float3 wch = mix(w0.xyz, w1.xyz, wc);
@@ -470,24 +494,24 @@ kernel void psfGatherKernel(
         // 3:4 portrait ovals); the final read converts pixels -> mip texels.
         float ox = (v * tx + uCoord * ex) * radiusPx;
         float oy = (v * ty + uCoord * ey) * radiusPx;
-        float fullX = float(gid.x) + ox;
-        float fullY = float(gid.y) + oy;
+        float fullX = float(px) + ox;
+        float fullY = float(gy) + oy;
         float mx = (fullX + 0.5f) * invScale - 0.5f;
         float my = (fullY + 0.5f) * invScale - 0.5f;
         float2 samplePoint = float2(mx, my);
         float4 mipSample;
         if (level == 0) {
-            mipSample = psfBilinearRead(mip0, samplePoint);
+            mipSample = psfSampleBilinear(mip0, samplePoint);
         } else if (level == 1) {
-            mipSample = psfBilinearRead(mip1, samplePoint);
+            mipSample = psfSampleBilinear(mip1, samplePoint);
         } else if (level == 2) {
-            mipSample = psfBilinearRead(mip2, samplePoint);
+            mipSample = psfSampleBilinear(mip2, samplePoint);
         } else if (level == 3) {
-            mipSample = psfBilinearRead(mip3, samplePoint);
+            mipSample = psfSampleBilinear(mip3, samplePoint);
         } else if (level == 4) {
-            mipSample = psfBilinearRead(mip4, samplePoint);
+            mipSample = psfSampleBilinear(mip4, samplePoint);
         } else {
-            mipSample = psfBilinearRead(mip5, samplePoint);
+            mipSample = psfSampleBilinear(mip5, samplePoint);
         }
 
         if (layerMode == 0u) {
@@ -511,14 +535,14 @@ kernel void psfGatherKernel(
     if (layerMode == 0u) {
         float3 result = accRgb / max(wsum3, float3(1e-6f));
         if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) {
-            result = mip0.read(gid).rgb;
+            result = psfSampleBilinear(mip0, float2(float(px), float(gy))).rgb;
         }
-        outputTexture.write(float4(max(result, float3(0.0f)), 1.0f), gid);
+        outputTexture.write(float4(max(result, float3(0.0f)), 1.0f), coord);
     } else {
         if (!isfinite(accRGBA.r) || !isfinite(accRGBA.g) || !isfinite(accRGBA.b) || !isfinite(accRGBA.a)) {
-            accRGBA = mip0.read(gid);
+            accRGBA = psfSampleBilinear(mip0, float2(float(px), float(gy)));
         }
-        outputTexture.write(float4(max(accRGBA.rgb, float3(0.0f)), clamp(accRGBA.a, 0.0f, 1.0f)), gid);
+        outputTexture.write(float4(max(accRGBA.rgb, float3(0.0f)), clamp(accRGBA.a, 0.0f, 1.0f)), coord);
     }
 }
 
@@ -542,4 +566,77 @@ kernel void psfLayerCompositeKernel(
     float alpha = clamp(layer.a, 0.0f, 1.0f);
     float3 rgb = max(layer.rgb, float3(0.0f)) + (1.0f - alpha) * max(comp.rgb, float3(0.0f));
     compositeOut.write(float4(rgb, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// High-resolution bokeh field resolve (4000x6000 / 24 MP export):
+//   * bokehFieldCocDownsampleKernel — full-res signed CoC (px) → field-res CoC scaled
+//     into field pixels (u.params.x = fieldScale) so Stage 10–20 run at ≤ 2048 px
+//     long edge while keeping the exact physical blur radius relative to the frame.
+//   * bokehFieldCompositeKernel — full-resolution in-focus pixels composited with the
+//     upsampled reduced-resolution bokeh field by a smooth full-res |CoC| weight:
+//     |CoC| <= in-focus threshold keeps 100% native detail; out-of-focus regions
+//     use the blurred field (which has no frequency content above the field Nyquist).
+// ---------------------------------------------------------------------------
+
+kernel void bokehFieldCocDownsampleKernel(
+    texture2d<float, access::read> cocFull [[texture(0)]],
+    constant BlurUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> cocField [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint fieldW = u.image.x;
+    uint fieldH = u.image.y;
+    if (gid.x >= fieldW || gid.y >= fieldH) {
+        return;
+    }
+    float srcW = float(max(int(cocFull.get_width()), 1));
+    float srcH = float(max(int(cocFull.get_height()), 1));
+    float sx = (float(gid.x) + 0.5f) * srcW / float(max(fieldW, 1u)) - 0.5f;
+    float sy = (float(gid.y) + 0.5f) * srcH / float(max(fieldH, 1u)) - 0.5f;
+    float value = psfBilinearRead(cocFull, float2(sx, sy)).r * u.params.x;
+    if (!isfinite(value)) {
+        value = 0.0f;
+    }
+    cocField.write(float4(value, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void bokehFieldCompositeKernel(
+    texture2d<float, access::read> fullRGB [[texture(0)]],
+    texture2d<float, access::read> fieldBokeh [[texture(1)]],
+    texture2d<float, access::read> fullCoc [[texture(2)]],
+    constant BlurUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> compositeOut [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint fullW = u.image.x;
+    uint fullH = u.image.y;
+    uint fieldW = u.image.z;
+    uint fieldH = u.image.w;
+    if (gid.x >= fullW || gid.y >= fullH) {
+        return;
+    }
+    float3 sharp = max(fullRGB.read(gid).rgb, float3(0.0f));
+    if (!isfinite(sharp.x) || !isfinite(sharp.y) || !isfinite(sharp.z)) {
+        sharp = float3(0.0f);
+    }
+    float sx = (float(gid.x) + 0.5f) * float(max(fieldW, 1u)) / float(max(fullW, 1u)) - 0.5f;
+    float sy = (float(gid.y) + 0.5f) * float(max(fieldH, 1u)) / float(max(fullH, 1u)) - 0.5f;
+    float3 blurred = max(psfBilinearRead(fieldBokeh, float2(sx, sy)).rgb, float3(0.0f));
+    if (!isfinite(blurred.x) || !isfinite(blurred.y) || !isfinite(blurred.z)) {
+        blurred = sharp;
+    }
+    float cocMag = fabs(fullCoc.read(gid).r);
+    if (!isfinite(cocMag)) {
+        cocMag = 0.0f;
+    }
+    float low = max(u.params.x, 0.0f);
+    float high = max(u.params.y, low + 1e-4f);
+    float t = clamp((cocMag - low) / (high - low), 0.0f, 1.0f);
+    t = t * t * (3.0f - 2.0f * t);
+    float3 result = mix(sharp, blurred, t);
+    if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) {
+        result = sharp;
+    }
+    compositeOut.write(float4(max(result, float3(0.0f)), 1.0f), gid);
 }

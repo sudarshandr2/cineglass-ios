@@ -682,6 +682,360 @@ struct Stage9BFix2Tests {
         ) == .res1280x720)
     }
 
+    // MARK: - 6. Stage 9B-Fix-2D 24 MP optical hang regression (4000x6000 bokeh field)
+
+    @Test("4000x6000 leica_q_28_f17 f/1.7 fullCinemaExport optical pass completes with finite output and preserved in-focus detail")
+    func optical24MPFieldBokehCompletesAndPreservesDetail() async throws {
+        // Policy: frames wider than the 2048 px bokeh-field cap run Stages 10–20 at the capped
+        // resolution and composite full-resolution in-focus pixels back at native 4000x6000.
+        #expect(OpticalPipeline.bokehFieldLongEdgeCap == 2048)
+        let fieldScale = OpticalPipeline.bokehFieldScale(width: 4000, height: 6000)
+        #expect(abs(fieldScale - 2048.0 / 6000.0) < 1e-9)
+        #expect(OpticalPipeline.bokehFieldScale(width: 2048, height: 1365) == 1.0)
+
+        let metal = try Self.makeMetal()
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let width = 4000
+        let height = 6000
+        let coarseWidth = 576
+        let coarseHeight = 768
+
+        // Scene-linear 4000x6000 portrait frame assembled in 16-row bands (no giant Swift arrays):
+        //  • smooth far background  • sharp in-focus striped subject • near out-of-focus patch.
+        let input = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let backgroundBand = Self.makeHalfFloatBand(width: width, height: 16) { _, _ in
+            (0.18, 0.22, 0.26)
+        }
+        func replaceRows(_ band: [UInt16], bandWidth: Int, x: Int, yStart: Int, yEnd: Int) {
+            var y = yStart
+            while y < yEnd {
+                let rows = min(16, yEnd - y)
+                band.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        input.replace(
+                            region: MTLRegion(
+                                origin: MTLOrigin(x: x, y: y, z: 0),
+                                size: MTLSize(width: bandWidth, height: rows, depth: 1)
+                            ),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: bandWidth * 4 * MemoryLayout<UInt16>.stride
+                        )
+                    }
+                }
+                y += rows
+            }
+        }
+        replaceRows(backgroundBand, bandWidth: width, x: 0, yStart: 0, yEnd: height)
+
+        // In-focus subject: 16 px vertical stripes x 8 px horizontal stripes (native detail probe).
+        let subjectX = 1200
+        let subjectY = 2200
+        let subjectW = 1600
+        let subjectH = 1600
+        let subjectBand = Self.makeHalfFloatBand(width: subjectW, height: 16) { x, y in
+            let columns: Float = ((x / 16) % 2 == 0) ? 1.0 : 0.08
+            let rows: Float = ((y / 8) % 2 == 0) ? 1.0 : 0.35
+            let value = 0.92 * columns * rows
+            return (value * 1.02, value * 0.94, value * 0.82)
+        }
+        replaceRows(subjectBand, bandWidth: subjectW, x: subjectX, yStart: subjectY, yEnd: subjectY + subjectH)
+
+        // Near out-of-focus foreground patch (negative CoC → foreground layer path).
+        let nearX = 200
+        let nearY = 400
+        let nearW = 700
+        let nearH = 900
+        let nearBand = Self.makeHalfFloatBand(width: nearW, height: 16) { x, y in
+            let columns: Float = ((x / 24) % 2 == 0) ? 1.0 : 0.25
+            let rows: Float = ((y / 8) % 2 == 0) ? 1.0 : 0.6
+            let value = 0.55 * columns * rows
+            return (value * 1.18, value * 0.72, value * 0.42)
+        }
+        replaceRows(nearBand, bandWidth: nearW, x: nearX, yStart: nearY, yEnd: nearY + nearH)
+
+        // Coarse 576x768 metric depth (matching the device `heuristicFallback` 576x768 output):
+        // subject plane 1.8 m (in focus), near patch 1.0 m, background 6.0 m.
+        var inverse = [Float](repeating: 1.0 / 6.0, count: coarseWidth * coarseHeight)
+        let subjectCoarseX0 = max(Int(Double(coarseWidth) * Double(subjectX) / Double(width)), 0)
+        let subjectCoarseX1 = min(Int(Double(coarseWidth) * Double(subjectX + subjectW) / Double(width)) + 1, coarseWidth)
+        let subjectCoarseY0 = max(Int(Double(coarseHeight) * Double(subjectY) / Double(height)), 0)
+        let subjectCoarseY1 = min(Int(Double(coarseHeight) * Double(subjectY + subjectH) / Double(height)) + 1, coarseHeight)
+        for y in subjectCoarseY0..<subjectCoarseY1 {
+            for x in subjectCoarseX0..<subjectCoarseX1 {
+                inverse[y * coarseWidth + x] = Float(1.0 / 1.8)
+            }
+        }
+        let nearCoarseX0 = max(Int(Double(coarseWidth) * Double(nearX) / Double(width)), 0)
+        let nearCoarseX1 = min(Int(Double(coarseWidth) * Double(nearX + nearW) / Double(width)) + 1, coarseWidth)
+        let nearCoarseY0 = max(Int(Double(coarseHeight) * Double(nearY) / Double(height)), 0)
+        let nearCoarseY1 = min(Int(Double(coarseHeight) * Double(nearY + nearH) / Double(height)) + 1, coarseHeight)
+        for y in nearCoarseY0..<nearCoarseY1 {
+            for x in nearCoarseX0..<nearCoarseX1 {
+                inverse[y * coarseWidth + x] = Float(1.0 / 1.0)
+            }
+        }
+        let depthMap = MetricDepthMap(
+            width: coarseWidth,
+            height: coarseHeight,
+            inverseDepth: inverse,
+            focalLengthPx: 600,
+            source: .heuristicFallback
+        )
+
+        let pipeline = try OpticalPipeline()
+        let request = OpticalRenderRequest(
+            linearTexture: input,
+            lens: lens,
+            aperture: 1.7,
+            manualFocusDistanceMeters: 1.8,
+            qualityTier: .fullCinemaExport,
+            applyGlare: true,
+            applyDistortion: true,
+            produceDisplayOutput: false,
+            depthMap: depthMap,
+            guidedDepthUpsampleStrength: 1.0,
+            captureRefinedDepth: false
+        )
+        let progressRecorder = PhaseRecorder()
+        let result = try await pipeline.render(
+            request: request,
+            progress: { event in progressRecorder.append("\(event.stage)") }
+        )
+
+        // Every awaited command buffer threw on `.error`/non-nil `error`/non-`.completed`/timeout,
+        // so reaching this point proves every Metal command buffer completed cleanly.
+        #expect(result.width == width && result.height == height)
+        #expect(result.linearTexture.width == width && result.linearTexture.height == height)
+        #expect(result.depthSource == .heuristicFallback)
+        #expect(result.backgroundSamples >= 256 && result.backgroundSamples <= 448)
+        #expect(result.foregroundSamples >= 192 && result.foregroundSamples <= 384)
+        #expect(result.renderMilliseconds > 0)
+        let stages = Set(progressRecorder.snapshot().compactMap { Int($0) })
+        #expect(stages == Set(1...23))
+
+        // Telemetry: sub-stage logs in exact order with elapsed ms / GPU ms / status / RAM MB.
+        let logText = AppSessionLogger.shared.logText(scope: .current)
+        let logLines = logText.split(separator: "\n").map(String.init)
+        let orderedTokens = ["optical:coc", "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"]
+        var searchStart = logText.startIndex
+        for token in orderedTokens {
+            guard let range = logText.range(of: "\(token) ", range: searchStart..<logText.endIndex) else {
+                Issue.record("missing or out-of-order '\(token)' log line")
+                continue
+            }
+            searchStart = range.upperBound
+        }
+        for token in orderedTokens {
+            // Scope to this 4000x6000 render so concurrent test suites' optical logs can never
+            // affect the assertions.
+            let matching = logLines.filter { $0.contains("\(token) ") && $0.contains("dims=4000x6000") }
+            #expect(!matching.isEmpty, "missing \(token) log line")
+            #expect(matching.allSatisfy { $0.contains("status=completed") }, "\(token) line lacks status=completed")
+            #expect(matching.allSatisfy {
+                $0.contains("elapsedMs=") && $0.contains("gpuMs=") && $0.contains("ramMB=")
+            })
+        }
+
+        // Region readbacks from the finished private 4000x6000 linear texture.
+        let subjectRGBA = try Self.readRegionRGBA16(
+            texture: result.linearTexture,
+            device: metal.device,
+            queue: metal.queue,
+            originX: 1400,
+            originY: 2500,
+            width: 256,
+            height: 256
+        )
+        let backgroundRGBA = try Self.readRegionRGBA16(
+            texture: result.linearTexture,
+            device: metal.device,
+            queue: metal.queue,
+            originX: 3200,
+            originY: 4800,
+            width: 256,
+            height: 256
+        )
+        let nearRGBA = try Self.readRegionRGBA16(
+            texture: result.linearTexture,
+            device: metal.device,
+            queue: metal.queue,
+            originX: 420,
+            originY: 760,
+            width: 256,
+            height: 256
+        )
+
+        func meanLuma(_ rgba: [Float]) -> Float {
+            var total: Float = 0
+            let count = rgba.count / 4
+            for index in 0..<count {
+                total += 0.2126 * rgba[index * 4] + 0.7152 * rgba[index * 4 + 1] + 0.0722 * rgba[index * 4 + 2]
+            }
+            return total / Float(max(count, 1))
+        }
+        func meanHorizontalGradient(_ rgba: [Float], regionWidth: Int, regionHeight: Int) -> Float {
+            var total: Float = 0
+            var pairs = 0
+            for y in 0..<regionHeight {
+                for x in 0..<(regionWidth - 1) {
+                    let i = (y * regionWidth + x) * 4
+                    let j = i + 4
+                    let l0 = 0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2]
+                    let l1 = 0.2126 * rgba[j] + 0.7152 * rgba[j + 1] + 0.0722 * rgba[j + 2]
+                    total += abs(l1 - l0)
+                    pairs += 1
+                }
+            }
+            return total / Float(max(pairs, 1))
+        }
+
+        // Finite, non-negative, non-black output across subject, background and foreground.
+        for region in [subjectRGBA, backgroundRGBA, nearRGBA] {
+            #expect(region.count == 256 * 256 * 4)
+            #expect(region.allSatisfy { $0.isFinite && $0 >= 0 })
+        }
+        #expect(meanLuma(subjectRGBA) > 0.01)
+        #expect(meanLuma(backgroundRGBA) > 0.01)
+        #expect(meanLuma(nearRGBA) > 0.005)
+
+        // In-focus subject keeps its native high-frequency detail; the far background bokeh is
+        // smooth. If the 24 MP render had been replaced by the 2048 px field the stripes would be
+        // blurred away and the subject gradient would collapse toward the background gradient.
+        let subjectGradient = meanHorizontalGradient(subjectRGBA, regionWidth: 256, regionHeight: 256)
+        let backgroundGradient = meanHorizontalGradient(backgroundRGBA, regionWidth: 256, regionHeight: 256)
+        #expect(
+            subjectGradient > max(backgroundGradient * 4.0, 0.015),
+            "subject detail gradient \(subjectGradient) vs background gradient \(backgroundGradient)"
+        )
+    }
+
+    @Test("MetalCommandBufferGate resumes every waiter exactly once with the first outcome")
+    func metalCommandBufferGateResumesAllWaiters() async {
+        let gate = MetalCommandBufferGate()
+        let outcomes = await withTaskGroup(
+            of: MetalCommandBufferGate.Outcome.self,
+            returning: [MetalCommandBufferGate.Outcome].self
+        ) { group in
+            group.addTask { await gate.wait() }
+            group.addTask { await gate.wait() }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(30))
+                gate.resume(.finished(statusLabel: "completed", errorDescription: nil, gpuMilliseconds: 1.5))
+                return await gate.wait()
+            }
+            var collected: [MetalCommandBufferGate.Outcome] = []
+            for await outcome in group {
+                collected.append(outcome)
+            }
+            return collected
+        }
+        #expect(outcomes.count == 3)
+        for outcome in outcomes {
+            guard case .finished(let label, let error, let gpuMs) = outcome else {
+                Issue.record("unexpected gate outcome \(outcome)")
+                continue
+            }
+            #expect(label == "completed")
+            #expect(error == nil)
+            #expect(abs(gpuMs - 1.5) < 1e-9)
+        }
+        // Late timeout must not overwrite the first outcome.
+        gate.resume(.timedOut)
+        let late = await gate.wait()
+        if case .timedOut = late {
+            Issue.record("late timeout overwrote the first outcome")
+        }
+    }
+
+    @Test("commitAndAwaitMetalCommandBuffer returns on a cancelled waiting task without leaking the continuation")
+    func commitAndAwaitSurvivesTaskCancellation() async throws {
+        let metal = try Self.makeMetal()
+        let commandBuffer = try #require(metal.queue.makeCommandBuffer())
+        let task = Task {
+            try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: 5.0,
+                label: "cancel-probe"
+            )
+        }
+        task.cancel()
+        let stats = try await task.value
+        #expect(stats.statusLabel == "completed")
+        #expect(stats.gpuMilliseconds >= 0)
+    }
+
+    private static func makeHalfFloatBand(
+        width: Int,
+        height: Int,
+        color: (Int, Int) -> (Float, Float, Float)
+    ) -> [UInt16] {
+        var bits = [UInt16](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let value = color(x, y)
+                let index = (y * width + x) * 4
+                bits[index] = Float16(max(value.0, 0)).bitPattern
+                bits[index + 1] = Float16(max(value.1, 0)).bitPattern
+                bits[index + 2] = Float16(max(value.2, 0)).bitPattern
+                bits[index + 3] = Float16(1.0).bitPattern
+            }
+        }
+        return bits
+    }
+
+    private static func readRegionRGBA16(
+        texture: MTLTexture,
+        device: MTLDevice,
+        queue: MTLCommandQueue,
+        originX: Int,
+        originY: Int,
+        width: Int,
+        height: Int
+    ) throws -> [Float] {
+        let rowBytes = width * 4 * MemoryLayout<UInt16>.stride
+        let alignedRowBytes = ((rowBytes + 255) / 256) * 256
+        let buffer = try #require(device.makeBuffer(length: alignedRowBytes * height, options: .storageModeShared))
+        let commandBuffer = try #require(queue.makeCommandBuffer())
+        let blit = try #require(commandBuffer.makeBlitCommandEncoder())
+        blit.copy(
+            from: texture,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: originX, y: originY, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: buffer,
+            destinationOffset: 0,
+            destinationBytesPerRow: alignedRowBytes,
+            destinationBytesPerImage: alignedRowBytes * height
+        )
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        #expect(commandBuffer.status == .completed, "readback command buffer status \(commandBuffer.status)")
+        #expect(commandBuffer.error == nil)
+        let pointer = buffer.contents().assumingMemoryBound(to: UInt16.self)
+        let rowStride = alignedRowBytes / MemoryLayout<UInt16>.stride
+        var output = [Float](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let row = y * rowStride
+            for x in 0..<width {
+                let source = row + x * 4
+                let target = (y * width + x) * 4
+                output[target] = Float(Float16(bitPattern: pointer[source]))
+                output[target + 1] = Float(Float16(bitPattern: pointer[source + 1]))
+                output[target + 2] = Float(Float16(bitPattern: pointer[source + 2]))
+                output[target + 3] = Float(Float16(bitPattern: pointer[source + 3]))
+            }
+        }
+        return output
+    }
+
     @Test("AppState shutter capture error path always resets isCapturing and surfaces a visible error")
     @MainActor
     func appStateCaptureErrorResetsShutter() async throws {

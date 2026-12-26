@@ -1544,16 +1544,16 @@ actor FilmPipeline {
     }
 
     private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
-            throw FilmPipelineError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "GPU command buffer did not complete."
+        // Shared Stage 9B-Fix-2D helper: hard timeout + full status/error check on every Film V2
+        // command buffer (never leaves a continuation unresumed on a GPU stall/timeout).
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "film"
             )
+        } catch let failure as MetalCommandBufferFailure {
+            throw FilmPipelineError.commandBufferFailed(failure.localizedDescription)
         }
     }
 

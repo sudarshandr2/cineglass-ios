@@ -32,6 +32,9 @@
 #define RL_PATCH_MAX_RADIUS 5
 #define RL_PATCH_MAX_SIZE 11
 #define RL_PATCH_MAX_PIXELS 121
+// Hard cap on splat tile-list entries visited per pixel so a dense highlight cluster at
+// 24 MP can never balloon a single command buffer into an iOS GPU watchdog timeout.
+#define BOKEH_SPLAT_MAX_ENTRIES_PER_PIXEL 256u
 
 static inline float rlLuma(float3 rgb) {
     return rgb.x * RL_LUMA_R + rgb.y * RL_LUMA_G + rgb.z * RL_LUMA_B;
@@ -237,32 +240,23 @@ kernel void rlWritebackKernel(
 // ---------------------------------------------------------------------------
 
 static inline float3 bokehAtlasCell(
-    texture2d<float, access::read> atlas,
+    texture2d<float, access::sample> atlas,
     uint cellRow,
     uint cellCol,
     uint cellSize,
     float v,
     float uCoord
 ) {
+    constexpr sampler bokehAtlasSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float center = 0.5f * float(cellSize - 1u);
     float radiusPx = 0.5f * float(cellSize) - 1.0f;
     float col = clamp(center + v * radiusPx, 0.0f, float(cellSize) - 1.0001f);
     float row = clamp(center - uCoord * radiusPx, 0.0f, float(cellSize) - 1.0001f);
-    int c0 = int(floor(col));
-    int r0 = int(floor(row));
-    int c1 = min(c0 + 1, int(cellSize) - 1);
-    int r1 = min(r0 + 1, int(cellSize) - 1);
-    float fc = col - float(c0);
-    float fr = row - float(r0);
-    uint baseX = cellCol * cellSize;
-    uint baseY = cellRow * cellSize;
-    float4 k00 = atlas.read(uint2(baseX + uint(c0), baseY + uint(r0)));
-    float4 k01 = atlas.read(uint2(baseX + uint(c1), baseY + uint(r0)));
-    float4 k10 = atlas.read(uint2(baseX + uint(c0), baseY + uint(r1)));
-    float4 k11 = atlas.read(uint2(baseX + uint(c1), baseY + uint(r1)));
-    float4 top = mix(k00, k01, fc);
-    float4 bottom = mix(k10, k11, fc);
-    float4 value = mix(top, bottom, fr);
+    float baseX = float(cellCol * cellSize);
+    float baseY = float(cellRow * cellSize);
+    float2 texel = float2(baseX + col, baseY + row);
+    float2 dimensions = float2(float(max(int(atlas.get_width()), 1)), float(max(int(atlas.get_height()), 1)));
+    float4 value = atlas.sample(bokehAtlasSampler, (texel + 0.5f) / dimensions);
     if ((v * v + uCoord * uCoord) > 1.0f) {
         value = float4(0.0f);
     }
@@ -270,7 +264,7 @@ static inline float3 bokehAtlasCell(
 }
 
 static inline float3 bokehAtlasSample(
-    texture2d<float, access::read> atlas,
+    texture2d<float, access::sample> atlas,
     constant RLDeconvUniforms& u,
     float field,
     float v,
@@ -352,7 +346,7 @@ static inline BokehBox bokehBBox(float x0, float y0, float radius, int w, int h)
 // ---------------------------------------------------------------------------
 
 kernel void bokehSplatNormKernel(
-    texture2d<float, access::read> atlas [[texture(0)]],
+    texture2d<float, access::sample> atlas [[texture(0)]],
     device const SpecularPointRecord* points [[buffer(0)]],
     device float4* normOut [[buffer(1)]],
     constant RLDeconvUniforms& u [[buffer(2)]],
@@ -493,7 +487,7 @@ kernel void bokehSplatLinkKernel(
 
 kernel void bokehSplatAccumulateKernel(
     texture2d<float, access::read> canvasTexture [[texture(0)]],
-    texture2d<float, access::read> atlas [[texture(1)]],
+    texture2d<float, access::sample> atlas [[texture(1)]],
     device const SpecularPointRecord* points [[buffer(0)]],
     device const float4* normBuffer [[buffer(1)]],
     device const SplatTileEntry* entries [[buffer(2)]],
@@ -504,21 +498,26 @@ kernel void bokehSplatAccumulateKernel(
 {
     uint width = u.info.y;
     uint height = u.info.z;
-    if (gid.x >= width || gid.y >= height) {
+    uint rowStart = uint(max(u.extra.y, 0.0f));
+    uint rowCount = uint(max(u.extra.z, 0.0f));
+    uint px = gid.x;
+    uint gy = gid.y + rowStart;
+    if (px >= width || gid.y >= rowCount || gy >= height) {
         return;
     }
     int w = int(width);
     int h = int(height);
     int tileSize = max(int(u.patchParams.z), 8);
     uint tileCols = uint((w + tileSize - 1) / tileSize);
-    uint tile = (gid.y / uint(tileSize)) * tileCols + (gid.x / uint(tileSize));
+    uint tile = (gy / uint(tileSize)) * tileCols + (px / uint(tileSize));
     float energyScale = u.kernelParams.z;
     float3 accum = float3(0.0f);
 
     uint entryIndex = tileHead[tile];
     uint iterations = 0u;
     uint capacity = uint(max(u.extra.x, 0.0f));
-    while (entryIndex != 0xFFFFFFFFu && iterations < capacity) {
+    uint maxIterations = min(capacity, BOKEH_SPLAT_MAX_ENTRIES_PER_PIXEL);
+    while (entryIndex != 0xFFFFFFFFu && iterations < maxIterations) {
         entryIndex = min(entryIndex, capacity - 1u);
         SplatTileEntry entry = entries[entryIndex];
         iterations += 1u;
@@ -537,21 +536,21 @@ kernel void bokehSplatAccumulateKernel(
         if (rad < 1.2f) {
             int ix = int(round(x0));
             int iy = int(round(y0));
-            if (int(gid.x) == ix && int(gid.y) == iy) {
+            if (int(px) == ix && int(gy) == iy) {
                 accum += energy;
             }
             continue;
         }
         BokehBox box = bokehBBox(x0, y0, rad, w, h);
-        if (int(gid.x) < box.xa || int(gid.x) >= box.xb || int(gid.y) < box.ya || int(gid.y) >= box.yb) {
+        if (int(px) < box.xa || int(px) >= box.xb || int(gy) < box.ya || int(gy) >= box.yb) {
             continue;
         }
         BokehBasis basis = bokehRadialBasis(x0, y0, w, h);
         // Stage 9A.2: isotropic pixel-space splat radius. Both `u` and `v` divide
         // pixel offsets (dx, dy) by the same pixel radius, so the bokeh ball stays
         // circular on any texture aspect ratio.
-        float dx = float(gid.x) - x0;
-        float dy = float(gid.y) - y0;
+        float dx = float(px) - x0;
+        float dy = float(gy) - y0;
         float uu = (dx * basis.ex + dy * basis.ey) / rad;
         float vv = (dx * basis.tx + dy * basis.ty) / rad;
         if (uu * uu + vv * vv > 1.0f) {
@@ -573,10 +572,11 @@ kernel void bokehSplatAccumulateKernel(
         accum += contribution;
     }
 
-    float4 canvas = canvasTexture.read(gid);
+    uint2 coord = uint2(px, gy);
+    float4 canvas = canvasTexture.read(coord);
     float3 result = max(canvas.rgb, float3(0.0f)) + accum;
     if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) {
         result = max(canvas.rgb, float3(0.0f));
     }
-    outputTexture.write(float4(max(result, float3(0.0f)), canvas.a), gid);
+    outputTexture.write(float4(max(result, float3(0.0f)), canvas.a), coord);
 }
