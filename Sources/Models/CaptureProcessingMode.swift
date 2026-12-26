@@ -318,3 +318,92 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
         )
     }
 }
+
+/// Automatic 48 MP sensor readout for cropped Main-sensor shots (Apple Camera-style optical crop).
+///
+/// When shooting on the 24 mm Main sensor with a focal crop (`cropZoomFactor > 1.15`, e.g. 35 mm,
+/// Q3 43, 50 mm, HC 80), the camera requests the 48 MP readout before applying the centered focal
+/// crop so Q3 43 yields ~13.5 MP (`4500×3000`) from `8064×6048` instead of cropping a 12 MP binned
+/// frame down to ~3.4 MP (`2250×1500`). Process Zero stays 12 MP Bayer RAW; an explicit user
+/// resolution override is respected; when the active format does not support 48 MP (low-light /
+/// non-48MP format) the policy cleanly falls back to the requested/available class without throwing.
+enum Auto48MPReadoutPolicy {
+    /// Minimum centered focal crop that benefits from the 48 MP readout.
+    static let cropZoomThreshold: Double = 1.15
+    /// Main-sensor native 35 mm-equivalent focal range (24 mm on iPhone 17 Pro Max; 26 mm on older).
+    static let mainSensorFocalRange: ClosedRange<Double> = 23.0...28.0
+
+    static func isMainSensor(kind: PhysicalLensKind, nativeFocalLength35mm: Double) -> Bool {
+        kind == .wide && nativeFocalLength35mm.isFinite && mainSensorFocalRange.contains(nativeFocalLength35mm)
+    }
+
+    /// Pure predicate for the auto-48MP readout override.
+    static func shouldAutoRequest48MP(
+        mode: CaptureProcessingMode,
+        isMainSensor: Bool,
+        nativeFocalLength35mm: Double,
+        cropZoomFactor: Double,
+        available: [CaptureProcessingMode.Resolution],
+        userSelectedResolutionExplicitly: Bool
+    ) -> Bool {
+        guard !userSelectedResolutionExplicitly else { return false }
+        guard mode != .processZero else { return false }
+        guard isMainSensor else { return false }
+        guard nativeFocalLength35mm.isFinite, mainSensorFocalRange.contains(nativeFocalLength35mm) else {
+            return false
+        }
+        guard cropZoomFactor.isFinite, cropZoomFactor > cropZoomThreshold else { return false }
+        return available.contains(.mp48)
+    }
+
+    /// Resolves the capture resolution class with the auto-48MP readout applied when eligible,
+    /// otherwise preserving the standard requested → fallback/default logic.
+    static func resolvedResolution(
+        mode: CaptureProcessingMode,
+        requested: CaptureProcessingMode.Resolution?,
+        supported: [PhotoDimensions],
+        supportsBayerRAW: Bool,
+        supportsAppleProRAW: Bool,
+        isMainSensor: Bool,
+        nativeFocalLength35mm: Double,
+        cropZoomFactor: Double,
+        userSelectedResolutionExplicitly: Bool
+    ) -> CaptureProcessingMode.Resolution? {
+        let available = mode.availableResolutions(
+            supported: supported,
+            supportsBayerRAW: supportsBayerRAW,
+            supportsAppleProRAW: supportsAppleProRAW
+        )
+        let requestedOrDefault = requested ?? mode.defaultResolution(
+            supported: supported,
+            supportsBayerRAW: supportsBayerRAW,
+            supportsAppleProRAW: supportsAppleProRAW
+        )
+        let base: CaptureProcessingMode.Resolution? = {
+            if let requestedOrDefault, available.contains(requestedOrDefault) {
+                return requestedOrDefault
+            }
+            if let requestedOrDefault,
+               let fallback = mode.fallbackResolution(
+                   for: requestedOrDefault,
+                   supported: supported,
+                   supportsBayerRAW: supportsBayerRAW,
+                   supportsAppleProRAW: supportsAppleProRAW
+               ) {
+                return fallback
+            }
+            return available.first
+        }()
+        if shouldAutoRequest48MP(
+            mode: mode,
+            isMainSensor: isMainSensor,
+            nativeFocalLength35mm: nativeFocalLength35mm,
+            cropZoomFactor: cropZoomFactor,
+            available: available,
+            userSelectedResolutionExplicitly: userSelectedResolutionExplicitly
+        ) {
+            return .mp48
+        }
+        return base
+    }
+}

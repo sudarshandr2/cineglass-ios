@@ -37,6 +37,9 @@ struct MasterRenderResult: @unchecked Sendable {
     let depthSource: DepthSource?
     /// The metric depth map consumed by the optical stages (cacheable for non-destructive re-edits).
     let depthMap: MetricDepthMap?
+    /// Guided-refined working-resolution depth map for the live Darkroom Depth Map View
+    /// (interactive previews only; `nil` on full exports).
+    let refinedDepthMap: MetricDepthMap?
     let opticalMilliseconds: Double
     let filmMilliseconds: Double
     let totalMilliseconds: Double
@@ -200,11 +203,12 @@ final class MasterRenderCoordinator: Sendable {
 
     // MARK: - Mode dispatch
 
-    /// Working long-edge cap for `.fullCinemaExport`: `3072 px` on ≥ 10 GB devices, `2048 px`
-    /// on 6–8 GB devices. Prevents full-sensor 48MP film/optical heap allocations from stacking
-    /// past the iOS per-process jetsam limit.
+    /// Working long-edge cap for `.fullCinemaExport` (canonical policy lives in
+    /// `MemoryBudgetMonitor`): `6000 px` on ≥ 10 GB devices (~24 MP at 3:2), `3072 px` on 8 GB
+    /// devices and `2048 px` on ≤ 6 GB devices. Depth Pro 2 is unloaded before export and the
+    /// optical arena recycles consumed transients so 48 MP captures export safely below Jetsam.
     static func fullExportWorkingLongEdge(totalPhysicalBytes: UInt64) -> Int {
-        totalPhysicalBytes >= 10_000_000_000 ? 3072 : 2048
+        MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: totalPhysicalBytes)
     }
 
     private func renderResolved(
@@ -296,14 +300,30 @@ final class MasterRenderCoordinator: Sendable {
                 )
             }
 
-            // Crop/rotate the cached depth map to match the rendered crop exactly.
+            // Crop/rotate the cached depth map to match the rendered crop exactly — but keep the
+            // native depth resolution inside the crop region (never upsample the depth map to
+            // 24 MP). Full-sensor depth is estimated from the ≤ 768 px optical probe (e.g. ~768×576
+            // for 4:3), so a 3:2 Q3 43 crop spans ~429×286 coarse samples; the Metal
+            // `GuidedDepthUpsampler` refines that coarse map against the full-resolution cropped RGB
+            // guide before Signed CoC, so edges snap to the guide instead of inheriting bilinear
+            // blur (Stage 9B-Fix-2).
             let croppedDepth: MetricDepthMap?
             if let fullDepthMap, !isIdentityCrop {
+                let rect = geometry.normalizedRect
+                let swapsAxes = geometry.rotationSteps % 2 == 1
+                let nativeWidth = Double(swapsAxes ? fullDepthMap.height : fullDepthMap.width)
+                let nativeHeight = Double(swapsAxes ? fullDepthMap.width : fullDepthMap.height)
+                let nativeCropWidth = max(Int((nativeWidth * Double(rect.width)).rounded()), 1)
+                let nativeCropHeight = max(Int((nativeHeight * Double(rect.height)).rounded()), 1)
+                let nativeLongEdge = max(nativeCropWidth, nativeCropHeight)
+                let targetLongEdge = max(targetWidth, targetHeight)
+                let depthWidth = nativeLongEdge > targetLongEdge ? targetWidth : nativeCropWidth
+                let depthHeight = nativeLongEdge > targetLongEdge ? targetHeight : nativeCropHeight
                 croppedDepth = AspectCropper.cropDepthMap(
                     fullDepthMap,
                     geometry: geometry,
-                    outputWidth: targetWidth,
-                    outputHeight: targetHeight
+                    outputWidth: depthWidth,
+                    outputHeight: depthHeight
                 )
             } else {
                 croppedDepth = fullDepthMap
@@ -356,6 +376,7 @@ final class MasterRenderCoordinator: Sendable {
                     optical: rendered.optical,
                     depthSource: rendered.depthSource,
                     depthMap: fullDepthMap,
+                    refinedDepthMap: rendered.refinedDepthMap,
                     opticalMilliseconds: rendered.opticalMilliseconds,
                     filmMilliseconds: rendered.filmMilliseconds,
                     totalMilliseconds: rendered.totalMilliseconds,
@@ -448,7 +469,9 @@ final class MasterRenderCoordinator: Sendable {
             lensNativeGuide: request.lensNativeGuide,
             captureOrientation: request.captureOrientation,
             focusPointNormalized: nil,
-            fullFrameFocalLength35mm: request.fullFrameFocalLength35mm
+            fullFrameFocalLength35mm: request.fullFrameFocalLength35mm,
+            guidedDepthUpsampleEnabled: request.guidedDepthUpsampleEnabled,
+            guidedDepthUpsampleStrength: request.guidedDepthUpsampleStrength
         )
     }
 
@@ -522,6 +545,7 @@ final class MasterRenderCoordinator: Sendable {
             optical: nil,
             depthSource: nil,
             depthMap: nil,
+            refinedDepthMap: nil,
             opticalMilliseconds: 0,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + film.renderMilliseconds,
@@ -557,7 +581,9 @@ final class MasterRenderCoordinator: Sendable {
             depthMap: depthMap,
             depthArchive: depthArchive,
             exifFocalLength35mm: metadata?.exifFocalLength35mm,
-            depthRGBLinear: nil
+            depthRGBLinear: nil,
+            guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
+            captureRefinedDepth: request.qualityTier == .interactivePreview
         )
         let optical: OpticalRenderResult
         do {
@@ -613,6 +639,7 @@ final class MasterRenderCoordinator: Sendable {
             optical: optical,
             depthSource: optical.depthSource,
             depthMap: optical.depthMap,
+            refinedDepthMap: optical.refinedDepthMap,
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: 0,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds,
@@ -663,7 +690,9 @@ final class MasterRenderCoordinator: Sendable {
             depthMap: depthMap,
             depthArchive: depthArchive,
             exifFocalLength35mm: metadata?.exifFocalLength35mm,
-            depthRGBLinear: nil
+            depthRGBLinear: nil,
+            guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
+            captureRefinedDepth: request.qualityTier == .interactivePreview
         )
         let optical: OpticalRenderResult
         do {
@@ -694,6 +723,7 @@ final class MasterRenderCoordinator: Sendable {
             optical: optical,
             depthSource: optical.depthSource,
             depthMap: optical.depthMap,
+            refinedDepthMap: optical.refinedDepthMap,
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,

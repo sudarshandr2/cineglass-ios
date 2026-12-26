@@ -1,13 +1,14 @@
 import Foundation
 import Observation
 
-/// MainActor view model for the Stage 7/8/9A.1 Model Installer sheet and the Darkroom's
+/// MainActor view model for the Stage 9B-Fix-2 Model Installer sheet and the Darkroom's
 /// Depth Pro 2 status indicator. Subscribes to `ModelDownloader.stateStream()` and the live
 /// `DepthPro2CoreMLEstimator.runtimeStream()`, mirrors each lifecycle transition (download %,
 /// SHA-256 verification, CoreML compilation, ready, failure) plus live engine load / inference
-/// telemetry, and exposes the three official Apple packages (`S` recommended / `B` pro / `L`
-/// experimental) plus the persisted Depth Resolution picker (`Auto` / `640×360` / `854×480` /
-/// `896×512`) and Speed Self-Test / Unload-from-RAM controls.
+/// telemetry, and exposes the four official Apple packages (`S` recommended / `B` pro / `L`
+/// experimental / `H+` max), the single shared `depthpro2-fov` head, the persisted Depth
+/// Resolution picker (`Auto (Safe)` + 5 presets `640×360` … `1280×720`), and Speed Self-Test /
+/// Unload-from-RAM controls.
 @MainActor
 @Observable
 final class ModelInstallerModel {
@@ -27,6 +28,8 @@ final class ModelInstallerModel {
     private(set) var selectedResolutionPreference: DepthPro2ResolutionPreference = .auto
     /// Tiers whose compiled `.mlmodelc` already exists on disk.
     private(set) var installedTiers: [DepthPro2ModelTier] = []
+    /// `true` when the single shared `depthpro2-fov_512x896` head is compiled on disk.
+    private(set) var isFOVModelInstalled = false
     /// Resolution function the estimator runs for Interactive Preview (`.standard`).
     private(set) var activeResolutionLabel: String = DepthPro2ResolutionFunction.res640x360.label
     /// Resolution function the estimator runs for Full Export (`.ultraExport`).
@@ -85,38 +88,52 @@ final class ModelInstallerModel {
     var isReady: Bool { assetState.isReady }
     var isBusy: Bool { assetState.isBusy }
 
+    /// Installed package the estimator falls back to when the selected tier (`L` / `H+`) has not
+    /// been downloaded yet. `nil` when the selected tier itself is installed or nothing is on disk.
+    var fallbackInstalledTier: DepthPro2ModelTier? {
+        guard !installedTiers.contains(selectedTier) else { return nil }
+        if installedTiers.contains(recommendedTier) { return recommendedTier }
+        return installedTiers.first
+    }
+
     /// `Depth Pro 2 B Ready`, `Downloading 42%`, `Verifying SHA-256`, `Compiling CoreML`, …
     var statusTitle: String {
         switch assetState {
         case .notInstalled:
-            "Not Installed · Using AVDepthData Fallback"
+            if let fallback = fallbackInstalledTier {
+                return "\(selectedTier.shortName) Not Installed · Using Installed \(fallback.shortName)"
+            }
+            return "Not Installed · Using AVDepthData Fallback"
         case .downloading(let progress):
-            "Downloading \(Self.percentText(progress))"
+            return "Downloading \(Self.percentText(progress))"
         case .verifying:
-            "Verifying SHA-256"
+            return "Verifying SHA-256"
         case .compiling:
-            "Compiling CoreML"
+            return "Compiling CoreML"
         case .ready:
-            "Depth Pro 2 \(selectedTier.shortName) Ready"
+            return "Depth Pro 2 \(selectedTier.shortName) Ready"
         case .failed:
-            "Install Failed"
+            return "Install Failed"
         }
     }
 
     var statusDetail: String {
         switch assetState {
         case .notInstalled:
-            "Depth Pro 2 (\(selectedTier.packageDirectoryName), \(selectedTier.packageSizeLabel)) is optional. Without it CineGlass stays fully usable offline with native AVDepthData or a smooth metric-plane fallback."
+            if let fallback = fallbackInstalledTier {
+                return "\(selectedTier.packageDirectoryName) (\(selectedTier.packageSizeLabel)) is not installed yet. Depth inference automatically falls back to the installed \(fallback.packageDirectoryName) (\(fallback.packageSizeLabel)); download \(selectedTier.shortName) to switch."
+            }
+            return "Depth Pro 2 (\(selectedTier.packageDirectoryName), \(selectedTier.packageSizeLabel)) is optional. Without it CineGlass stays fully usable offline with native AVDepthData or a smooth metric-plane fallback."
         case .downloading:
-            "Fetching \(selectedTier.packageDirectoryName) from apple/DepthPro2-coreml on Hugging Face"
+            return "Fetching \(selectedTier.packageDirectoryName) from apple/DepthPro2-coreml on Hugging Face"
         case .verifying:
-            "Hashing the downloaded files"
+            return "Hashing the downloaded files"
         case .compiling:
-            "MLModel.compileModel · \(activeResolutionLabel) · CPU+GPU"
+            return "MLModel.compileModel · \(activeResolutionLabel) · CPU+GPU"
         case .ready:
-            "\(selectedTier.modelID) · \(activeResolutionLabel) preview / \(exportResolutionLabel) export · CPU+GPU · fresh MLState per pass"
+            return "\(selectedTier.modelID) · \(activeResolutionLabel) preview / \(exportResolutionLabel) export · CPU+GPU · fresh MLState per pass"
         case .failed(let message):
-            message
+            return message
         }
     }
 
@@ -151,11 +168,15 @@ final class ModelInstallerModel {
     /// Short label for compact badges in the Darkroom top bar.
     var compactBadge: String {
         switch assetState {
-        case .notInstalled: "FALLBACK"
-        case .downloading: "MODEL ↓"
-        case .verifying, .compiling: "MODEL …"
-        case .ready: "DEPTH PRO 2"
-        case .failed: "MODEL !"
+        case .notInstalled:
+            if let fallback = fallbackInstalledTier {
+                return "\(fallback.shortName) ACTIVE"
+            }
+            return "FALLBACK"
+        case .downloading: return "MODEL ↓"
+        case .verifying, .compiling: return "MODEL …"
+        case .ready: return "DEPTH PRO 2"
+        case .failed: return "MODEL !"
         }
     }
 
@@ -225,6 +246,7 @@ final class ModelInstallerModel {
         }
         _ = await downloader.refreshActiveTierState()
         installedTiers = await downloader.installedTiers()
+        isFOVModelInstalled = await downloader.isFOVModelInstalled()
         refreshResolutionLabel()
         depthRuntime = await estimator.runtimeSnapshot()
     }
@@ -232,8 +254,9 @@ final class ModelInstallerModel {
     // MARK: - Tier & resolution selection
 
     /// Switches between the official `S` (51 MB, Recommended on iPhone), `B` (188 MB, Pro
-    /// Quality) and `L` (891 MB, Experimental) packages. Installed tiers become `.ready`
-    /// immediately; missing tiers show the download CTA for that exact package.
+    /// Quality), `L` (891 MB, Experimental) and `H+` (1.6 GB, Max Quality) packages. Installed
+    /// tiers become `.ready` immediately; missing tiers show the download CTA for that exact
+    /// package and the estimator falls back to the currently installed tier until downloaded.
     func selectTier(_ tier: DepthPro2ModelTier) async {
         guard !isBusy, tier != selectedTier else { return }
         selectedTier = tier
@@ -242,10 +265,12 @@ final class ModelInstallerModel {
         refreshResolutionLabel()
         assetState = await downloader.selectTier(tier)
         installedTiers = await downloader.installedTiers()
+        isFOVModelInstalled = await downloader.isFOVModelInstalled()
     }
 
-    /// Persists the Depth Resolution picker (`Auto (Fast)` / `640×360` / `854×480` / `896×512`)
-    /// alongside the active tier and updates the preview / export labels.
+    /// Persists the Depth Resolution picker (`Auto (Safe)` plus the five presets `640×360` /
+    /// `854×480` / `896×512` / `1138×640` / `1280×720`) alongside the active tier and updates the
+    /// preview / export labels.
     func selectResolutionPreference(_ preference: DepthPro2ResolutionPreference) async {
         guard preference != selectedResolutionPreference else { return }
         selectedResolutionPreference = preference
@@ -294,6 +319,7 @@ final class ModelInstallerModel {
             _ = try await downloader.installFromHuggingFace(tier: tier)
             infoMessage = "Installed \(tier.packageDirectoryName) from Hugging Face. It powers the next depth pass at \(activeResolutionLabel)."
             installedTiers = await downloader.installedTiers()
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             lastError = message
@@ -301,6 +327,37 @@ final class ModelInstallerModel {
                 assetState = .failed(message)
             }
         }
+    }
+
+    /// One-tap install of the single shared `depthpro2-fov_512x896` field-of-view head (91 MB).
+    /// One copy powers every depth tier; it is never duplicated inside S / B / L / H+.
+    func downloadFOVFromHuggingFace() async {
+        guard !isBusy else { return }
+        lastError = nil
+        infoMessage = nil
+        do {
+            _ = try await downloader.installFOVFromHuggingFace()
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            infoMessage = "Installed shared \(DepthPro2FOVModel.shared.packageDirectoryName). Reused across S / B / L / H+."
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            lastError = message
+            if !isBusy {
+                assetState = .failed(message)
+            }
+        }
+    }
+
+    /// Title for the shared FOV head CTA.
+    var fovDownloadButtonTitle: String {
+        if isBusy {
+            return statusTitle.uppercased()
+        }
+        let fov = DepthPro2FOVModel.shared
+        if isFOVModelInstalled {
+            return "REINSTALL SHARED FOV HEAD (\(fov.packageSizeLabel))"
+        }
+        return "DOWNLOAD SHARED FOV HEAD (\(fov.packageSizeLabel))"
     }
 
     /// Validates the edited fields, saves them, and runs the URL download → optional SHA-256
@@ -341,7 +398,12 @@ final class ModelInstallerModel {
             selectedTier = await downloader.currentTier()
             refreshResolutionLabel()
             installedTiers = await downloader.installedTiers()
-            infoMessage = "Imported, compiled, and installed \(selectedTier.packageDirectoryName)."
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            if url.lastPathComponent.lowercased().contains("depthpro2-fov") {
+                infoMessage = "Imported and compiled the shared \(DepthPro2FOVModel.shared.packageDirectoryName)."
+            } else {
+                infoMessage = "Imported, compiled, and installed \(selectedTier.packageDirectoryName)."
+            }
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             lastError = message
@@ -358,7 +420,8 @@ final class ModelInstallerModel {
             await estimator.unloadModel()
             depthRuntime = await estimator.runtimeSnapshot()
             installedTiers = await downloader.installedTiers()
-            infoMessage = "Model removed. CineGlass is using the AVDepthData / metric-plane fallback."
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            infoMessage = "Models removed. CineGlass is using the AVDepthData / metric-plane fallback."
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }

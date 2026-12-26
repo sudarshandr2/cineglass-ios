@@ -61,6 +61,8 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     var pixelHeight: Int
     /// Provenance of the cached `depth.bin` map (`nil` = depth not estimated yet).
     var depthSource: DepthSource?
+    /// Exact Depth Pro 2 tier / input resolution / inference ms telemetry for the cached depth map.
+    var depthTelemetry: DepthSessionTelemetry?
     /// Legacy Stage 9B sidecar field retained in `session.json` for backward compatibility only.
     var filmEditSidecar: FilmEditSidecar?
     /// Stage 9B-Fix-1B 1:1 framing metadata: selected 35mm-equivalent focal length.
@@ -93,6 +95,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         pixelWidth: Int,
         pixelHeight: Int,
         depthSource: DepthSource? = nil,
+        depthTelemetry: DepthSessionTelemetry? = nil,
         filmEditSidecar: FilmEditSidecar? = nil,
         targetFocalLengthMm: Double? = nil,
         physicalCameraBaseFocalMm: Double? = nil,
@@ -117,6 +120,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.depthSource = depthSource
+        self.depthTelemetry = depthTelemetry
         self.filmEditSidecar = filmEditSidecar
         let resolvedTarget = targetFocalLengthMm ?? captureMetadata.exifFocalLength35mm
         self.targetFocalLengthMm = resolvedTarget
@@ -131,6 +135,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         case lensId, aperture, focusPoint, focusDistanceMeters
         case filmStockId, labTimingOverrides, pipelineMode, captureMetadata
         case sourceFormat, companionFormat, pixelWidth, pixelHeight, depthSource
+        case depthTelemetry
         case filmEditSidecar
         case targetFocalLengthMm, physicalCameraBaseFocalMm, cropZoomFactor
         case aspectRatio, captureOrientation
@@ -155,6 +160,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         pixelWidth = try container.decodeIfPresent(Int.self, forKey: .pixelWidth) ?? 0
         pixelHeight = try container.decodeIfPresent(Int.self, forKey: .pixelHeight) ?? 0
         depthSource = try container.decodeIfPresent(DepthSource.self, forKey: .depthSource)
+        depthTelemetry = try container.decodeIfPresent(DepthSessionTelemetry.self, forKey: .depthTelemetry)
         filmEditSidecar = try container.decodeIfPresent(FilmEditSidecar.self, forKey: .filmEditSidecar)
         let decodedTarget = try container.decodeIfPresent(Double.self, forKey: .targetFocalLengthMm)
             ?? captureMetadata.exifFocalLength35mm
@@ -191,6 +197,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         try container.encode(pixelWidth, forKey: .pixelWidth)
         try container.encode(pixelHeight, forKey: .pixelHeight)
         try container.encodeIfPresent(depthSource, forKey: .depthSource)
+        try container.encodeIfPresent(depthTelemetry, forKey: .depthTelemetry)
         try container.encodeIfPresent(filmEditSidecar, forKey: .filmEditSidecar)
         try container.encode(targetFocalLengthMm, forKey: .targetFocalLengthMm)
         try container.encode(physicalCameraBaseFocalMm, forKey: .physicalCameraBaseFocalMm)

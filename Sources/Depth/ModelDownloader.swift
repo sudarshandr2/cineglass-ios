@@ -66,8 +66,8 @@ struct ModelManifest: Sendable, Equatable, Codable {
         packageDirectoryName: depthPro2PackageDirectoryName
     )
 
-    /// Manifest for any of the three official Apple Depth Pro 2 packages (`S` / `B` / `L`).
-    /// All three are installed 1-tap from the public Hugging Face tree API (no archive mirror).
+    /// Manifest for any of the four official Apple Depth Pro 2 packages (`S` / `B` / `L` / `H+`).
+    /// All four are installed 1-tap from the public Hugging Face tree API (no archive mirror).
     static func depthPro2(for tier: DepthPro2ModelTier) -> ModelManifest {
         ModelManifest(
             modelID: tier.modelID,
@@ -80,9 +80,25 @@ struct ModelManifest: Sendable, Equatable, Codable {
         )
     }
 
+    /// Shared `depthpro2-fov_512x896` head manifest (installed once, reused by all tiers).
+    static let depthPro2FOV = ModelManifest(
+        modelID: DepthPro2FOVModel.shared.modelID,
+        version: depthPro2Version,
+        downloadURL: nil,
+        expectedSHA256: nil,
+        expectedByteSize: 0,
+        archiveFileName: DepthPro2FOVModel.shared.archiveFileName,
+        packageDirectoryName: DepthPro2FOVModel.shared.packageDirectoryName
+    )
+
     /// Recursive Hugging Face tree listing URL for a specific package tier.
     static func huggingFaceTreeURL(for tier: DepthPro2ModelTier) -> URL? {
         tier.huggingFaceTreeURL
+    }
+
+    /// Recursive Hugging Face tree listing URL for the shared FOV head.
+    static func huggingFaceTreeURL(for fov: DepthPro2FOVModel) -> URL? {
+        fov.huggingFaceTreeURL
     }
 
     /// Builds a manifest from the user-editable Model Installer fields (URL download path).
@@ -377,7 +393,7 @@ private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDe
 actor ModelDownloader {
     static let shared = ModelDownloader()
     static let installerSettingsFileName = "installer.json"
-    /// Persisted selected Depth Pro 2 package tier (`S` / `B` / `L`).
+    /// Persisted selected Depth Pro 2 package tier (`S` / `B` / `L` / `H+`).
     static let selectionSettingsFileName = "model-selection.json"
 
     private let fileManager: FileManager
@@ -385,7 +401,8 @@ actor ModelDownloader {
     private(set) var state: ModelAssetState
     /// Currently selected package tier (restored from disk or auto-picked from physical RAM).
     private(set) var activeTier: DepthPro2ModelTier
-    /// Persisted Depth Resolution picker preference (`Auto (Fast)` / `640×360` / `854×480` / `896×512`).
+    /// Persisted Depth Resolution picker preference (`Auto (Safe)` + five presets
+    /// `640×360` / `854×480` / `896×512` / `1138×640` / `1280×720`).
     private(set) var resolutionPreference: DepthPro2ResolutionPreference
     /// Physical RAM used for the recommended tier (injectable for tests).
     private let physicalMemoryBytes: UInt64
@@ -429,17 +446,21 @@ actor ModelDownloader {
         root.appendingPathComponent("\(manifest.modelID).mlmodelc", isDirectory: true)
     }
 
-    /// Persisted Depth Resolution preference (`auto` / `res_640x360` / `res_854x480` /
-    /// `res_896x512`), stored alongside the active tier in `model-selection.json`.
+    /// Destination path for the shared compiled `depthpro2-fov_512x896.mlmodelc` head.
+    nonisolated static func compiledFOVModelURL(in root: URL) -> URL {
+        compiledModelURL(in: root, manifest: .depthPro2FOV)
+    }
+
+    /// Persisted Depth Resolution preference (`auto` / five `res_*` buckets), stored alongside
+    /// the active tier in `model-selection.json`. Legacy persisted raw values decode cleanly.
     nonisolated static func resolveInitialResolutionPreference(root: URL) -> DepthPro2ResolutionPreference {
         let selectionURL = root.appendingPathComponent(selectionSettingsFileName)
         guard let data = try? Data(contentsOf: selectionURL),
               let stored = try? JSONDecoder().decode([String: String].self, from: data),
-              let raw = stored["resolution"],
-              let saved = DepthPro2ResolutionPreference(rawValue: raw) else {
+              let raw = stored["resolution"] else {
             return .auto
         }
-        return saved
+        return DepthPro2ResolutionPreference(persistedRawValue: raw)
     }
 
     /// Initial tier: persisted user selection → recommended tier if installed → first installed
@@ -515,8 +536,19 @@ actor ModelDownloader {
         Self.compiledModelURL(in: modelsRootDirectory, manifest: .depthPro2(for: tier))
     }
 
-    /// Switches the active Depth Pro 2 package (S / B / L), persists the choice, and publishes the
-    /// new lifecycle state (`.ready` when that tier is already installed, otherwise `.notInstalled`).
+    /// Compiled `.mlmodelc` URL for the shared FOV head (one install reused by every tier).
+    nonisolated func compiledFOVModelURL() -> URL {
+        Self.compiledFOVModelURL(in: modelsRootDirectory)
+    }
+
+    /// `true` when the shared `depthpro2-fov_512x896` head is compiled and present on disk.
+    func isFOVModelInstalled() -> Bool {
+        fileManager.fileExists(atPath: compiledFOVModelURL().path)
+    }
+
+    /// Switches the active Depth Pro 2 package (S / B / L / H+), persists the choice, and
+    /// publishes the new lifecycle state (`.ready` when that tier is already installed, otherwise
+    /// `.notInstalled`; the estimator falls back to the installed/default tier until downloaded).
     @discardableResult
     func selectTier(_ tier: DepthPro2ModelTier) -> ModelAssetState {
         activeTier = tier
@@ -638,10 +670,59 @@ actor ModelDownloader {
         let resolvedTier = tier ?? activeTier
         let manifest = ModelManifest.depthPro2(for: resolvedTier)
         let resolvedTreeURL = treeURL ?? resolvedTier.huggingFaceTreeURL
+        let destination = try await performHuggingFaceInstall(
+            manifest: manifest,
+            treeURL: resolvedTreeURL,
+            repositoryID: repositoryID,
+            revision: revision,
+            resolveBaseURL: resolveBaseURL
+        )
+        activeTier = resolvedTier
+        Self.persistSelection(resolvedTier, resolution: resolutionPreference, root: modelsRootDirectory)
+        setState(.ready(compiledURL: destination))
+        return destination
+    }
+
+    /// Installs the single shared `depthpro2-fov_512x896` head once; every depth tier reuses it.
+    /// Does not change the active depth tier.
+    @discardableResult
+    func installFOVFromHuggingFace(
+        repositoryID: String = ModelManifest.depthPro2HFRepositoryID,
+        revision: String = ModelManifest.depthPro2HFRevision,
+        treeURL: URL? = nil,
+        resolveBaseURL: URL? = nil
+    ) async throws -> URL {
+        if isInstalling {
+            throw ModelDownloaderError.installInProgress
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+
+        let fov = DepthPro2FOVModel.shared
+        let destination = try await performHuggingFaceInstall(
+            manifest: .depthPro2FOV,
+            treeURL: treeURL ?? fov.huggingFaceTreeURL,
+            repositoryID: repositoryID,
+            revision: revision,
+            resolveBaseURL: resolveBaseURL
+        )
+        _ = refreshActiveTierState()
+        return destination
+    }
+
+    /// Shared Hugging Face tree → staged files → Git LFS SHA-256 verify → CoreML compile pipeline.
+    /// Caller owns the `isInstalling` guard and final active-state publication.
+    private func performHuggingFaceInstall(
+        manifest: ModelManifest,
+        treeURL: URL?,
+        repositoryID: String,
+        revision: String,
+        resolveBaseURL: URL?
+    ) async throws -> URL {
         let stagedPackage = modelsRootDirectory
             .appendingPathComponent(manifest.packageDirectoryName, isDirectory: true)
         do {
-            guard let treeURL = resolvedTreeURL else {
+            guard let treeURL else {
                 throw ModelDownloaderError.invalidManifest("No Hugging Face tree URL is configured.")
             }
             try fileManager.createDirectory(at: modelsRootDirectory, withIntermediateDirectories: true)
@@ -745,9 +826,6 @@ actor ModelDownloader {
             }
             let destination = try installPackage(at: stagedPackage, manifest: manifest)
             try? fileManager.removeItem(at: stagedPackage)
-            activeTier = resolvedTier
-            Self.persistSelection(resolvedTier, resolution: resolutionPreference, root: modelsRootDirectory)
-            setState(.ready(compiledURL: destination))
             return destination
         } catch {
             try? fileManager.removeItem(at: stagedPackage)
@@ -838,11 +916,15 @@ actor ModelDownloader {
 
             // --- Compile + install -------------------------------------------------
             let destination = try installPackage(at: packageURL, manifest: manifest)
-            if let tier = DepthPro2ModelTier.from(modelID: manifest.modelID) {
-                activeTier = tier
-                Self.persistSelection(tier, resolution: resolutionPreference, root: modelsRootDirectory)
+            if manifest.modelID == DepthPro2FOVModel.shared.modelID {
+                _ = refreshActiveTierState()
+            } else {
+                if let tier = DepthPro2ModelTier.from(modelID: manifest.modelID) {
+                    activeTier = tier
+                    Self.persistSelection(tier, resolution: resolutionPreference, root: modelsRootDirectory)
+                }
+                setState(.ready(compiledURL: destination))
             }
-            setState(.ready(compiledURL: destination))
             return destination
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -870,8 +952,9 @@ actor ModelDownloader {
             }
         }
 
+        let isFOVImport = sourceURL.lastPathComponent.lowercased().contains("depthpro2-fov")
         let detectedTier = DepthPro2ModelTier.from(modelID: sourceURL.lastPathComponent) ?? activeTier
-        let manifest = ModelManifest.depthPro2(for: detectedTier)
+        let manifest = isFOVImport ? ModelManifest.depthPro2FOV : ModelManifest.depthPro2(for: detectedTier)
         let temporaryDirectory = fileManager.temporaryDirectory
             .appendingPathComponent("CineGlassModelImport-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -920,9 +1003,13 @@ actor ModelDownloader {
             }
 
             let destination = try installPackage(at: packageURL, manifest: manifest)
-            activeTier = detectedTier
-            Self.persistSelection(detectedTier, resolution: resolutionPreference, root: modelsRootDirectory)
-            setState(.ready(compiledURL: destination))
+            if isFOVImport {
+                _ = refreshActiveTierState()
+            } else {
+                activeTier = detectedTier
+                Self.persistSelection(detectedTier, resolution: resolutionPreference, root: modelsRootDirectory)
+                setState(.ready(compiledURL: destination))
+            }
             return destination
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -951,7 +1038,8 @@ actor ModelDownloader {
         }
     }
 
-    /// Removes every installed Depth Pro 2 package (S / B / L) and staged `.mlpackage` directories.
+    /// Removes every installed Depth Pro 2 package (S / B / L / H+), the shared FOV head and
+    /// staged `.mlpackage` directories.
     func deleteAllInstalledModels() throws {
         do {
             for tier in DepthPro2ModelTier.allCases {
@@ -963,6 +1051,15 @@ actor ModelDownloader {
                 if fileManager.fileExists(atPath: staged.path) {
                     try fileManager.removeItem(at: staged)
                 }
+            }
+            let fov = DepthPro2FOVModel.shared
+            let fovDestination = compiledFOVModelURL()
+            if fileManager.fileExists(atPath: fovDestination.path) {
+                try fileManager.removeItem(at: fovDestination)
+            }
+            let stagedFOV = modelsRootDirectory.appendingPathComponent(fov.packageDirectoryName, isDirectory: true)
+            if fileManager.fileExists(atPath: stagedFOV.path) {
+                try fileManager.removeItem(at: stagedFOV)
             }
             _ = refreshActiveTierState()
         } catch {

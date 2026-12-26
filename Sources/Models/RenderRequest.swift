@@ -120,6 +120,21 @@ struct RenderRequest: Sendable, Equatable {
     /// Pro 2 when it estimates on the full (uncropped) sensor frame, so a retroactive lens swap
     /// never distorts depth distances.
     let fullFrameFocalLength35mm: Double?
+    /// RGB-guided depth edge upsampler toggle. `nil` = automatic (ON for `.cinemaFull` and
+    /// `.fullCinemaExport`, OFF for interactive `.opticalOnly` previews).
+    let guidedDepthUpsampleEnabled: Bool?
+    /// RGB-guided depth edge upsampler strength `0...1`. `nil` = `1.0` when enabled.
+    let guidedDepthUpsampleStrength: Double?
+
+    /// Resolved `0...1` guided depth upsampler strength for this request.
+    var resolvedGuidedDepthUpsampleStrength: Double {
+        let enabled = guidedDepthUpsampleEnabled
+            ?? (mode == .cinemaFull || qualityTier == .fullCinemaExport)
+        guard enabled else { return 0.0 }
+        let raw = guidedDepthUpsampleStrength ?? 1.0
+        guard raw.isFinite else { return 1.0 }
+        return min(max(raw, 0.0), 1.0)
+    }
 
     init(
         mode: PipelineMode = .cinemaFull,
@@ -142,7 +157,9 @@ struct RenderRequest: Sendable, Equatable {
         lensNativeGuide: String = "3:2",
         captureOrientation: CameraInterfaceOrientation = .unknown,
         focusPointNormalized: SIMD2<Float>? = nil,
-        fullFrameFocalLength35mm: Double? = nil
+        fullFrameFocalLength35mm: Double? = nil,
+        guidedDepthUpsampleEnabled: Bool? = nil,
+        guidedDepthUpsampleStrength: Double? = nil
     ) {
         self.mode = mode
         self.stock = stock
@@ -165,5 +182,7 @@ struct RenderRequest: Sendable, Equatable {
         self.captureOrientation = captureOrientation
         self.focusPointNormalized = focusPointNormalized
         self.fullFrameFocalLength35mm = fullFrameFocalLength35mm
+        self.guidedDepthUpsampleEnabled = guidedDepthUpsampleEnabled
+        self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
     }
 }

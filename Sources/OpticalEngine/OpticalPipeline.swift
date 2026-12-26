@@ -158,6 +158,11 @@ struct OpticalRenderRequest: @unchecked Sendable {
     var depthArchive: DepthMapArchive?
     var exifFocalLength35mm: Double?
     var depthRGBLinear: [Float]?
+    /// RGB-guided depth edge upsampler strength (`0` = off / plain bilinear, `1` = full).
+    /// Default ON for `.cinemaFull` and `.fullCinemaExport` through `MasterRenderCoordinator`.
+    var guidedDepthUpsampleStrength: Double
+    /// Read back the refined full-resolution depth map for the interactive Darkroom Depth Map View.
+    var captureRefinedDepth: Bool
 
     init(
         linearTexture: MTLTexture,
@@ -178,7 +183,9 @@ struct OpticalRenderRequest: @unchecked Sendable {
         depthMap: MetricDepthMap? = nil,
         depthArchive: DepthMapArchive? = nil,
         exifFocalLength35mm: Double? = nil,
-        depthRGBLinear: [Float]? = nil
+        depthRGBLinear: [Float]? = nil,
+        guidedDepthUpsampleStrength: Double = 1.0,
+        captureRefinedDepth: Bool = false
     ) {
         self.linearTexture = linearTexture
         self.lens = lens
@@ -199,6 +206,8 @@ struct OpticalRenderRequest: @unchecked Sendable {
         self.depthArchive = depthArchive
         self.exifFocalLength35mm = exifFocalLength35mm
         self.depthRGBLinear = depthRGBLinear
+        self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
+        self.captureRefinedDepth = captureRefinedDepth
     }
 }
 
@@ -215,6 +224,9 @@ struct OpticalRenderResult: @unchecked Sendable {
     let depthSource: DepthSource
     /// The exact `MetricDepthMap` used by this render (cached Darkroom depth or freshly estimated).
     let depthMap: MetricDepthMap?
+    /// Guided-refined working-resolution metric depth map (interactive preview only; `nil` on
+    /// full exports to avoid a 24 MP readback). Drives the live Darkroom Depth Map View.
+    let refinedDepthMap: MetricDepthMap?
     let layerCount: Int
     let backgroundSpecularCount: Int
     let foregroundSpecularCount: Int
@@ -331,7 +343,7 @@ final class OpticalCropResampler: @unchecked Sendable {
         let outW = max(targetWidth, 1)
         let outH = max(targetHeight, 1)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba32Float,
+            pixelFormat: .rgba16Float,
             width: outW,
             height: outH,
             mipmapped: false
@@ -451,6 +463,7 @@ actor OpticalPipeline {
     private let cocEngine: CoCAndTileEngine
     private let lutGenerator: DistortionLUTGenerator
     private let depthEstimator: any DepthEstimatorProtocol
+    private let guidedDepthUpsampler: GuidedDepthUpsampler
     private let dummyLayerTexture: MTLTexture
     nonisolated let cropResampler: OpticalCropResampler
     private var pipelines: [String: MTLComputePipelineState] = [:]
@@ -524,6 +537,13 @@ actor OpticalPipeline {
         self.cocEngine = coc
         self.lutGenerator = DistortionLUTGenerator()
         self.depthEstimator = depthEstimator ?? DepthPro2CoreMLEstimator.shared
+        let guidedUpsampler: GuidedDepthUpsampler
+        do {
+            guidedUpsampler = try GuidedDepthUpsampler(device: device, library: library)
+        } catch {
+            throw OpticalPipelineError.pipelineCreationFailed("GuidedDepthUpsampler: \(error.localizedDescription)")
+        }
+        self.guidedDepthUpsampler = guidedUpsampler
         self.dummyLayerTexture = dummy
         self.cropResampler = OpticalCropResampler(device: device, commandQueue: queue, pipelineState: cropPSO)
     }
@@ -622,10 +642,77 @@ actor OpticalPipeline {
             height = targetHeight
         }
 
-        let depthMeters: [Float] = autoreleasepool {
-            Self.depthMeters(from: depthMap, width: width, height: height)
+        // --- Pre-Stage 6: RGB-guided depth edge upsampling ----------------------
+        // Refine the coarse Depth Pro 2 metric depth map against the full-resolution cropped RGB
+        // guide before focus/CoC so bokeh edges snap onto thin stems, hair and high-contrast
+        // silhouettes instead of bleeding through a coarse bilinear upsample.
+        let guidedStrength: Double = {
+            let value = request.guidedDepthUpsampleStrength
+            return value.isFinite ? min(max(value, 0.0), 1.0) : 1.0
+        }()
+        let depthTexture: MTLTexture
+        if guidedStrength > 1e-4, depthMap.width > 0, depthMap.height > 0 {
+            let coarseDepth = autoreleasepool {
+                Self.coarseDepthMeters(from: depthMap)
+            }
+            let refinedTexture: MTLTexture
+            if request.captureRefinedDepth {
+                // Small shared texture (interactive preview ≤ 1024 px) so the refined map can be
+                // read straight back for the live Darkroom Depth Map View.
+                refinedTexture = try GuidedDepthUpsampler.makeSharedScalarTexture(
+                    device: device,
+                    values: [Float](repeating: 4.0, count: width * height),
+                    width: width,
+                    height: height
+                )
+            } else {
+                refinedTexture = try makeWorkingTexture(
+                    width: width,
+                    height: height,
+                    pixelFormat: .r32Float,
+                    arena: arena,
+                    transient: &transient,
+                    shared: false,
+                    persistent: true
+                )
+            }
+            let guidedOptions = GuidedDepthUpsampleOptions(
+                isEnabled: true,
+                strength: guidedStrength,
+                radius: 2,
+                sigmaSpatial: 1.0,
+                sigmaRange: 0.10
+            )
+            let guidedBuffer = try makeCommandBuffer()
+            let guidedTemporaries = try guidedDepthUpsampler.encodeUpsample(
+                guide: workingTexture,
+                coarseDepthMeters: coarseDepth,
+                coarseWidth: depthMap.width,
+                coarseHeight: depthMap.height,
+                outputDepthMeters: refinedTexture,
+                options: guidedOptions,
+                commandBuffer: guidedBuffer
+            )
+            try await commitAndWait(guidedBuffer)
+            _ = guidedTemporaries
+            depthTexture = refinedTexture
+        } else {
+            let depthMeters: [Float] = autoreleasepool {
+                Self.depthMeters(from: depthMap, width: width, height: height)
+            }
+            depthTexture = try CoCAndTileEngine.makeDepthTexture(depth: depthMeters, width: width, height: height)
         }
-        let depthTexture = try CoCAndTileEngine.makeDepthTexture(depth: depthMeters, width: width, height: height)
+        var refinedDepthMap: MetricDepthMap?
+        if request.captureRefinedDepth,
+           let refinedDepthMeters = GuidedDepthUpsampler.readDepthMeters(from: depthTexture) {
+            refinedDepthMap = Self.metricMap(
+                fromDepthMeters: refinedDepthMeters,
+                width: width,
+                height: height,
+                source: depthMap.source,
+                focalLengthPx: depthMap.focalLengthPx * Double(width) / Double(max(depthMap.width, 1))
+            )
+        }
 
         // --- Stages 6-9: focus, dual-sign PSF atlases, signed CoC, tile bounds --
         emit(progress, 6, "Selecting Focus Plane")
@@ -656,6 +743,12 @@ actor OpticalPipeline {
             cocResult = try await cocTask
         } catch {
             throw OpticalPipelineError.pipelineCreationFailed(error.localizedDescription)
+        }
+        // The pre-Stage 6 guided depth texture has been consumed by the CoC engine; release its
+        // heap slice immediately for the Stage 10–23 transients (the shared preview copy stays
+        // readable for the Darkroom Depth Map View).
+        if !request.captureRefinedDepth {
+            arena.makeAliasable([depthTexture])
         }
         emit(progress, 8, "Refining Depth & Computing Signed CoC")
         emit(progress, 9, "Bounding & Dilating Per-Tile PSF Radii")
@@ -1132,6 +1225,7 @@ actor OpticalPipeline {
             usedManualFocus: cocResult.usedManualFocus,
             depthSource: depthMap.source,
             depthMap: depthMap,
+            refinedDepthMap: refinedDepthMap,
             layerCount: layerCount,
             backgroundSpecularCount: bgCount,
             foregroundSpecularCount: foregroundSpecularTotal,
@@ -1286,6 +1380,47 @@ actor OpticalPipeline {
     }
 
     // MARK: - Depth bridge
+
+    /// Converts a `MetricDepthMap` inverse-depth buffer (1/m) to row-major metric depth meters at
+    /// its native coarse resolution (input to the RGB-guided upsampler).
+    nonisolated static func coarseDepthMeters(from map: MetricDepthMap) -> [Float] {
+        let count = max(map.width * map.height, 1)
+        guard map.width > 0, map.height > 0, map.inverseDepth.count >= map.width * map.height else {
+            return [Float](repeating: 4.0, count: count)
+        }
+        var output = [Float](repeating: 4.0, count: count)
+        for index in 0..<count {
+            let inv = map.inverseDepth[index]
+            guard inv.isFinite, inv > 1e-6 else { continue }
+            let clamped = min(max(inv, 1e-4), 20.0)
+            output[index] = 1.0 / clamped
+        }
+        return output
+    }
+
+    /// Builds a `MetricDepthMap` from row-major metric depth meters.
+    nonisolated static func metricMap(
+        fromDepthMeters depthMeters: [Float],
+        width: Int,
+        height: Int,
+        source: DepthSource,
+        focalLengthPx: Double
+    ) -> MetricDepthMap {
+        let count = max(width * height, 0)
+        var inverse = [Float](repeating: 0, count: count)
+        for index in 0..<min(count, depthMeters.count) {
+            let value = depthMeters[index]
+            guard value.isFinite, value > 0 else { continue }
+            inverse[index] = Float(min(max(1.0 / Double(value), 1e-4), 20.0))
+        }
+        return MetricDepthMap(
+            width: width,
+            height: height,
+            inverseDepth: inverse,
+            focalLengthPx: focalLengthPx.isFinite && focalLengthPx > 0 ? focalLengthPx : 1.0,
+            source: source
+        )
+    }
 
     /// Resamples a `MetricDepthMap` to `width × height` and converts to metric meters.
     nonisolated static func depthMeters(from map: MetricDepthMap, width: Int, height: Int) -> [Float] {
@@ -1721,8 +1856,9 @@ private extension OpticalPipeline {
 
     struct InpaintResult {
         let filled: MTLTexture
-        let orientation: MTLTexture
-        let base: MTLTexture
+        /// Returned only to stage-level debug callers (`returnOrientation: true`); the production
+        /// render path aliases this transient immediately after tracing.
+        let orientation: MTLTexture?
     }
 
     struct OcclusionPartitionResult {
@@ -1914,6 +2050,10 @@ private extension OpticalPipeline {
         var covs: [MTLTexture] = [coverage]
         var widths: [Int] = [colorSource.width]
         var heights: [Int] = [colorSource.height]
+        // Textures allocated inside this call (all heap-backed when `arena != nil`); every one
+        // except the returned `coarse` output is aliased immediately after the GPU completes so
+        // successive pull-push passes at export resolution reuse the same heap storage.
+        var createdTextures: [MTLTexture] = []
         let pullBuffer = try makeCommandBuffer()
 
         while colors.count < max(maxLevels, 1) {
@@ -1951,6 +2091,8 @@ private extension OpticalPipeline {
                 encoder.setTexture(nextColor, index: 2)
                 encoder.setTexture(nextCov, index: 3)
             }
+            createdTextures.append(nextColor)
+            createdTextures.append(nextCov)
             colors.append(nextColor)
             covs.append(nextCov)
             widths.append(nextW)
@@ -1966,6 +2108,7 @@ private extension OpticalPipeline {
             transient: &transient,
             shared: shared
         )
+        createdTextures.append(topFilled)
         let fillUniforms = InpaintUniforms.make(
             width: widths[topIndex],
             height: heights[topIndex],
@@ -1994,6 +2137,7 @@ private extension OpticalPipeline {
                     shared: shared,
                     persistent: outputPersistent && isFinal
                 )
+                createdTextures.append(dst)
                 let uniforms = InpaintUniforms.make(
                     width: w,
                     height: h,
@@ -2015,6 +2159,10 @@ private extension OpticalPipeline {
             }
         }
         try await commitAndWait(pullBuffer)
+        if let arena {
+            let coarseID = ObjectIdentifier(coarse as AnyObject)
+            arena.makeAliasable(createdTextures.filter { ObjectIdentifier($0 as AnyObject) != coarseID })
+        }
         return coarse
     }
 
@@ -2025,7 +2173,8 @@ private extension OpticalPipeline {
         transient: inout [MTLTexture],
         shared: Bool,
         buffers: OpticalBufferCache,
-        persistentOutput: Bool
+        persistentOutput: Bool,
+        returnOrientation: Bool = false
     ) async throws -> InpaintResult {
         let w = rgbSource.width
         let h = rgbSource.height
@@ -2050,13 +2199,15 @@ private extension OpticalPipeline {
             buffers: buffers
         )
 
-        // Structure tensor pipeline: luma → range → blur (1.6) → raw tensor → blur (2.2)
+        // Structure tensor pipeline: luma → range → blur (1.6) → raw tensor → blur (2.2).
+        // Half-float (`rgba16Float`) tensor textures halve the Stage 10–11 heap footprint at the
+        // 6000 px / 24 MP export cap while preserving tensor orientation/coherence precision.
         let luma = try makeWorkingTexture(width: w, height: h, pixelFormat: .r32Float, arena: arena, transient: &transient, shared: shared)
         let lumaScratch = try makeWorkingTexture(width: w, height: h, pixelFormat: .r32Float, arena: arena, transient: &transient, shared: shared)
         let lumaSmooth = try makeWorkingTexture(width: w, height: h, pixelFormat: .r32Float, arena: arena, transient: &transient, shared: shared)
-        let rawTensor = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
-        let tensorScratch = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
-        let tensorBlurred = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
+        let rawTensor = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
+        let tensorScratch = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
+        let tensorBlurred = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
         let pixelCount = w * h
         let groupCount = max((pixelCount + 255) / 256, 1)
         let partials = try buffers.make(length: groupCount * MemoryLayout<SIMD2<Float>>.stride)
@@ -2112,6 +2263,11 @@ private extension OpticalPipeline {
             buffers: buffers
         )
         try await commitAndWait(tensorBuffer)
+        if let arena {
+            // baseFull, luma chain and tensor scratch are dead after this commit; free their heap
+            // slices before the tensor pull-push allocates its pyramid.
+            arena.makeAliasable([baseFull, luma, lumaScratch, lumaSmooth, tensorScratch])
+        }
 
         let tensorPullPush = try await runPullPush(
             colorSource: rawTensor,
@@ -2124,11 +2280,11 @@ private extension OpticalPipeline {
             stepPx: 0.8,
             buffers: buffers
         )
+        if let arena {
+            arena.makeAliasable([rawTensor])
+        }
 
-        let tensorFilled = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
-        let tensorScratch2 = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
-        let tensorSmooth = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
-        let orientation = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba32Float, arena: arena, transient: &transient, shared: shared)
+        let tensorFilled = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
         let traceUniforms = InpaintUniforms.make(
             width: w,
             height: h,
@@ -2140,13 +2296,24 @@ private extension OpticalPipeline {
             integrationSigma: 2.2,
             maxTraceSteps: 64
         )
-        let orientationBuffer = try makeCommandBuffer()
-        try encode2D(orientationBuffer, kernel: OpticalKernelName.inpaintTensorCombine, width: w, height: h) { encoder in
+        // Combine blurred + pulled tensor first, then release both inputs before allocating the
+        // orientation blur pair (keeps the 24 MP Stage 10–11 heap peak below Jetsam limits).
+        let combineBuffer = try makeCommandBuffer()
+        try encode2D(combineBuffer, kernel: OpticalKernelName.inpaintTensorCombine, width: w, height: h) { encoder in
             encoder.setTexture(tensorBlurred, index: 0)
             encoder.setTexture(tensorPullPush, index: 1)
             bindUniform(tensorUniforms, to: encoder, index: 0)
             encoder.setTexture(tensorFilled, index: 2)
         }
+        try await commitAndWait(combineBuffer)
+        if let arena {
+            arena.makeAliasable([tensorBlurred, tensorPullPush])
+        }
+
+        let tensorScratch2 = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
+        let tensorSmooth = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
+        let orientation = try makeWorkingTexture(width: w, height: h, pixelFormat: .rgba16Float, arena: arena, transient: &transient, shared: shared)
+        let orientationBuffer = try makeCommandBuffer()
         try encodeSymmetricGaussian(
             orientationBuffer,
             horizontalKernel: OpticalKernelName.inpaintGaussianH,
@@ -2163,6 +2330,9 @@ private extension OpticalPipeline {
             encoder.setTexture(orientation, index: 1)
         }
         try await commitAndWait(orientationBuffer)
+        if let arena {
+            arena.makeAliasable([tensorFilled, tensorScratch2, tensorSmooth])
+        }
 
         // Anisotropic Push pass: steer Push taps along the dominant edge tangent
         // (cos phi, sin phi) weighted by coherence using the solved tangent field.
@@ -2177,6 +2347,9 @@ private extension OpticalPipeline {
             stepPx: 2.0,
             buffers: buffers
         )
+        if let arena {
+            arena.makeAliasable([coverage])
+        }
         let filled = try makeWorkingTexture(
             width: w,
             height: h,
@@ -2196,7 +2369,17 @@ private extension OpticalPipeline {
             encoder.setTexture(filled, index: 4)
         }
         try await commitAndWait(traceBuffer)
-        return InpaintResult(filled: filled, orientation: orientation, base: baseSteered)
+        if let arena {
+            var aliasable = [baseSteered, holeMask]
+            if !returnOrientation {
+                aliasable.append(orientation)
+            }
+            arena.makeAliasable(aliasable)
+        }
+        return InpaintResult(
+            filled: filled,
+            orientation: returnOrientation ? Optional(orientation) : nil
+        )
     }
 
     // MARK: Stages 12 & 18 — specular extraction / removal
@@ -3740,10 +3923,11 @@ extension OpticalPipeline {
                 transient: &transient,
                 shared: true,
                 buffers: buffers,
-                persistentOutput: false
+                persistentOutput: false,
+                returnOrientation: true
             )
             let filled = Self.readSharedRGBA(result.filled) ?? []
-            let orientation = Self.readSharedRGBA(result.orientation) ?? []
+            let orientation = result.orientation.flatMap { Self.readSharedRGBA($0) } ?? []
             return (Self.rgbFromRGBA(filled), orientation)
         }
         let coverage = try await runCoverageFromHoleMask(

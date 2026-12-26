@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Floating refractive-glass Darkroom top controls: Close (`×`), session title capsule, Compare
-/// Split toggle, Depth Pro 2 model chip (amber dot until installed), and the amber Export CTA.
-/// Every control is at least 44 × 44 pt and floats directly over the large photo canvas.
+/// Split toggle, Depth Map View toggle, Depth Pro 2 model chip (amber dot until installed), and
+/// the amber Export CTA. Every control is at least 44 × 44 pt and floats directly over the large
+/// photo canvas.
 ///
 /// Stage 9A.2: the top-left session capsule carries concise, non-truncating two-line telemetry
 /// (Line 1 `Q 28 · f/1.7`, Line 2 `500T 3513 · Full` / `Optical` / `Film`) so it never clips to
@@ -11,13 +12,14 @@ struct DarkroomTopBar: View {
     let darkroom: DarkroomState
     let onClose: () -> Void
     let onCompare: () -> Void
+    let onDepthMap: () -> Void
     let onModelStatus: () -> Void
     let onExport: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: .center, spacing: 4) {
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.body.weight(.bold))
@@ -45,6 +47,21 @@ struct DarkroomTopBar: View {
             .opacity(darkroom.hasActiveSession ? 1 : 0.45)
             .accessibilityLabel("Compare before and after")
             .accessibilityValue(darkroom.isCompareEnabled ? "On" : "Off")
+
+            Button(action: onDepthMap) {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(darkroom.isDepthMapViewEnabled ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+                    .frame(width: 44, height: 44)
+                    .cineGlassPill(isActive: darkroom.isDepthMapViewEnabled, tone: .floating)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(!darkroom.hasActiveSession)
+            .opacity(darkroom.hasActiveSession ? 1 : 0.45)
+            .accessibilityLabel("Depth map view")
+            .accessibilityValue(darkroom.isDepthMapViewEnabled ? "On" : "Off")
+            .accessibilityHint("Shows the refined metric depth map with the active focus plane band")
 
             Button(action: onModelStatus) {
                 ZStack(alignment: .topTrailing) {
@@ -78,25 +95,56 @@ struct DarkroomTopBar: View {
 
     private var titleChip: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(titleText)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.opticalWhite)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
+            ViewThatFits(in: .horizontal) {
+                titleLine(titleText)
+                titleLine(compactTitleText)
+            }
             if !dynamicTypeSize.isAccessibilitySize {
-                Text(subtitleText)
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                ViewThatFits(in: .horizontal) {
+                    subtitleLine(subtitleText)
+                    subtitleLine("\(compactStockLabel) · \(compactPipelineMode)")
+                    subtitleLine(compactPipelineMode)
+                }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .cineGlassPill(tone: .floating)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Darkroom session")
         .accessibilityValue("\(titleText). \(subtitleText)")
+    }
+
+    private func titleLine(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ThemeTokens.opticalWhite)
+            .lineLimit(1)
+            .minimumScaleFactor(0.72)
+    }
+
+    private func subtitleLine(_ text: String) -> some View {
+        Text(text)
+            .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+            .foregroundStyle(ThemeTokens.tungstenAmber)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+    }
+
+    /// Fallback title when the full lens + aperture line cannot fit on narrow screens.
+    private var compactTitleText: String {
+        if darkroom.hasActiveSession, let lens = darkroom.selectedLens {
+            return lens.dialName
+        }
+        return "Darkroom"
+    }
+
+    /// Short stock code (`500T` / `Portra` / ...) for narrow top bars.
+    private var compactStockLabel: String {
+        guard let badge = darkroom.selectedFilmStock?.shortBadge, !badge.isEmpty else {
+            return "Film"
+        }
+        return String(badge.split(separator: " ").first ?? Substring(badge))
     }
 
     /// Line 1: lens • virtual aperture (e.g. `Q 28 · f/1.7`).
@@ -146,7 +194,7 @@ struct DarkroomTopBar: View {
                 }
             }
             .foregroundStyle(enabled ? ThemeTokens.obsidian : ThemeTokens.opticalWhite.opacity(0.62))
-            .padding(.horizontal, hidesLabel ? 12 : 14)
+            .padding(.horizontal, hidesLabel ? 12 : 10)
             .frame(minWidth: 44, minHeight: 44)
             .background {
                 if enabled {

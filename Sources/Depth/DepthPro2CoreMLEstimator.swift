@@ -19,17 +19,18 @@ private enum DepthInputLayout {
     case hw
 }
 
-/// CoreML Depth Pro 2 (`apple/DepthPro2-coreml`, S / B / L `*_w4.mlpackage`) estimator implementing
-/// Optical Stages 1–5 and aligned with Apple's official runtime contract plus Stage 9A.1 stability
-/// hardening:
+/// CoreML Depth Pro 2 (`apple/DepthPro2-coreml`, S / B / L / H+ `*_w4.mlpackage` + one shared
+/// `depthpro2-fov_512x896` head) estimator implementing Optical Stages 1–5 and aligned with
+/// Apple's official runtime contract plus stability hardening:
 ///
 /// * **`.cpuAndGPU` backend.** Every model loads with `MLModelConfiguration.computeUnits =
 ///   .cpuAndGPU` and `allowLowPrecisionAccumulationOnGPU = true`. `.all` stalls ANE compilation on
 ///   stateful `w4` transformer graphs on physical iPhones, so it is never requested.
-/// * **Memory-safe iOS resolutions.** `DepthPro2TierPolicy` defaults S / B to `res_640x360` for
-///   Interactive Preview and `res_854x480` single-pass for Full Export; L is strictly capped to
-///   `res_640x360` single-pass and never auto-selects `res_1280x720` (Apple: ~5 GB S / ~18 GB L)
-///   or multi-tile passes on iOS.
+/// * **Memory-safe iOS resolution defaults.** Auto mode keeps S / B on `res_640x360` Interactive
+///   Preview / `res_854x480` Full Export and L / H+ on `res_640x360` single-pass. The five
+///   explicit resolution presets (`res_640x360` … `res_1280x720`) are selectable on every tier
+///   and step down when their estimated resident footprint exceeds 55 % of device RAM (or under
+///   `MemoryBudgetMonitor` pressure); multi-tile passes are never auto-selected on iOS.
 /// * **Dedicated blocking-CoreML worker queue.** Every synchronous `MLModel(contentsOf:...)`,
 ///   `model.makeState()` and `model.prediction(from:using:)` call runs on
 ///   `com.cineglass.depthpro2.worker` (`DepthPro2WorkerQueue`) bridged via checked continuations,
@@ -90,6 +91,11 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     }
 
     private var loaded: LoadedDepthModel?
+    /// Shared `depthpro2-fov` CoreML head, loaded once from `depthpro2-fov_512x896.mlmodelc`
+    /// and reused across every tier (`S` / `B` / `L` / `H+`) until `unloadModel()`.
+    private var loadedFOVModel: MLModel?
+    private var loadedFOVModelURL: URL?
+    private var isFOVModelLoading = false
     private let fallback: NativeDepthFallback
     /// Explicit compiled model URL override (tests / custom installs). `nil` = auto-resolve the
     /// active Depth Pro 2 tier from `Application Support/Models/DepthPro2/`.
@@ -214,11 +220,13 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         unloadGeneration += 1
         autoreleasepool {
             loaded = nil
+            loadedFOVModel = nil
         }
         loadedModelURL = nil
         loadedFunction = nil
         loadedTier = nil
         loadedLoadMs = nil
+        loadedFOVModelURL = nil
         runtime.loadState = .unloaded
         runtime.residentMemoryEstimateMB = nil
         publishRuntime()
@@ -377,6 +385,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
         let generation = unloadGeneration
         runtime.loadState = .loading(tier: target.tier, function: desiredFunction)
+        // A new tier/resolution load must never pair the new function with a previous run's ms.
+        runtime.lastInferenceMs = nil
         runtime.residentMemoryEstimateMB = nil
         publishRuntime()
 
@@ -410,6 +420,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let actualFunction = loadedModel.function
             runtime.loadState = .loaded(tier: target.tier, function: actualFunction, loadMs: elapsed)
             runtime.lastLoadMs = elapsed
+            runtime.lastTier = target.tier
+            runtime.lastFunction = actualFunction
             runtime.residentMemoryEstimateMB = DepthPro2TierPolicy.residentMemoryEstimateMB(
                 tier: target.tier,
                 function: actualFunction
@@ -607,8 +619,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             memoryTier: memoryTier,
             preference: resolvedPreference()
         )
-        let equivalentFocalMM = Self.resolvedEquivalentFocalLengthMM(
-            exifFocalLength35mm: input.exifFocalLength35mm,
+        let equivalentFocalMM = await resolveEquivalentFocalLengthMM(
+            input: input,
             model: loadedModel.model
         )
         let modelWidth = loadedModel.inputWidth
@@ -878,6 +890,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         runtime.lastLoadMs = loadMs
         runtime.lastInferenceMs = inferenceMs
         runtime.lastDepthSource = map.source
+        runtime.lastTier = tier
+        runtime.lastFunction = function
         runtime.lastOutputResolution = "\(map.width)×\(map.height)"
         runtime.residentMemoryEstimateMB = DepthPro2TierPolicy.residentMemoryEstimateMB(
             tier: tier,
@@ -1069,6 +1083,242 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             }
         }
         return 50.0
+    }
+
+    /// Pure conversion from the shared `depthpro2-fov_512x896` head output (horizontal and
+    /// vertical FOV in degrees of the 16:9 crop) to a 35mm-equivalent focal length.
+    ///
+    /// Apple's `FieldOfView.focalPixels` uses the vertical FOV over the 16:9 crop height
+    /// `min(H, W · 9/16)` (`504 px` for the 896×512 package); a 36 mm full-frame width spans the
+    /// 896 px package width, so `f_eq = focalPx · 36 / W`. Horizontal FOV is a backup when the
+    /// vertical component is invalid.
+    nonisolated static func equivalentFocalLengthMM(
+        horizontalFOVDegrees: Double,
+        verticalFOVDegrees: Double,
+        modelWidth: Int = DepthPro2FOVModel.shared.inputWidth,
+        modelHeight: Int = DepthPro2FOVModel.shared.inputHeight
+    ) -> Double? {
+        let width = Double(max(modelWidth, 1))
+        let height = Double(max(modelHeight, 1))
+        let vertical = verticalFOVDegrees
+        if vertical.isFinite, vertical > 1.0, vertical < 179.0 {
+            let cropHeight = min(height, width * 9.0 / 16.0)
+            let radians = vertical * Double.pi / 360.0
+            let focalPx = 0.5 * cropHeight / tan(radians)
+            let focalMM = focalPx * 36.0 / width
+            if focalMM.isFinite, focalMM > 0 {
+                return focalMM
+            }
+        }
+        let horizontal = horizontalFOVDegrees
+        if horizontal.isFinite, horizontal > 1.0, horizontal < 179.0 {
+            let radians = horizontal * Double.pi / 360.0
+            let focalMM = 0.5 * width / tan(radians) * 36.0 / width
+            if focalMM.isFinite, focalMM > 0 {
+                return focalMM
+            }
+        }
+        return nil
+    }
+
+    /// EXIF focal → shared FOV head when EXIF is missing → model metadata FOV → 50 mm default.
+    private func resolveEquivalentFocalLengthMM(
+        input: DepthEstimationInput,
+        model: MLModel
+    ) async -> Double {
+        if let exif = input.exifFocalLength35mm, exif.isFinite, exif > 0 {
+            return exif
+        }
+        if let fovFocal = await equivalentFocalLengthFromFOVHead(input: input),
+           fovFocal.isFinite, fovFocal > 0 {
+            return min(max(fovFocal, 13.0), 200.0)
+        }
+        return Self.resolvedEquivalentFocalLengthMM(exifFocalLength35mm: nil, model: model)
+    }
+
+    /// Apple `FieldOfView` centered 16:9 crop in source pixels: `crop = min(frame, (h·16/9, w·9/16))`
+    /// centered inside the frame, then resized into the 896×512 FOV package input.
+    nonisolated static func fovCropRect(width: Int, height: Int) -> DepthModelCrop {
+        let w = max(width, 1)
+        let h = max(height, 1)
+        let cropWidth = max(min(w, h * 16 / 9), 1)
+        let cropHeight = max(min(h, w * 9 / 16), 1)
+        let x0 = max((w - cropWidth) / 2, 0)
+        let y0 = max((h - cropHeight) / 2, 0)
+        return DepthModelCrop(x0: x0, y0: y0, x1: x0 + cropWidth, y1: y0 + cropHeight)
+    }
+
+    /// Exact sRGB OETF used to approximate the display-encoded frame Apple's `FieldOfView`
+    /// package receives from `CVPixelBuffer` BGRA/YUV camera frames.
+    nonisolated static func srgbEncodeLinear(_ value: Float) -> Float {
+        let v = value.isFinite ? min(max(value, 0), 1) : 0
+        if v <= 0.0031308 { return 12.92 * v }
+        return 1.055 * pow(v, 1.0 / 2.4) - 0.055
+    }
+
+    nonisolated static func fovDisplayEncodedRGB(
+        _ sourceRGB: [Float],
+        width: Int,
+        height: Int
+    ) -> [Float] {
+        let count = max(width * height * 3, 0)
+        var output = [Float](repeating: 0, count: count)
+        let limit = min(count, sourceRGB.count)
+        for index in 0..<limit {
+            output[index] = srgbEncodeLinear(sourceRGB[index])
+        }
+        return output
+    }
+
+    /// Runs the single shared `depthpro2-fov_512x896` head (when installed) on Apple's centered
+    /// 16:9 crop of the display-encoded (sRGB) still frame, reusing one loaded `MLModel` across
+    /// every depth tier. Stills have one frame, so this uses a single prediction rather than
+    /// Apple's 16-frame temporal median for live video. Returns `nil` when the head is not
+    /// installed or prediction fails (caller falls back to metadata / 50 mm).
+    private func equivalentFocalLengthFromFOVHead(input: DepthEstimationInput) async -> Double? {
+        let compiledURL = ModelDownloader.compiledFOVModelURL(in: modelsRootDirectory)
+        guard FileManager.default.fileExists(atPath: compiledURL.path),
+              input.width > 0, input.height > 0,
+              let sourceRGB = input.rgbLinear,
+              sourceRGB.count >= input.width * input.height * 3 else {
+            return nil
+        }
+        let fov = DepthPro2FOVModel.shared
+        let crop = Self.fovCropRect(width: input.width, height: input.height)
+        let displayRGB = Self.fovDisplayEncodedRGB(sourceRGB, width: input.width, height: input.height)
+        let half = Self.modelInputHalf(
+            displayRGB,
+            width: input.width,
+            height: input.height,
+            crop: crop,
+            modelWidth: fov.inputWidth,
+            modelHeight: fov.inputHeight
+        )
+        do {
+            let fovModel = try await loadFOVModelIfNeeded(at: compiledURL)
+            let modelBox = QueueConfinedBox(fovModel)
+            let inputBox = QueueConfinedBox(half)
+            let degrees = try await DepthInferenceWatchdog.run(
+                timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds
+            ) { [worker] in
+                try await worker.run {
+                    try autoreleasepool {
+                        try Self.predictFOV(
+                            model: modelBox.value,
+                            inputRGBHalf: inputBox.value,
+                            inputWidth: fov.inputWidth,
+                            inputHeight: fov.inputHeight
+                        )
+                    }
+                }
+            }
+            return Self.equivalentFocalLengthMM(
+                horizontalFOVDegrees: degrees.horizontal,
+                verticalFOVDegrees: degrees.vertical,
+                modelWidth: fov.inputWidth,
+                modelHeight: fov.inputHeight
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Lazily loads (and caches) the shared FOV head model on the blocking CoreML worker queue.
+    private func loadFOVModelIfNeeded(at url: URL) async throws -> MLModel {
+        if let loadedFOVModel, loadedFOVModelURL == url {
+            return loadedFOVModel
+        }
+        // Actor reentrancy guard: a concurrent EXIF-less request falls back to metadata instead
+        // of duplicating a second 91 MB FOV model load while the first is compiling.
+        guard !isFOVModelLoading else {
+            throw CancellationError()
+        }
+        isFOVModelLoading = true
+        defer { isFOVModelLoading = false }
+        let generation = unloadGeneration
+        let boxed = try await DepthInferenceWatchdog.run(
+            timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds
+        ) { [worker] in
+            try await worker.run {
+                try autoreleasepool {
+                    let configuration = Self.makeConfiguration(functionName: nil)
+                    return QueueConfinedBox(try MLModel(contentsOf: url, configuration: configuration))
+                }
+            }
+        }
+        guard generation == unloadGeneration else {
+            // Unloaded (backgrounded / memory warning) while the FOV head compiled: discard it.
+            throw CancellationError()
+        }
+        loadedFOVModel = boxed.value
+        loadedFOVModelURL = url
+        return boxed.value
+    }
+
+    /// Runs one `depthpro2-fov_512x896` prediction (`frame` float16 NCHW in `[0, 1]` → `fov` (1,2)
+    /// horizontal/vertical degrees) on the blocking CoreML worker queue.
+    private nonisolated static func predictFOV(
+        model: MLModel,
+        inputRGBHalf: [Float16],
+        inputWidth: Int,
+        inputHeight: Int
+    ) throws -> (horizontal: Double, vertical: Double) {
+        let description = model.modelDescription
+        let inputName: String
+        let inputDescription: MLFeatureDescription
+        if let frame = description.inputDescriptionsByName["frame"] {
+            inputName = "frame"
+            inputDescription = frame
+        } else if let firstInput = description.inputDescriptionsByName.first {
+            inputName = firstInput.key
+            inputDescription = firstInput.value
+        } else {
+            throw DepthEstimationError.inferenceFailed("FOV model has no input feature.")
+        }
+        guard let arrayConstraint = inputDescription.multiArrayConstraint else {
+            throw DepthEstimationError.inferenceFailed("FOV model input is not a multi-array.")
+        }
+        let shape = arrayConstraint.shape.map { $0.intValue }
+        guard !shape.isEmpty else {
+            throw DepthEstimationError.inferenceFailed("FOV model input has empty shape.")
+        }
+        let dataType: MLMultiArrayDataType = arrayConstraint.dataType == .float16 ? .float16 : .float32
+        let array = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: dataType)
+        try Self.fillMultiArray(
+            array,
+            shape: shape,
+            inputRGBHalf: inputRGBHalf,
+            inputWidth: inputWidth,
+            inputHeight: inputHeight
+        )
+        let provider = try MLDictionaryFeatureProvider(
+            dictionary: [inputName: MLFeatureValue(multiArray: array)]
+        )
+        let prediction: MLFeatureProvider
+        do {
+            prediction = try model.prediction(from: provider)
+        } catch {
+            throw DepthEstimationError.inferenceFailed(error.localizedDescription)
+        }
+        let outputName: String
+        if description.outputDescriptionsByName["fov"] != nil {
+            outputName = "fov"
+        } else if let firstOutput = description.outputDescriptionsByName.first {
+            outputName = firstOutput.key
+        } else {
+            throw DepthEstimationError.inferenceFailed("FOV model has no output feature.")
+        }
+        guard let feature = prediction.featureValue(for: outputName),
+              let values = feature.multiArrayValue,
+              values.count >= 2 else {
+            throw DepthEstimationError.inferenceFailed("FOV model omitted its field-of-view output.")
+        }
+        let horizontal = values[0].doubleValue
+        let vertical = values[1].doubleValue
+        guard horizontal.isFinite, vertical.isFinite else {
+            throw DepthEstimationError.inferenceFailed("FOV model returned non-finite degrees.")
+        }
+        return (horizontal, vertical)
     }
 
     // MARK: - Model input preparation (Apple aspect-fill + float16 NCHW)

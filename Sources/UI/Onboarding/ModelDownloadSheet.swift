@@ -2,12 +2,16 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Stage 8 Model Installer sheet for Apple's `apple/DepthPro2-coreml` package
-/// (`depthpro2-s_w4.mlpackage`, 51 MB, research license `apple-amlr`).
+/// Stage 9B-Fix-2 Model Installer sheet for Apple's `apple/DepthPro2-coreml` packages
+/// (`S` / `B` / `L` / `H+` depth tiers + one shared `depthpro2-fov_512x896` head, research
+/// license `apple-amlr`).
 ///
 /// Obsidian canvas + floating refractive Liquid Glass cards:
-/// * **Primary 1-tap CTA** — “Download Depth Pro 2 (51 MB · Apple CoreML)” installs straight from
-///   the public Hugging Face Hub tree listing (no archive mirror, zero HTTP 404s).
+/// * **Primary 1-tap CTA** — installs the selected capacity tier straight from the public Hugging
+///   Face Hub tree listing (no archive mirror, zero HTTP 404s).
+/// * **Shared FOV head card** — one 91 MB `depthpro2-fov` install reused by every tier.
+/// * **Depth Resolution picker** — `Auto (Safe)` plus five explicit presets, 640×360 up to
+///   1280×720.
 /// * **Secondary glass options** tucked underneath — Import from Files (`.zip` / `.mlpackage` /
 ///   `.mlmodelc`) and an expandable Custom Mirror URL + optional SHA-256.
 /// * Live `ModelAssetState` status card with amber byte progress, error banners, storage removal,
@@ -52,7 +56,10 @@ struct ModelDownloadSheet: View {
                     }
                     DepthRuntimeCard(installer: installer)
                     tierSelectorCard
-                    statusCard
+                    VStack(alignment: .leading, spacing: 14) {
+                        sharedFOVCard
+                        statusCard
+                    }
                     messageBanners
                     primaryDownloadButton
                     secondaryOptionsCard
@@ -101,11 +108,11 @@ struct ModelDownloadSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes every installed Depth Pro 2 package (S / B / L) and frees their storage. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
+            Text("Removes every installed Depth Pro 2 package (S / B / L / H+) plus the shared FOV head and frees their storage. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
         }
     }
 
-    // MARK: - Package tier selector (S / B / L)
+    // MARK: - Package tier selector (S / B / L / H+)
 
     private var tierSelectorCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -119,7 +126,10 @@ struct ModelDownloadSheet: View {
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                     .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.88))
             }
-            HStack(spacing: 8) {
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                spacing: 8
+            ) {
                 ForEach(DepthPro2ModelTier.allCases) { tier in
                     tierButton(tier)
                 }
@@ -156,12 +166,75 @@ struct ModelDownloadSheet: View {
         .cineGlassCard(cornerRadius: 24, tone: .canvas)
     }
 
-    // MARK: - Depth Resolution picker (persisted alongside the active tier)
+    // MARK: - Shared FOV head (one package reused by every tier)
+
+    private var sharedFOVCard: some View {
+        let fov = DepthPro2FOVModel.shared
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("SHARED FOV HEAD")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Image(systemName: installer.isFOVModelInstalled ? "checkmark.circle.fill" : "circle.dashed")
+                        .font(.caption2.weight(.bold))
+                        .accessibilityHidden(true)
+                    Text(installer.isFOVModelInstalled ? "INSTALLED" : "OPTIONAL")
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(installer.isFOVModelInstalled ? ThemeTokens.success : ThemeTokens.opticalWhite.opacity(0.82))
+            }
+            Text(fov.summary)
+                .font(.caption2)
+                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                Task { await installer.downloadFOVFromHuggingFace() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "viewfinder")
+                        .font(.footnote.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text(installer.fovDownloadButtonTitle)
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.68)
+                }
+                .foregroundStyle(installer.isBusy ? ThemeTokens.opticalWhite.opacity(0.55) : ThemeTokens.tungstenAmber)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(
+                    Capsule().fill(ThemeTokens.tungstenAmber.opacity(installer.isBusy ? 0.05 : 0.14))
+                )
+                .overlay {
+                    Capsule().strokeBorder(
+                        ThemeTokens.tungstenAmber.opacity(installer.isBusy ? 0.24 : 0.72),
+                        lineWidth: 1
+                    )
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(installer.isBusy)
+            .accessibilityLabel(installer.isFOVModelInstalled
+                ? "Reinstall shared Depth Pro 2 field of view head"
+                : "Download shared Depth Pro 2 field of view head")
+            .accessibilityValue(installer.isFOVModelInstalled ? "Installed" : "Not installed")
+            .accessibilityHint("Installs one 91 megabyte depthpro2 fov package reused by S, B, L and H+ tiers.")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cineGlassCard(cornerRadius: 24, tone: .canvas, isActive: installer.isFOVModelInstalled)
+    }
+
+    // MARK: - Depth Resolution picker (Auto + 5 presets, persisted alongside the active tier)
 
     private var resolutionPicker: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("DEPTH RESOLUTION")
+                Text("DEPTH RESOLUTION · 5 PRESETS")
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                     .foregroundStyle(ThemeTokens.tungstenAmber)
                     .accessibilityAddTraits(.isHeader)
@@ -172,15 +245,16 @@ struct ModelDownloadSheet: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.62)
             }
+            resolutionButton(.auto)
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
                 spacing: 8
             ) {
-                ForEach(DepthPro2ResolutionPreference.allCases) { preference in
+                ForEach(DepthPro2ResolutionPreference.presets) { preference in
                     resolutionButton(preference)
                 }
             }
-            Text("Memory-safe iOS defaults: S/B run 640×360 preview and 854×480 single-pass export (~1.5–4 GB). L is capped to 640×360 single-pass. 1280×720 is never auto-selected.")
+            Text("Auto (Safe) keeps S/B at 640×360 preview + 854×480 export and L/H+ at 640×360. The five explicit presets run from 640×360 fast preview to 1280×720 full high-detail; buckets whose estimated resident footprint exceeds 55% of device RAM step down automatically to protect against Jetsam/OOM.")
                 .font(.caption2)
                 .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.76))
                 .fixedSize(horizontal: false, vertical: true)

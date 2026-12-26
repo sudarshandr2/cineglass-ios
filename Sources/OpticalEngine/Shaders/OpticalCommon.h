@@ -165,4 +165,12 @@ struct LensFinishingUniforms {
     float4 extra;      // x=smallWidth, y=smallHeight, z=dstWidth, w=dstHeight
 };
 
+// Pre-Stage 6 — RGB-guided depth upsampler uniforms (64 bytes).
+struct GuidedDepthUniforms {
+    uint4 image;       // x=fullWidth, y=fullHeight, z=coarseWidth, w=coarseHeight
+    uint4 params;      // x=radius(coarse texels), y=flags(bit0 enabled), z=reserved, w=reserved
+    float4 options;    // x=sigmaSpatial(coarse cells), y=sigmaRange(encoded RGB), z=strength, w=reserved
+    float4 extra;      // x=reserved, y=reserved, z=reserved, w=reserved
+};
+
 #endif // OPTICAL_COMMON_H

@@ -107,6 +107,7 @@ actor DarkroomSessionStore {
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
         pipelineMode: PipelineMode = .cinemaFull,
         filmEditSidecar: FilmEditSidecar? = nil,
+        depthTelemetry: DepthSessionTelemetry? = nil,
         targetFocalLengthMm: Double? = nil,
         physicalCameraBaseFocalMm: Double? = nil,
         cropZoomFactor: Double = 1.0,
@@ -179,6 +180,7 @@ actor DarkroomSessionStore {
                 pixelWidth: payload.pixelWidth,
                 pixelHeight: payload.pixelHeight,
                 depthSource: depthMap?.source,
+                depthTelemetry: depthTelemetry,
                 filmEditSidecar: filmEditSidecar,
                 targetFocalLengthMm: resolvedTarget,
                 physicalCameraBaseFocalMm: resolvedBase,
@@ -415,7 +417,8 @@ actor DarkroomSessionStore {
         pipelineMode: PipelineMode,
         previewJPEGData: Data? = nil,
         filmEditSidecar: FilmEditSidecar? = nil,
-        aspectRatio: AspectRatioOption? = nil
+        aspectRatio: AspectRatioOption? = nil,
+        depthTelemetry: DepthSessionTelemetry? = nil
     ) throws -> DarkroomSessionRecord {
         let directory = directory(for: id)
         var record = try loadRecordOrThrow(id: id, in: directory)
@@ -432,6 +435,12 @@ actor DarkroomSessionStore {
         }
         if let filmEditSidecar {
             record.filmEditSidecar = filmEditSidecar
+        }
+        if let depthTelemetry {
+            record.depthTelemetry = depthTelemetry
+            if let source = depthTelemetry.source {
+                record.depthSource = source
+            }
         }
         record.updatedAt = now
         record.lastAccessedAt = now
@@ -469,8 +478,13 @@ actor DarkroomSessionStore {
     }
 
     /// Caches a newly estimated `MetricDepthMap` (first render of an imported photo, or a
-    /// re-estimate after Depth Pro 2 was installed) and records its `DepthSource`.
-    func storeDepthMap(id: UUID, depthMap: MetricDepthMap) throws {
+    /// re-estimate after Depth Pro 2 was installed) and records its `DepthSource` plus exact
+    /// Depth Pro 2 tier / input resolution / inference-ms telemetry.
+    func storeDepthMap(
+        id: UUID,
+        depthMap: MetricDepthMap,
+        telemetry: DepthSessionTelemetry? = nil
+    ) throws {
         let directory = directory(for: id)
         var record = try loadRecordOrThrow(id: id, in: directory)
         do {
@@ -479,6 +493,9 @@ actor DarkroomSessionStore {
                 to: directory.appendingPathComponent(Self.depthFileName)
             )
             record.depthSource = depthMap.source
+            if let telemetry {
+                record.depthTelemetry = telemetry
+            }
             record.updatedAt = Date()
             try writeRecord(record, in: directory)
         } catch let error as DarkroomSessionStoreError {

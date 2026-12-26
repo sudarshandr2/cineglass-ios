@@ -69,7 +69,8 @@ struct DarkroomEditorView: View {
                 DarkroomTopBar(
                     darkroom: darkroom,
                     onClose: { dismiss() },
-                    onCompare: { darkroom.isCompareEnabled.toggle() },
+                    onCompare: { darkroom.toggleCompareMode() },
+                    onDepthMap: { darkroom.toggleDepthMapView() },
                     onModelStatus: { showsModelInstaller = true },
                     onExport: { Task { await darkroom.exportToPhotos() } }
                 )
@@ -148,6 +149,9 @@ struct DarkroomEditorView: View {
             focusDistanceMeters: darkroom.resolvedFocusDistanceMeters,
             isRendering: darkroom.isRendering,
             isEstimatingDepth: darkroom.isEstimatingDepth && darkroom.depthMap == nil,
+            isDepthMapViewEnabled: darkroom.isDepthMapViewEnabled,
+            depthMapImage: darkroom.depthMapPreviewImage,
+            depthMapFocusMeters: darkroom.depthMapFocusPlaneMeters,
             onTapFocus: { point in
                 darkroom.tapToFocus(at: point)
             },

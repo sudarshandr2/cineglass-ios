@@ -78,6 +78,17 @@ final class DarkroomState {
     private(set) var depthSourceLabel = "Preparing…"
     /// Live Depth Pro 2 runtime snapshot (load state, ms, source, memory estimate).
     private(set) var depthRuntime = DepthEngineRuntimeSnapshot.idle
+    /// Persisted Depth Pro 2 tier / input-resolution / inference-ms provenance for this session.
+    private(set) var recordedDepthTelemetry: DepthSessionTelemetry?
+    /// Guided-refined metric depth map from the latest interactive preview render (aligned 1:1
+    /// with the rendered crop). Drives the live Darkroom Depth Map View.
+    private(set) var refinedDepthPreview: MetricDepthMap?
+    /// Colorized Inferno depth map + Tungsten Amber focus-plane band for the Depth Map View.
+    private(set) var depthMapPreviewImage: UIImage?
+    /// Focus plane distance (meters) computed by the latest optical preview when no tap is set.
+    private(set) var renderedFocusDistanceMeters: Double?
+    /// Live Depth Map View toggle in the Darkroom canvas top bar.
+    var isDepthMapViewEnabled = false
     private(set) var fullPixelWidth = 0
     private(set) var fullPixelHeight = 0
 
@@ -345,11 +356,16 @@ final class DarkroomState {
         renderedImage = nil
         depthMap = nil
         depthSourceLabel = "Preparing…"
+        recordedDepthTelemetry = nil
+        refinedDepthPreview = nil
+        depthMapPreviewImage = nil
+        renderedFocusDistanceMeters = nil
         fullPixelWidth = 0
         fullPixelHeight = 0
         previewRenderMilliseconds = nil
         previewErrorMessage = nil
         isCompareEnabled = false
+        isDepthMapViewEnabled = false
         isOpeningSession = false
         isRendering = false
         isEstimatingDepth = false
@@ -391,6 +407,10 @@ final class DarkroomState {
         }
         depthMap = restoredDepth
         depthSourceLabel = restoredDepth.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
+        recordedDepthTelemetry = record.depthTelemetry
+        refinedDepthPreview = nil
+        depthMapPreviewImage = nil
+        renderedFocusDistanceMeters = nil
         renderedImage = loaded.previewJPEGData.flatMap { UIImage(data: $0) }
         previewRenderMilliseconds = nil
         previewSource = nil
@@ -483,7 +503,9 @@ final class DarkroomState {
     func tapToFocus(at point: FocusPointRecord) {
         let clamped = FocusPointRecord(x: point.x, y: point.y)
         focusPoint = clamped
+        renderedFocusDistanceMeters = nil
         refreshFocusDistanceFromDepth()
+        refreshDepthMapPreviewImage()
         haptics.play(.manualTick)
     }
 
@@ -497,6 +519,79 @@ final class DarkroomState {
         focusPoint = nil
         focusDistanceMeters = nil
         resolvedFocusDistanceMeters = nil
+        renderedFocusDistanceMeters = nil
+        refreshDepthMapPreviewImage()
+    }
+
+    // MARK: - Depth Map View
+
+    /// Toggles the live Depth Map View (mutually exclusive with the Before/After compare curtain).
+    func toggleDepthMapView() {
+        isDepthMapViewEnabled.toggle()
+        if isDepthMapViewEnabled {
+            isCompareEnabled = false
+        }
+        refreshDepthMapPreviewImage()
+    }
+
+    /// Toggles the Before/After compare curtain (turns off the Depth Map View).
+    func toggleCompareMode() {
+        isCompareEnabled.toggle()
+        if isCompareEnabled {
+            isDepthMapViewEnabled = false
+            depthMapPreviewImage = nil
+        }
+    }
+
+    /// Effective focus plane distance highlighted in the Depth Map View band. Prefers the focus
+    /// plane actually computed by the latest optical render (CoC median on the guided-refined
+    /// depth map); falls back to the immediate coarse tap sample while that render is in flight.
+    var depthMapFocusPlaneMeters: Double? {
+        if let rendered = renderedFocusDistanceMeters, rendered.isFinite, rendered > 0 {
+            return rendered
+        }
+        if let resolved = resolvedFocusDistanceMeters, resolved.isFinite, resolved > 0 {
+            return resolved
+        }
+        if let focus = focusDistanceMeters, focus.isFinite, focus > 0 {
+            return focus
+        }
+        return nil
+    }
+
+    /// Rebuilds the colorized depth map with the current focus-plane band. Uses the guided-refined
+    /// preview map when available, otherwise a cropped view of the cached coarse map so the view is
+    /// usable immediately after opening a session.
+    func refreshDepthMapPreviewImage() {
+        guard isDepthMapViewEnabled else {
+            depthMapPreviewImage = nil
+            return
+        }
+        let map = refinedDepthPreview ?? fallbackCroppedDepthPreview()
+        guard let map else {
+            depthMapPreviewImage = nil
+            return
+        }
+        depthMapPreviewImage = DepthMapVisualizer.makeImage(
+            from: map,
+            targetLongEdge: DepthMapVisualizer.maximumLongEdge,
+            focusDistanceMeters: depthMapFocusPlaneMeters
+        )
+    }
+
+    private func fallbackCroppedDepthPreview() -> MetricDepthMap? {
+        guard let map = depthMap, map.width > 0, map.height > 0 else { return nil }
+        guard let geometry = activeCropGeometry else { return map }
+        let longEdge = max(geometry.outputWidth, geometry.outputHeight)
+        let scale = min(1.0, Double(DepthMapVisualizer.maximumLongEdge) / Double(max(longEdge, 1)))
+        let width = max(Int((Double(geometry.outputWidth) * scale).rounded()), 1)
+        let height = max(Int((Double(geometry.outputHeight) * scale).rounded()), 1)
+        return AspectCropper.cropDepthMap(
+            map,
+            geometry: geometry,
+            outputWidth: width,
+            outputHeight: height
+        )
     }
 
     /// Binds any of the 23 calibrated film stocks by `FilmStockProfile.id` (stocks 5–23 included).
@@ -742,11 +837,25 @@ final class DarkroomState {
             guard generation == previewGeneration, !Task.isCancelled, activeSessionId == sessionId else {
                 return
             }
+            let telemetry = await currentDepthTelemetry(
+                for: result.depthMap,
+                reusingCachedDepth: depthMap != nil
+            )
+            guard generation == previewGeneration, !Task.isCancelled, activeSessionId == sessionId else {
+                return
+            }
             renderedImage = UIImage(cgImage: result.cgImage)
             imageAspectRatio = CGFloat(result.width) / CGFloat(max(result.height, 1))
             previewRenderMilliseconds = result.totalMilliseconds
             lastRenderedGeneration = generation
-            absorbDepth(result.depthMap, sessionId: sessionId)
+            if let opticalFocus = result.optical?.focusDistanceMeters, opticalFocus.isFinite, opticalFocus > 0 {
+                renderedFocusDistanceMeters = opticalFocus
+            }
+            if let refined = result.refinedDepthMap {
+                refinedDepthPreview = refined
+            }
+            absorbDepth(result.depthMap, sessionId: sessionId, telemetry: telemetry)
+            refreshDepthMapPreviewImage()
             await persistCurrentEdits(previewImage: renderedImage)
         } catch {
             guard generation == previewGeneration else { return }
@@ -755,24 +864,72 @@ final class DarkroomState {
         }
     }
 
+    /// Captures exact Depth Pro 2 tier / input resolution / inference-ms provenance for the map
+    /// produced by the latest render so the Darkroom badge and `session.json` persist it.
+    /// When a previously cached depth map is reused without a new CoreML pass, the session's
+    /// persisted telemetry is preserved instead of being overwritten with an idle snapshot.
+    private func currentDepthTelemetry(
+        for map: MetricDepthMap?,
+        reusingCachedDepth: Bool = false
+    ) async -> DepthSessionTelemetry? {
+        guard let map else { return recordedDepthTelemetry }
+        switch map.source {
+        case .depthPro2Global, .depthPro2Tiled:
+            if reusingCachedDepth, let existing = recordedDepthTelemetry, existing.isDepthPro2 {
+                return existing
+            }
+            let snapshot = await DepthPro2CoreMLEstimator.shared.runtimeSnapshot()
+            return snapshot.recordedTelemetry(source: map.source)
+                ?? DepthSessionTelemetry(
+                    tier: recordedDepthTelemetry?.tier,
+                    inputResolution: recordedDepthTelemetry?.inputResolution,
+                    inferenceMs: recordedDepthTelemetry?.inferenceMs,
+                    source: map.source
+                )
+        case .avDepthData, .heuristicFallback:
+            return DepthSessionTelemetry(
+                tier: nil,
+                inputResolution: nil,
+                inferenceMs: nil,
+                source: map.source
+            )
+        }
+    }
+
     /// Stores a freshly estimated depth map (first render of an imported photo) in memory, samples
     /// the focus distance readout, and caches it on disk for every later edit.
-    private func absorbDepth(_ map: MetricDepthMap?, sessionId: UUID) {
+    private func absorbDepth(
+        _ map: MetricDepthMap?,
+        sessionId: UUID,
+        telemetry: DepthSessionTelemetry? = nil
+    ) {
         isEstimatingDepth = false
         guard let map else {
             depthSourceLabel = depthMap.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
             return
         }
         depthSourceLabel = Self.depthSourceLabel(for: map.source)
+        let previousTelemetry = recordedDepthTelemetry
+        if let telemetry {
+            recordedDepthTelemetry = telemetry
+        }
+        let telemetryChanged = telemetry != nil && telemetry != previousTelemetry
         let needsCache = depthMap == nil
             || depthMap?.source != map.source
             || depthMap?.width != map.width
             || depthMap?.height != map.height
-        guard needsCache else { return }
-        depthMap = map
-        refreshFocusDistanceFromDepth()
+        guard needsCache || telemetryChanged else { return }
+        if needsCache {
+            depthMap = map
+            refreshFocusDistanceFromDepth()
+        }
+        let telemetryToPersist = recordedDepthTelemetry
         Task { [weak self] in
-            try? await self?.sessionStore.storeDepthMap(id: sessionId, depthMap: map)
+            try? await self?.sessionStore.storeDepthMap(
+                id: sessionId,
+                depthMap: map,
+                telemetry: telemetryToPersist
+            )
         }
     }
 
@@ -791,7 +948,8 @@ final class DarkroomState {
                 labTimingOverrides: effectiveLabSettings.toOverrides(),
                 pipelineMode: pipelineMode,
                 previewJPEGData: previewData,
-                aspectRatio: selectedAspectRatio
+                aspectRatio: selectedAspectRatio,
+                depthTelemetry: recordedDepthTelemetry
             )
             guard sessionId == activeSessionId else { return }
             activeRecord = updated
@@ -895,8 +1053,21 @@ final class DarkroomState {
             if let map = result.depthMap, depthMap == nil {
                 depthMap = map
                 depthSourceLabel = Self.depthSourceLabel(for: map.source)
+                if let telemetry = await currentDepthTelemetry(for: map) {
+                    recordedDepthTelemetry = telemetry
+                }
                 refreshFocusDistanceFromDepth()
-                try? await sessionStore.storeDepthMap(id: sessionId, depthMap: map)
+                refreshDepthMapPreviewImage()
+                try? await sessionStore.storeDepthMap(
+                    id: sessionId,
+                    depthMap: map,
+                    telemetry: recordedDepthTelemetry
+                )
+                // A freshly estimated export depth map is now cached; drop CoreML RAM before
+                // encoding / saving the 24 MP master.
+                let estimator = DepthPro2CoreMLEstimator.shared
+                await estimator.unloadModel()
+                depthRuntime = await estimator.runtimeSnapshot()
             }
             ActionBreadcrumb.write("export:encode")
             let printerLights = result.filmRender?.timing.printerLightsRGB
@@ -1161,19 +1332,19 @@ final class DarkroomState {
 
     // MARK: - Static formatting helpers
 
-    /// Live, actionable depth-engine chip copy for the Darkroom canvas:
-    /// `"Depth Pro 2 · Running…"` → `"Depth Pro 2 S · 410 ms"` or `"AVDepthData"` / `"Fallback"`.
+    /// Live, actionable depth-engine chip copy for the Darkroom canvas. Always reflects the exact
+    /// active Depth Pro 2 tier, input resolution and inference ms:
+    /// `"Depth Pro 2 B · 1138×640 · 412 ms"` / `"Depth Pro 2 H+ · 1280×720 · 910 ms"` or
+    /// `"AVDepthData"` / `"Fallback"`.
     var liveDepthStatusText: String {
         switch depthRuntime.loadState {
-        case .loading(let tier, _):
+        case .loading(let tier, _), .inferring(let tier, _, _):
             return "Depth Pro 2 \(tier.shortName) · Running…"
-        case .inferring(let tier, _, _):
-            return "Depth Pro 2 \(tier.shortName) · Running…"
-        case .loaded(let tier, _, _):
+        case .loaded(let tier, let function, _):
             if let ms = depthRuntime.lastInferenceMs, ms.isFinite, ms >= 0 {
-                return "Depth Pro 2 \(tier.shortName) · \(Int(ms.rounded())) ms"
+                return DepthEngineRuntimeSnapshot.depthBadgeText(tier: tier, function: function, inferenceMs: ms)
             }
-            return "Depth Pro 2 \(tier.shortName) · Ready"
+            return DepthEngineRuntimeSnapshot.depthBadgeText(tier: tier, function: function, inferenceMs: nil)
         case .failed:
             return depthMap?.source == .avDepthData || depthRuntime.lastDepthSource == .avDepthData
                 ? "AVDepthData"
@@ -1185,8 +1356,18 @@ final class DarkroomState {
             if let source = depthMap?.source ?? depthRuntime.lastDepthSource {
                 switch source {
                 case .depthPro2Tiled, .depthPro2Global:
-                    if let ms = depthRuntime.lastInferenceMs, ms.isFinite, ms >= 0 {
-                        return "Depth Pro 2 · \(Int(ms.rounded())) ms"
+                    if let recorded = recordedDepthTelemetry, recorded.isDepthPro2 {
+                        return recorded.badgeText
+                    }
+                    let tier = depthRuntime.lastTier
+                    let function = depthRuntime.lastFunction
+                    let ms = depthRuntime.lastInferenceMs
+                    if tier != nil || function != nil || ms != nil {
+                        return DepthEngineRuntimeSnapshot.depthBadgeText(
+                            tier: tier,
+                            function: function,
+                            inferenceMs: ms
+                        )
                     }
                     return "Depth Pro 2 · Ready"
                 case .avDepthData:
@@ -1194,6 +1375,15 @@ final class DarkroomState {
                 case .heuristicFallback:
                     return "Fallback"
                 }
+            }
+            if let recorded = recordedDepthTelemetry, recorded.isDepthPro2 {
+                return recorded.badgeText
+            }
+            if let recorded = recordedDepthTelemetry, recorded.source == .avDepthData {
+                return "AVDepthData"
+            }
+            if let recorded = recordedDepthTelemetry, recorded.source == .heuristicFallback {
+                return "Fallback"
             }
             return "Preparing depth…"
         }

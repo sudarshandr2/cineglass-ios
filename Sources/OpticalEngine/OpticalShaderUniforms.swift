@@ -169,6 +169,52 @@ struct CoCUniforms: Sendable, Equatable {
     var extra: SIMD4<UInt32>
 }
 
+/// Mirrors `struct GuidedDepthUniforms` (64 bytes) — RGB-guided depth upsampler.
+struct GuidedDepthUniforms: Sendable, Equatable {
+    /// x=fullWidth, y=fullHeight, z=coarseWidth, w=coarseHeight
+    var image: SIMD4<UInt32>
+    /// x=radius (coarse texels), y=flags (bit0 enabled), z=reserved, w=reserved
+    var params: SIMD4<UInt32>
+    /// x=sigmaSpatial (coarse cells), y=sigmaRange (encoded RGB), z=strength, w=reserved
+    var options: SIMD4<Float>
+    /// Reserved.
+    var extra: SIMD4<Float>
+
+    static func make(
+        fullWidth: Int,
+        fullHeight: Int,
+        coarseWidth: Int,
+        coarseHeight: Int,
+        radius: Int = 2,
+        enabled: Bool = true,
+        sigmaSpatial: Float = 1.0,
+        sigmaRange: Float = 0.10,
+        strength: Float = 1.0
+    ) -> GuidedDepthUniforms {
+        GuidedDepthUniforms(
+            image: SIMD4<UInt32>(
+                UInt32(clamping: max(fullWidth, 0)),
+                UInt32(clamping: max(fullHeight, 0)),
+                UInt32(clamping: max(coarseWidth, 0)),
+                UInt32(clamping: max(coarseHeight, 0))
+            ),
+            params: SIMD4<UInt32>(
+                UInt32(clamping: max(radius, 1)),
+                enabled ? 1 : 0,
+                0,
+                0
+            ),
+            options: SIMD4<Float>(
+                max(sigmaSpatial, 1e-4),
+                max(sigmaRange, 1e-5),
+                min(max(strength, 0), 1),
+                0
+            ),
+            extra: .zero
+        )
+    }
+}
+
 /// Mirrors `struct TileBoundsRecord` (16 bytes).
 ///
 /// `bounds = (maxBgRadius, maxFgRadius, minCoC, maxCoC)` — radii in pixels,

@@ -21,6 +21,9 @@ struct DarkroomCanvasView: View {
     let focusDistanceMeters: Double?
     let isRendering: Bool
     let isEstimatingDepth: Bool
+    let isDepthMapViewEnabled: Bool
+    let depthMapImage: UIImage?
+    let depthMapFocusMeters: Double?
     let onTapFocus: (FocusPointRecord) -> Void
     let onOpenLibrary: () -> Void
 
@@ -84,7 +87,27 @@ struct DarkroomCanvasView: View {
 
     @ViewBuilder
     private func imageSurface(size: CGSize) -> some View {
-        if isCompareEnabled, let originalImage {
+        if isDepthMapViewEnabled {
+            if let depthMapImage {
+                Image(uiImage: depthMapImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size.width, height: size.height)
+            } else {
+                ZStack {
+                    ThemeTokens.obsidianElevated
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .tint(ThemeTokens.tungstenAmber)
+                            .controlSize(.large)
+                        Text(isRendering || isReadingDepth ? "Reading the depth…" : "Building depth map…")
+                            .font(.footnote)
+                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+            }
+        } else if isCompareEnabled, let originalImage {
             let afterImage = renderedImage ?? originalImage
             CompareSplitView(
                 beforeImage: originalImage,
@@ -158,10 +181,16 @@ struct DarkroomCanvasView: View {
             }
             Spacer(minLength: 0)
             HStack(alignment: .bottom, spacing: ThemeTokens.Spacing.sm) {
-                statusChip
-                Spacer(minLength: 4)
-                if !isCompareEnabled {
-                    focusHintChip
+                if isDepthMapViewEnabled {
+                    depthLegendChip
+                    Spacer(minLength: 4)
+                    depthFocusChip
+                } else {
+                    statusChip
+                    Spacer(minLength: 4)
+                    if !isCompareEnabled {
+                        focusHintChip
+                    }
                 }
             }
         }
@@ -186,26 +215,28 @@ struct DarkroomCanvasView: View {
     private var depthBadge: some View {
         let statusText = darkroom.liveDepthStatusText
         let isRunning = darkroom.depthRuntime.loadState.isRunning || darkroom.isEstimatingDepth
-        return pill {
-            HStack(spacing: 5) {
-                if isRunning {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(ThemeTokens.tungstenAmber)
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: "cube.transparent")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
-                        .accessibilityHidden(true)
-                }
-                Text(statusText)
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+        return HStack(spacing: 5) {
+            if isRunning {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(ThemeTokens.tungstenAmber)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "cube.transparent")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityHidden(true)
             }
+            Text(statusText)
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.68)
+                .truncationMode(.middle)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .cineGlassPill(tone: .floating)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Depth engine status")
         .accessibilityValue(statusText)
@@ -228,6 +259,67 @@ struct DarkroomCanvasView: View {
             }
             .accessibilityLabel("Interactive preview rendered in \(Int(milliseconds.rounded())) milliseconds")
         }
+    }
+
+    private var depthLegendChip: some View {
+        pill {
+            HStack(spacing: 6) {
+                Text("FAR")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.02, green: 0.01, blue: 0.10),
+                        Color(red: 0.45, green: 0.10, blue: 0.44),
+                        Color(red: 0.90, green: 0.36, blue: 0.18),
+                        Color(red: 0.99, green: 0.78, blue: 0.22),
+                        Color(red: 0.99, green: 0.98, blue: 0.64)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 64, height: 6)
+                .clipShape(Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                }
+                Text("NEAR")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Depth scale")
+        .accessibilityValue("Near subjects are bright yellow, far subjects are dark purple")
+    }
+
+    private var depthFocusChip: some View {
+        let text = depthFocusBandText
+        return pill {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(ThemeTokens.tungstenAmber)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(text)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Focus plane band")
+        .accessibilityValue(text)
+    }
+
+    private var depthFocusBandText: String {
+        if let meters = depthMapFocusMeters, meters.isFinite, meters > 0 {
+            let digits = meters < 10 ? 1 : 0
+            let formatted = meters.formatted(.number.precision(.fractionLength(digits)).grouping(.never))
+            return "BAND \(formatted) m"
+        }
+        return "TAP TO FOCUS"
     }
 
     @ViewBuilder
@@ -290,6 +382,10 @@ struct DarkroomCanvasView: View {
         parts.append(darkroom.depthSourceLabel)
         if isReadingDepth {
             parts.append("Reading the depth")
+        }
+        if isDepthMapViewEnabled {
+            parts.append("Depth map view")
+            parts.append(depthFocusBandText)
         }
         return parts.joined(separator: ", ")
     }

@@ -11,6 +11,33 @@ struct CapturePipelineRequest: Sendable, Equatable {
     let flashMode: CameraFlashMode
     /// `true` when the active physical lens supports AVDepthData on the current format.
     let lensSupportsDepthData: Bool
+    /// `true` when the active physical lens is the 24 mm-class Main sensor.
+    let isMainSensor: Bool
+    let nativeFocalLength35mm: Double
+    /// Centered digital focal crop `max(1, targetFocal / physicalBase)` applied to the capture.
+    let cropZoomFactor: Double
+    /// `false` when the user explicitly picked a resolution class (auto-48MP is then skipped).
+    let allowsAuto48MPReadout: Bool
+
+    init(
+        mode: CaptureProcessingMode,
+        resolution: CaptureProcessingMode.Resolution?,
+        flashMode: CameraFlashMode,
+        lensSupportsDepthData: Bool,
+        isMainSensor: Bool = false,
+        nativeFocalLength35mm: Double = 24.0,
+        cropZoomFactor: Double = 1.0,
+        allowsAuto48MPReadout: Bool = true
+    ) {
+        self.mode = mode
+        self.resolution = resolution
+        self.flashMode = flashMode
+        self.lensSupportsDepthData = lensSupportsDepthData
+        self.isMainSensor = isMainSensor
+        self.nativeFocalLength35mm = nativeFocalLength35mm
+        self.cropZoomFactor = cropZoomFactor
+        self.allowsAuto48MPReadout = allowsAuto48MPReadout
+    }
 }
 
 /// Snapshot of `AVCapturePhotoOutput` capabilities for the active physical lens + session format.
@@ -276,23 +303,20 @@ final class CapturePipeline {
         let supportsBayer = caps.supportsBayerRAW
         let supportsProRAW = caps.supportsAppleProRAW
 
-        let availableResolutions = mode.availableResolutions(
+        // Resolution: live auto-48MP optical-crop readout on the 24 mm Main sensor when cropped
+        // (> 1.15×), respecting explicit user overrides and falling back cleanly when the active
+        // format does not advertise a 48 MP class (low-light / non-48MP format, Process Zero).
+        let resolution: CaptureProcessingMode.Resolution? = Auto48MPReadoutPolicy.resolvedResolution(
+            mode: mode,
+            requested: request.resolution,
             supported: supported,
             supportsBayerRAW: supportsBayer,
-            supportsAppleProRAW: supportsProRAW
+            supportsAppleProRAW: supportsProRAW,
+            isMainSensor: request.isMainSensor,
+            nativeFocalLength35mm: request.nativeFocalLength35mm,
+            cropZoomFactor: request.cropZoomFactor,
+            userSelectedResolutionExplicitly: !request.allowsAuto48MPReadout
         )
-        let resolution: CaptureProcessingMode.Resolution? = {
-            if let requested = request.resolution, availableResolutions.contains(requested) {
-                return requested
-            }
-            let requested = request.resolution ?? .mp12
-            return mode.fallbackResolution(
-                for: requested,
-                supported: supported,
-                supportsBayerRAW: supportsBayer,
-                supportsAppleProRAW: supportsProRAW
-            ) ?? availableResolutions.first
-        }()
 
         let rawKind: CaptureProcessingMode.RawKind
         if let resolution {

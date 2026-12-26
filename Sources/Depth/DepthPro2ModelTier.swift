@@ -1,14 +1,17 @@
 import Foundation
 
-/// The three selectable official Apple Depth Pro 2 CoreML packages from
-/// `apple/DepthPro2-coreml`, each downloaded 1-tap file-by-file from the Hugging Face tree API.
+/// The four selectable official Apple Depth Pro 2 CoreML packages from
+/// `apple/DepthPro2-coreml`, each downloaded 1-tap file-by-file from the Hugging Face tree API,
+/// plus one shared `depthpro2-fov` head reused across every tier.
 enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
     /// 51 MB — Recommended on iPhone. 640×360 preview / 854×480 export (~1.5 GB peak).
     case s = "depthpro2-s_w4"
     /// 188 MB — Pro Quality for 10+ GB iPhones (including iPhone 17 Pro Max).
     case b = "depthpro2-b_w4"
-    /// 891 MB — Experimental / High RAM (~4 GB+). Capped to 640×360 single-pass on iOS.
+    /// 891 MB — Experimental / High RAM (~4 GB+).
     case l = "depthpro2-l_w4"
+    /// 1.6 GB — H+ Maximum Quality / Very High RAM (~8 GB+).
+    case h = "depthpro2-h_w4"
 
     var id: String { rawValue }
     var modelID: String { rawValue }
@@ -21,16 +24,24 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         case .s: 51
         case .b: 188
         case .l: 891
+        case .h: 1600
         }
     }
 
-    var packageSizeLabel: String { "\(packageSizeMB) MB" }
+    /// Compact size label; H+ is labelled in GB as on Apple's model card.
+    var packageSizeLabel: String {
+        switch self {
+        case .h: "1.6 GB"
+        case .s, .b, .l: "\(packageSizeMB) MB"
+        }
+    }
 
     var shortName: String {
         switch self {
         case .s: "S"
         case .b: "B"
         case .l: "L"
+        case .h: "H+"
         }
     }
 
@@ -39,6 +50,7 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         case .s: "S · Fast"
         case .b: "B · Pro"
         case .l: "L · Ultra"
+        case .h: "H+ · Max"
         }
     }
 
@@ -47,25 +59,32 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
         case .s: "51 MB · Recommended on iPhone"
         case .b: "188 MB · Pro Quality · 10+ GB iPhones"
         case .l: "891 MB · Experimental · High RAM ~4 GB+"
+        case .h: "1.6 GB · Max Quality · High RAM ~8 GB+"
         }
     }
 
     var summary: String {
         switch self {
         case .s:
-            "Recommended on iPhone. 51 MB fast tier — 640×360 for sub-second Interactive Preview and 854×480 single-pass for Full Export (~1.5 GB peak)."
+            "Recommended on iPhone. 51 MB fast tier — 640×360 auto preview and 854×480 single-pass export across all five resolution buckets (~1.5 GB peak)."
         case .b:
-            "Pro Quality for 10+ GB iPhones (e.g. iPhone 17 Pro Max). 188 MB — 640×360 Interactive Preview and 854×480 single-pass Full Export; never auto-selects 1280×720 or multi-tile on iOS."
+            "Pro Quality for 10+ GB iPhones (e.g. iPhone 17 Pro Max). 188 MB — auto previews at 640×360 and exports at 854×480; any of the five resolution buckets can be selected explicitly."
         case .l:
-            "Experimental high-RAM (~4 GB+) 891 MB tier. Strictly capped to 640×360 single-pass on iOS to avoid jetsam/OOM (Apple: ~18 GB at 1280×720)."
+            "Experimental high-RAM (~4 GB+) 891 MB tier. Auto mode stays at 640×360 single-pass; explicit higher buckets step down under memory pressure to avoid jetsam."
+        case .h:
+            "H+ Maximum Quality / 1.6 GB weights. Auto mode stays at 640×360 single-pass on iOS; explicit 1138×640 or 1280×720 buckets need a high-memory device and step down under memory pressure."
         }
     }
 
-    /// High-RAM warning label for the experimental L package (`nil` for S / B).
+    /// High-RAM warning label for the experimental L tier and H+ maximum tier (`nil` for S / B).
     var highRAMWarning: String? {
         switch self {
-        case .s, .b: nil
-        case .l: "High RAM (~4 GB+) — experimental. Capped to 640×360 single-pass on iOS."
+        case .s, .b:
+            return nil
+        case .l:
+            return "High RAM (~4 GB+) — experimental. Auto mode uses 640×360; higher buckets step down to fit the 55% device RAM budget."
+        case .h:
+            return "Very high RAM (~8 GB+, 1.6 GB weights) — maximum quality. Auto mode uses 640×360; higher buckets step down to fit the 55% device RAM budget."
         }
     }
 
@@ -88,6 +107,39 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
             }
         }
         return nil
+    }
+}
+
+/// Shared `depthpro2-fov` field-of-view head (`depthpro2-fov_512x896.mlpackage`, 91 MB).
+///
+/// One single package is installed once in `Application Support/Models/DepthPro2/` and reused by
+/// every depth tier (`S` / `B` / `L` / `H+`) for the rare frames whose EXIF focal length is absent;
+/// it is never duplicated inside each depth package.
+struct DepthPro2FOVModel: Sendable, Equatable, Identifiable {
+    static let shared = DepthPro2FOVModel()
+
+    let id = "depthpro2-fov_512x896"
+    let modelID = "depthpro2-fov_512x896"
+    let packageDirectoryName = "depthpro2-fov_512x896.mlpackage"
+    let archiveFileName = "depthpro2-fov_512x896.mlpackage.zip"
+    let packageSizeMB = 91
+    /// CoreML `frame` input shape: `(1, 3, 512, 896)` (H × W).
+    let inputHeight = 512
+    let inputWidth = 896
+
+    var packageSizeLabel: String { "\(packageSizeMB) MB" }
+
+    /// Recursive Hugging Face tree API URL for the shared FOV head package.
+    var huggingFaceTreeURLString: String {
+        "https://huggingface.co/api/models/\(ModelManifest.depthPro2HFRepositoryID)/tree/\(ModelManifest.depthPro2HFRevision)/\(packageDirectoryName)?recursive=true"
+    }
+
+    var huggingFaceTreeURL: URL? {
+        URL(string: huggingFaceTreeURLString)
+    }
+
+    var summary: String {
+        "Shared 91 MB field-of-view head (896×512, 16:9). Estimates camera focal length when EXIF is missing; one install is reused by S, B, L and H+."
     }
 }
 
@@ -144,23 +196,33 @@ enum DepthPro2QualityMode: String, Sendable, Codable {
 
 /// User-selectable Depth Resolution persisted in the Model Installer alongside the active tier.
 ///
-/// `Auto (Fast)` lets `DepthPro2TierPolicy` pick the memory-safe 640×360 preview / 854×480 export
-/// defaults. `res_1280x720` and `res_1138x640` are intentionally not offered: Apple documents
-/// ~5 GB (S) and ~18 GB (L) at 1280×720, which OOMs/jetsams physical iPhones.
+/// `Auto (Safe)` lets `DepthPro2TierPolicy` pick memory-safe defaults (640×360 preview / 854×480
+/// export on S/B, 640×360 single-pass auto on L/H+). The **five resolution presets** mirror the
+/// five official CoreML functions (`res_640x360` → `res_1280x720`) and can each be selected
+/// explicitly; `DepthQualityTier` step-down still protects against low-memory pressure.
 enum DepthPro2ResolutionPreference: String, CaseIterable, Codable, Sendable, Identifiable {
     case auto = "auto"
     case res640x360 = "res_640x360"
     case res854x480 = "res_854x480"
     case res896x512 = "res_896x512"
+    case res1138x640 = "res_1138x640"
+    case res1280x720 = "res_1280x720"
 
     var id: String { rawValue }
 
+    /// The five explicit resolution buckets ordered from fast preview to full high-detail.
+    static let presets: [DepthPro2ResolutionPreference] = [
+        .res640x360, .res854x480, .res896x512, .res1138x640, .res1280x720
+    ]
+
     var displayName: String {
         switch self {
-        case .auto: "Auto (Fast)"
-        case .res640x360: "640×360 (Fastest)"
-        case .res854x480: "854×480 (Balanced)"
-        case .res896x512: "896×512 (Sharp)"
+        case .auto: "Auto (Safe)"
+        case .res640x360: "640×360 · Fast"
+        case .res854x480: "854×480 · Balanced"
+        case .res896x512: "896×512 · Sharp"
+        case .res1138x640: "1138×640 · High"
+        case .res1280x720: "1280×720 · Max"
         }
     }
 
@@ -170,6 +232,8 @@ enum DepthPro2ResolutionPreference: String, CaseIterable, Codable, Sendable, Ide
         case .res640x360: "640×360"
         case .res854x480: "854×480"
         case .res896x512: "896×512"
+        case .res1138x640: "1138×640"
+        case .res1280x720: "1280×720"
         }
     }
 
@@ -180,6 +244,8 @@ enum DepthPro2ResolutionPreference: String, CaseIterable, Codable, Sendable, Ide
         case .res640x360: .res640x360
         case .res854x480: .res854x480
         case .res896x512: .res896x512
+        case .res1138x640: .res1138x640
+        case .res1280x720: .res1280x720
         }
     }
 
@@ -189,7 +255,19 @@ enum DepthPro2ResolutionPreference: String, CaseIterable, Codable, Sendable, Ide
         case .res640x360: self = .res640x360
         case .res854x480: self = .res854x480
         case .res896x512: self = .res896x512
+        case .res1138x640: self = .res1138x640
+        case .res1280x720: self = .res1280x720
         default: self = .auto
+        }
+    }
+
+    init(persistedRawValue raw: String) {
+        if let exact = DepthPro2ResolutionPreference(rawValue: raw) {
+            self = exact
+        } else if let function = DepthPro2ResolutionFunction(rawValue: raw) {
+            self = DepthPro2ResolutionPreference(function: function)
+        } else {
+            self = .auto
         }
     }
 }
@@ -226,33 +304,35 @@ enum DepthPro2ComputeBackend: String, Sendable, Equatable {
 /// * **S (51 MB)**: ~1.5 GB at 854×480, ~5 GB at 1280×720.
 /// * **B (188 MB)**: ~4 GB at 854×480, ~10+ GB at 1280×720.
 /// * **L (891 MB)**: ~4 GB at 854×480, ~18 GB at 1280×720.
+/// * **H+ (1.6 GB)**: extrapolated from the larger weights (~7.6 GB at 854×480, ~32 GB at 1280×720).
 ///
-/// Stage 9A.1 replaces every unsafe `res_1280x720` / multi-tile default with:
-/// * **S / B — Interactive Preview**: `res_640x360` (sub-second).
-/// * **S / B — Full Export**: `res_854x480` single-pass (~1.5–4 GB peak).
-/// * **L**: strictly `res_640x360` single-pass (high-RAM warning surfaced in the installer).
-/// * Explicit user picker overrides (`854×480`, `896×512`) are single-pass and capped at
-///   `896×512`; `res_1280x720` / `res_1138x640` are never auto-selected.
+/// Auto mode remains conservative:
+/// * **S / B**: `res_640x360` Interactive Preview, `res_854x480` single-pass Full Export.
+/// * **L / H+**: `res_640x360` single-pass in auto mode (high-RAM warning surfaced in installer).
+/// * **Five explicit resolution presets** (`640×360` → `1280×720`) are all selectable; a
+///   `DepthQualityTier` step-down still runs under low-memory pressure (`singlePass` → 640×360).
 enum DepthPro2TierPolicy {
     static let bytesPerGigabyte: Double = 1_000_000_000.0
 
-    /// Largest function the iOS picker / auto policy may ever select.
-    static let maximumIOSFunction: DepthPro2ResolutionFunction = .res896x512
     /// Interactive Preview default on S / B.
     static let interactivePreviewFunction: DepthPro2ResolutionFunction = .res640x360
     /// Full Export default on S / B.
     static let fullExportFunction: DepthPro2ResolutionFunction = .res854x480
-    /// Strict L-tier cap on iOS.
+    /// Safe auto-mode cap for the large L / H+ tiers on iOS.
     static let largeModelCappedFunction: DepthPro2ResolutionFunction = .res640x360
     /// Backend badge used in the runtime card (`S · 854×480 · GPU`).
     static let backendLabel = DepthPro2ComputeBackend.cpuAndGPU.shortLabel
+    /// Conservative share of physical RAM one Depth Pro 2 pass may reserve on iOS before the
+    /// resolution bucket steps down (protects against Jetsam/OOM, especially for L / H+ and the
+    /// 1138×640 / 1280×720 buckets).
+    static let maximumResidentMemoryFraction: Double = 0.55
 
     static func ramGB(forPhysicalMemoryBytes bytes: UInt64) -> Double {
         Double(bytes) / bytesPerGigabyte
     }
 
     /// Recommended package: **S** (51 MB, Recommended on iPhone) on every iPhone. B stays opt-in
-    /// Pro Quality for 10+ GB devices; L stays opt-in Experimental.
+    /// Pro Quality, L opt-in Experimental, H+ opt-in Max Quality.
     static func recommendedTier(forPhysicalMemoryBytes bytes: UInt64) -> DepthPro2ModelTier {
         _ = bytes
         return .s
@@ -267,14 +347,49 @@ enum DepthPro2TierPolicy {
         case .full3x3:
             return function
         case .reduced2x2:
-            return function == .res896x512 ? .res854x480 : function
+            switch function {
+            case .res1280x720: return .res1138x640
+            case .res1138x640: return .res896x512
+            case .res896x512: return .res854x480
+            case .res854x480, .res640x360: return function
+            }
         case .singlePass:
             return .res640x360
         }
     }
 
+    /// Resident-memory budget in MB for one Depth Pro 2 pass on a device with `bytes` physical RAM
+    /// (`55 %` of physical bytes; resident estimates use decimal MB).
+    static func residentMemoryBudgetMB(forPhysicalMemoryBytes bytes: UInt64) -> Int {
+        let budget = Double(bytes) / 1_000_000.0 * maximumResidentMemoryFraction
+        return max(Int(budget.isFinite ? budget.rounded() : 512), 512)
+    }
+
+    /// Steps `function` down the resolution ladder until its estimated resident footprint fits the
+    /// device memory budget (`≤ 55 %` of physical RAM), never above the requested bucket.
+    static func memorySafeFunction(
+        _ function: DepthPro2ResolutionFunction,
+        tier: DepthPro2ModelTier,
+        forPhysicalMemoryBytes bytes: UInt64
+    ) -> DepthPro2ResolutionFunction {
+        let budget = residentMemoryBudgetMB(forPhysicalMemoryBytes: bytes)
+        let descending = DepthPro2ResolutionFunction.orderedHighToLow
+        guard let start = descending.firstIndex(of: function) else { return function }
+        for candidate in descending[start...] {
+            if residentMemoryEstimateMB(tier: tier, function: candidate) <= budget {
+                return candidate
+            }
+        }
+        return .res640x360
+    }
+
     /// Optimal resolution function for a tier, effort, persisted picker preference, and
     /// available-memory tier. Pure and deterministic (unit-tested on Windows and Simulator).
+    ///
+    /// All five resolution presets are selectable on every tier, but an explicit or automatic
+    /// bucket steps down when its estimated resident footprint exceeds the device RAM budget
+    /// (e.g. B/L/H+ `1280×720` on an 11.4 GB iPhone stays within the 55 % budget), preventing
+    /// CoreML Jetsam kills while still allowing full high-detail inference on capable devices.
     static func preferredFunction(
         forPhysicalMemoryBytes bytes: UInt64,
         tier: DepthPro2ModelTier = .b,
@@ -282,15 +397,13 @@ enum DepthPro2TierPolicy {
         memoryTier: DepthQualityTier = .full3x3,
         preference: DepthPro2ResolutionPreference = .auto
     ) -> DepthPro2ResolutionFunction {
-        _ = bytes
-        // L is strictly capped to 640×360 single-pass on iOS (Apple: ~4 GB+ / ~18 GB at 1280×720).
-        if tier == .l {
-            return largeModelCappedFunction
-        }
         let base: DepthPro2ResolutionFunction
-        if let explicit = preference.function,
-           explicit.resolutionRank <= maximumIOSFunction.resolutionRank {
+        if let explicit = preference.function {
+            // All five resolution presets are explicitly selectable on every tier.
             base = explicit
+        } else if tier == .l || tier == .h {
+            // Auto mode keeps the large L / H+ tiers on the memory-safe 640×360 bucket.
+            base = largeModelCappedFunction
         } else {
             switch qualityMode {
             case .standard:
@@ -299,7 +412,8 @@ enum DepthPro2TierPolicy {
                 base = fullExportFunction
             }
         }
-        return steppedDownFunction(base, memoryTier: memoryTier)
+        let stepped = steppedDownFunction(base, memoryTier: memoryTier)
+        return memorySafeFunction(stepped, tier: tier, forPhysicalMemoryBytes: bytes)
     }
 
     /// Interactive Preview function for the picker card.
@@ -372,7 +486,8 @@ enum DepthPro2TierPolicy {
 
     /// Approximate resident memory footprint in MB from Apple's published anchors:
     /// S 1.5 GB @854×480 / 5 GB @1280×720; B ≈ 4 GB @854×480 / 10.5 GB @1280×720;
-    /// L 4 GB @854×480 / 18 GB @1280×720; intermediate functions scaled by pixel count.
+    /// L 4 GB @854×480 / 18 GB @1280×720; H+ (~1.96× L weights) extrapolated to
+    /// ~7.6 GB @854×480 / ~32 GB @1280×720; intermediate functions scaled by pixel count.
     static func residentMemoryEstimateMB(
         tier: DepthPro2ModelTier,
         function: DepthPro2ResolutionFunction
@@ -389,6 +504,9 @@ enum DepthPro2TierPolicy {
         case .l:
             anchor854 = 4_000
             anchor1280 = 18_000
+        case .h:
+            anchor854 = 7_600
+            anchor1280 = 32_000
         }
         let pixels854x480 = Double(DepthPro2ResolutionFunction.res854x480.pixelCount)
         let pixels1280x720 = Double(DepthPro2ResolutionFunction.res1280x720.pixelCount)
@@ -405,7 +523,7 @@ enum DepthPro2TierPolicy {
         return max(Int(estimate.rounded()), 1)
     }
 
-    /// Human-readable summary of a tier's iOS-safe defaults for the installer chrome.
+    /// Human-readable summary of a tier's iOS-safe auto defaults for the installer chrome.
     static func defaultResolutionSummary(
         tier: DepthPro2ModelTier,
         preference: DepthPro2ResolutionPreference = .auto,

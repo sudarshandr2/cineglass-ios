@@ -270,10 +270,21 @@ actor CameraActor {
     @discardableResult
     func setCaptureMode(
         _ mode: CaptureProcessingMode,
-        resolution: CaptureProcessingMode.Resolution? = nil
+        resolution: CaptureProcessingMode.Resolution? = nil,
+        allowsAuto48MPReadout: Bool = true
     ) async -> CaptureProcessingMode.Resolution? {
         captureMode = mode
-        let resolved = resolvedCaptureResolution(requested: resolution, mode: mode)
+        let descriptor = activePhysicalLens()
+        let cropZoomFactor = AspectCropper.cropZoomFactor(
+            targetFocalLengthMm: controlState.targetFocalLength35mm,
+            physicalBaseFocalMm: descriptor?.nativeFocalLength35mm ?? 24.0
+        )
+        let resolved = resolvedCaptureResolution(
+            requested: resolution,
+            mode: mode,
+            cropZoomFactor: cropZoomFactor,
+            allowsAuto48MPReadout: allowsAuto48MPReadout
+        )
         captureResolution = resolved
         if isConfigured, !isCaptureInFlight {
             // Pre-warm the RAW pipeline at mode selection so the shutter press does not pay the
@@ -584,7 +595,8 @@ actor CameraActor {
     func capturePhoto(
         state: CameraControlState,
         mode: CaptureProcessingMode,
-        resolution: CaptureProcessingMode.Resolution? = nil
+        resolution: CaptureProcessingMode.Resolution? = nil,
+        allowsAuto48MPReadout: Bool = true
     ) async throws -> CapturedFramePayload {
         guard let device, let descriptor = activePhysicalLens(), isConfigured, isRunning else {
             throw CameraError.cameraUnavailable
@@ -593,7 +605,16 @@ actor CameraActor {
         captureMode = mode
         isCaptureInFlight = true
         defer { isCaptureInFlight = false }
-        let resolvedResolution = resolvedCaptureResolution(requested: resolution, mode: mode)
+        let cropZoomFactor = AspectCropper.cropZoomFactor(
+            targetFocalLengthMm: state.targetFocalLength35mm,
+            physicalBaseFocalMm: descriptor.nativeFocalLength35mm
+        )
+        let resolvedResolution = resolvedCaptureResolution(
+            requested: resolution,
+            mode: mode,
+            cropZoomFactor: cropZoomFactor,
+            allowsAuto48MPReadout: allowsAuto48MPReadout
+        )
         captureResolution = resolvedResolution
         let activeDescriptor = activePhysicalLens() ?? descriptor
 
@@ -652,7 +673,14 @@ actor CameraActor {
             mode: mode,
             resolution: resolvedResolution,
             flashMode: flashMode,
-            lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData
+            lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData,
+            isMainSensor: Auto48MPReadoutPolicy.isMainSensor(
+                kind: activeDescriptor.kind,
+                nativeFocalLength35mm: activeDescriptor.nativeFocalLength35mm
+            ),
+            nativeFocalLength35mm: activeDescriptor.nativeFocalLength35mm,
+            cropZoomFactor: cropZoomFactor,
+            allowsAuto48MPReadout: allowsAuto48MPReadout
         )
         return try await captureValidated(
             request: request,
@@ -1227,28 +1255,31 @@ actor CameraActor {
 
     private func resolvedCaptureResolution(
         requested: CaptureProcessingMode.Resolution?,
-        mode: CaptureProcessingMode
+        mode: CaptureProcessingMode,
+        cropZoomFactor: Double,
+        allowsAuto48MPReadout: Bool
     ) -> CaptureProcessingMode.Resolution? {
         guard let descriptor = activePhysicalLens() else { return requested }
         let supportsBayer = descriptor.capabilities.supportsBayerRAW
             || pipeline.capabilities.supportsBayerRAW
         let supportsProRAW = descriptor.capabilities.supportsAppleProRAW
             || pipeline.capabilities.supportsAppleProRAW
-        let requestedClass = requested
-            ?? mode.defaultResolution(
-                supported: descriptor.photoResolutions,
-                supportsBayerRAW: supportsBayer,
-                supportsAppleProRAW: supportsProRAW
-            )
-            ?? .mp12
-        let fallback = mode.fallbackResolution(
-            for: requestedClass,
+        let resolved = Auto48MPReadoutPolicy.resolvedResolution(
+            mode: mode,
+            requested: requested,
             supported: descriptor.photoResolutions,
             supportsBayerRAW: supportsBayer,
-            supportsAppleProRAW: supportsProRAW
-        )
-        captureResolution = fallback
-        return fallback
+            supportsAppleProRAW: supportsProRAW,
+            isMainSensor: Auto48MPReadoutPolicy.isMainSensor(
+                kind: descriptor.kind,
+                nativeFocalLength35mm: descriptor.nativeFocalLength35mm
+            ),
+            nativeFocalLength35mm: descriptor.nativeFocalLength35mm,
+            cropZoomFactor: cropZoomFactor,
+            userSelectedResolutionExplicitly: !allowsAuto48MPReadout
+        ) ?? requested
+        captureResolution = resolved
+        return resolved
     }
 
     private func updateActiveDescriptorCapabilities() {

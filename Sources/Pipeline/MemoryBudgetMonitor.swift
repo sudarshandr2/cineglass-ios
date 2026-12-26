@@ -61,6 +61,34 @@ enum MemoryBudgetMonitor {
     /// 512 MB threshold: below this inference runs a single global pass.
     static let singlePassThresholdBytes: UInt64 = 512_000_000
 
+    // MARK: - Full Cinema Export working-resolution cap (Stage 9B-Fix-2)
+
+    /// Working long-edge cap for `.fullCinemaExport` on ≥ 10 GB RAM devices (~24 MP at 3:2).
+    static let fullExportHighMemoryLongEdge = 6000
+    /// Working long-edge cap on 8 GB RAM devices.
+    static let fullExportStandardMemoryLongEdge = 3072
+    /// Working long-edge cap on ≤ 6 GB RAM devices.
+    static let fullExportLowMemoryLongEdge = 2048
+    /// Physical RAM threshold for the 6000 px (~24 MP) full export cap.
+    static let highMemoryFullExportThresholdBytes: UInt64 = 10_000_000_000
+    /// Physical RAM threshold for the 3072 px cap (8 GB class devices).
+    static let standardMemoryFullExportThresholdBytes: UInt64 = 8_000_000_000
+
+    /// Working long-edge cap for `.fullCinemaExport`:
+    /// * **≥ 10 GB RAM** → **6000 px** (~24 MP at 3:2; Depth Pro 2 is unloaded before export and
+    ///   the optical arena aliases consumed transients so peak stays below Jetsam limits).
+    /// * **8 GB RAM** → **3072 px**.
+    /// * **≤ 6 GB RAM** → **2048 px**.
+    static func fullExportWorkingLongEdge(totalPhysicalBytes: UInt64) -> Int {
+        if totalPhysicalBytes >= highMemoryFullExportThresholdBytes {
+            return fullExportHighMemoryLongEdge
+        }
+        if totalPhysicalBytes >= standardMemoryFullExportThresholdBytes {
+            return fullExportStandardMemoryLongEdge
+        }
+        return fullExportLowMemoryLongEdge
+    }
+
     /// Pure tier lookup (unit-testable without querying the OS).
     static func tier(forAvailableBytes availableBytes: UInt64) -> DepthQualityTier {
         if availableBytes >= fullTierThresholdBytes {

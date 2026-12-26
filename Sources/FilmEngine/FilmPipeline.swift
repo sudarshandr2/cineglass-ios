@@ -364,6 +364,10 @@ actor FilmPipeline {
         try await commitAndWait(exposureCommandBuffer)
         texturePool.recycle(adapted)
         texturePool.recycle(neutralized)
+        // Stage 9B-Fix-2: release the CAT16/neutralized intermediates BEFORE the Optical
+        // engine's MTLHeap arena allocates its 6000 px (24 MP) working textures. Only the
+        // exposed scene-linear texture crosses into the optical stage.
+        texturePool.drain()
         let exposureColorMilliseconds = milliseconds(from: colorStart, to: clock.now)
         let prepareMilliseconds = milliseconds(from: start, to: clock.now)
         let context = FilmSessionContext(

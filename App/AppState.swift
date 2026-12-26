@@ -84,6 +84,9 @@ final class AppState {
     /// Requested resolution class for the next capture (`12MP` / `24MP` / `48MP`), filtered per
     /// mode + active physical lens.
     var selectedResolution: CaptureProcessingMode.Resolution = .mp12
+    /// `true` only after the user explicitly picks a resolution class; clears the auto-48MP
+    /// optical-crop readout so an explicit override is always respected.
+    private var hasExplicitResolutionSelection = false
     /// Physical rear camera lenses discovered on this iPhone (or the reference iPhone 17 Pro Max
     /// catalog while no camera is available, e.g. on the Simulator).
     var physicalLenses: [PhysicalLensDescriptor] = []
@@ -231,8 +234,15 @@ final class AppState {
                 mapping = previewMapping(for: lens.equivalentFocalLength35mm)
                 _ = try? await camera.selectLens(lens, autoZoom: true)
             }
-            let resolved = await camera.setCaptureMode(captureMode, resolution: selectedResolution)
-            if let resolved { selectedResolution = resolved }
+            let auto48Active = isUsingAuto48MPReadout
+            let resolved = await camera.setCaptureMode(
+                captureMode,
+                resolution: selectedResolution,
+                allowsAuto48MPReadout: !hasExplicitResolutionSelection
+            )
+            if let resolved, !auto48Active || resolved == selectedResolution {
+                selectedResolution = resolved
+            }
             await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
             startTelemetryPolling()
@@ -614,21 +624,44 @@ final class AppState {
         )
     }
 
-    /// Resolution class that will actually be requested by the next capture.
+    /// Resolution class that will actually be requested by the next capture. On the 24 mm Main
+    /// sensor with a focal crop (> 1.15×) this automatically selects the 48 MP readout for
+    /// optical-quality crops (e.g. Q3 43 → ~13.5 MP after crop) unless the user explicitly picked
+    /// a resolution.
     var effectiveCaptureResolution: CaptureProcessingMode.Resolution {
         let available = availableResolutionsForCaptureMode
+        let base: CaptureProcessingMode.Resolution
         if available.contains(selectedResolution) {
-            return selectedResolution
-        }
-        if let fallback = captureMode.fallbackResolution(
+            base = selectedResolution
+        } else if let fallback = captureMode.fallbackResolution(
             for: selectedResolution,
             supported: currentSupportedDimensions,
             supportsBayerRAW: currentSupportsBayerRAW,
             supportsAppleProRAW: currentSupportsAppleProRAW
         ), available.contains(fallback) {
-            return fallback
+            base = fallback
+        } else {
+            base = available.last ?? selectedResolution
         }
-        return available.last ?? selectedResolution
+        let isMainSensor = activePhysicalLens.map {
+            Auto48MPReadoutPolicy.isMainSensor(kind: $0.kind, nativeFocalLength35mm: $0.nativeFocalLength35mm)
+        } ?? false
+        if Auto48MPReadoutPolicy.shouldAutoRequest48MP(
+            mode: captureMode,
+            isMainSensor: isMainSensor,
+            nativeFocalLength35mm: activePhysicalLens?.nativeFocalLength35mm ?? activePhysicalBaseFocalMm,
+            cropZoomFactor: activeCropZoomFactor,
+            available: available,
+            userSelectedResolutionExplicitly: hasExplicitResolutionSelection
+        ) {
+            return .mp48
+        }
+        return base
+    }
+
+    /// `true` when the next capture will use the automatic 48 MP optical-crop readout.
+    var isUsingAuto48MPReadout: Bool {
+        effectiveCaptureResolution == .mp48 && selectedResolution != .mp48 && !hasExplicitResolutionSelection
     }
 
     var effectiveCaptureResolutionLabel: String {
@@ -706,6 +739,7 @@ final class AppState {
     func setCaptureMode(_ mode: CaptureProcessingMode) {
         guard captureMode != mode else { return }
         captureMode = mode
+        hasExplicitResolutionSelection = false
         haptics.play(.manualTick)
         syncResolutionForCaptureMode()
         // ProRAW Max / Apple Max default to the highest resolution the lens supports.
@@ -728,9 +762,14 @@ final class AppState {
         }
         showPhotoSaveNotice("\(mode.displayName) · \(effectiveCaptureResolutionLabel)")
         let resolution = selectedResolution
+        let wasAuto48 = isUsingAuto48MPReadout
         Task {
             let resolved = await camera.setCaptureMode(mode, resolution: resolution)
-            if let resolved { selectedResolution = resolved }
+            // Keep the stored resolution at the mode default when the camera resolved an
+            // automatic 48 MP optical-crop readout; `effectiveCaptureResolution` applies it live.
+            if let resolved, !wasAuto48 || resolved == resolution {
+                selectedResolution = resolved
+            }
             await refreshCameraHardwareSnapshot()
         }
     }
@@ -738,13 +777,14 @@ final class AppState {
     /// Selects a dynamic resolution class (`12MP` / `24MP` / `48MP`) for the active mode.
     func setCaptureResolution(_ resolution: CaptureProcessingMode.Resolution) {
         guard availableResolutionsForCaptureMode.contains(resolution) else { return }
+        hasExplicitResolutionSelection = true
         guard selectedResolution != resolution else { return }
         selectedResolution = resolution
         haptics.play(.manualTick)
         showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
         let mode = captureMode
         Task {
-            _ = await camera.setCaptureMode(mode, resolution: resolution)
+            _ = await camera.setCaptureMode(mode, resolution: resolution, allowsAuto48MPReadout: false)
             await refreshCameraHardwareSnapshot()
         }
     }
@@ -1572,7 +1612,12 @@ final class AppState {
             }
             do {
                 ActionBreadcrumb.write("capture:photo")
-                let payload = try await camera.capturePhoto(state: controlState, mode: mode, resolution: resolution)
+                let payload = try await camera.capturePhoto(
+                    state: controlState,
+                    mode: mode,
+                    resolution: resolution,
+                    allowsAuto48MPReadout: !hasExplicitResolutionSelection
+                )
                 cameraError = nil
                 ActionBreadcrumb.write("capture:render-\(mode.rawValue)")
                 switch mode {
@@ -1831,6 +1876,13 @@ final class AppState {
         let stockID = selectedFilmStockProfile?.id ?? selectedFilmStock.rawValue
         let overrides = filmTimingOverrides()
         let focusMeters = controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil
+        let depthTelemetry: DepthSessionTelemetry?
+        if let depthMap {
+            let snapshot = await DepthPro2CoreMLEstimator.shared.runtimeSnapshot()
+            depthTelemetry = snapshot.recordedTelemetry(source: depthMap.source)
+        } else {
+            depthTelemetry = nil
+        }
         do {
             let record = try await sessionStore.saveCaptureSession(
                 payload: payload,
@@ -1844,6 +1896,7 @@ final class AppState {
                 labTimingOverrides: overrides,
                 pipelineMode: pipelineMode,
                 filmEditSidecar: makeFilmEditSidecar(),
+                depthTelemetry: depthTelemetry,
                 targetFocalLengthMm: framing.targetFocalLengthMm,
                 physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
                 cropZoomFactor: framing.cropZoomFactor,
