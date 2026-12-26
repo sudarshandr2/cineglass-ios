@@ -433,4 +433,343 @@ struct Stage9BFix2Tests {
         ).image == SIMD4<UInt32>(6000, 4000, 1536, 1024))
         #expect(MemoryLayout<GuidedDepthUniforms>.stride == 64)
     }
+
+    // MARK: - 5. Stage 9B-Fix-2B hang root-cause regression tests
+
+    @Test("Guided depth upsampler is bounded to radius 2 and completes a 4500x3000 (Auto-48MP crop) pass")
+    func guidedDepthHighResolutionCompletes() throws {
+        // Radius is capped at 2 (25 taps/pixel) so the full-resolution pass stays a short,
+        // bounded GPU dispatch instead of stalling the Metal watchdog.
+        #expect(GuidedDepthUpsampleOptions(radius: 3).radius == 2)
+        #expect(GuidedDepthUpsampleOptions(radius: 0).radius == 1)
+        #expect(GuidedDepthUpsampler.maximumFullResolutionPixels >= 6000 * 4000)
+
+        let metal = try Self.makeMetal()
+        let upsampler = try GuidedDepthUpsampler(device: metal.device, library: metal.library)
+        let width = 4500
+        let height = 3000
+        let coarseWidth = 429
+        let coarseHeight = 286
+        let guide = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        // Uniform 3.5 m coarse depth: a flat interior must stay exactly 3.5 m at every pixel.
+        let coarse = [Float](repeating: 3.5, count: coarseWidth * coarseHeight)
+        let output = try GuidedDepthUpsampler.makeSharedScalarTexture(
+            device: metal.device,
+            values: [Float](repeating: 4.0, count: width * height),
+            width: width,
+            height: height
+        )
+        try upsampler.upsampleSync(
+            guide: guide,
+            coarseDepthMeters: coarse,
+            coarseWidth: coarseWidth,
+            coarseHeight: coarseHeight,
+            outputDepthMeters: output,
+            options: GuidedDepthUpsampleOptions(isEnabled: true, strength: 1.0, radius: 2),
+            commandQueue: metal.queue
+        )
+        let refined = try #require(GuidedDepthUpsampler.readDepthMeters(from: output))
+        #expect(refined.count == width * height)
+        #expect(refined.allSatisfy { $0.isFinite && $0 > 0 })
+        let maxError = refined.reduce(Float(0)) { max($0, abs($1 - 3.5)) }
+        #expect(maxError < 0.01, "flat 4500x3000 guided depth drifted by \(maxError) m")
+        // Sample the corners and center explicitly (never trust a single row).
+        for (x, y) in [(0, 0), (width - 1, 0), (width / 2, height / 2), (width - 1, height - 1)] {
+            #expect(abs(refined[y * width + x] - 3.5) < 0.01)
+        }
+    }
+
+    @Test("MasterRenderCoordinator Native Film fullCinemaExport with guided depth completes with valid output and ordered phases")
+    func nativeFilmRenderPathWithGuidedDepthCompletes() async throws {
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first)
+        let stock = try #require(FilmStockLoader.loadAll(from: .main).first)
+        let coordinator = try MasterRenderCoordinator()
+
+        let width = 480
+        let height = 320
+        // Synthetic scene-linear table-top scene (bright highlights + dark background + subject).
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            let fy = Float(y) / Float(max(height - 1, 1))
+            for x in 0..<width {
+                let fx = Float(x) / Float(max(width - 1, 1))
+                let subject = abs(fx - 0.5) < 0.18 && abs(fy - 0.55) < 0.22
+                let base: Float = subject ? 0.42 : 0.05 + 0.10 * (1.0 - fy)
+                let index = (y * width + x) * 3
+                rgb[index] = base * 1.05
+                rgb[index + 1] = base * 0.97
+                rgb[index + 2] = base * 0.88
+            }
+        }
+        // Coarse depth map (120x80): subject plane at 1.6 m, background at 6.0 m.
+        let coarseWidth = 120
+        let coarseHeight = 80
+        var inverse = [Float](repeating: 0, count: coarseWidth * coarseHeight)
+        for y in 0..<coarseHeight {
+            for x in 0..<coarseWidth {
+                let fx = Float(x) / Float(coarseWidth - 1)
+                let fy = Float(y) / Float(coarseHeight - 1)
+                let subject = abs(fx - 0.5) < 0.18 && abs(fy - 0.55) < 0.22
+                inverse[y * coarseWidth + x] = subject ? (1.0 / 1.6) : (1.0 / 6.0)
+            }
+        }
+        let depthMap = MetricDepthMap(
+            width: coarseWidth,
+            height: coarseHeight,
+            inverseDepth: inverse,
+            focalLengthPx: 600,
+            source: .depthPro2Global
+        )
+        let metadata = CaptureMetadata(
+            lensID: lens.id,
+            lensEngraving: lens.engravingLabel,
+            exifFocalLength35mm: lens.equivalentFocalLength35mm,
+            hardwareZoomFactor: 1.0,
+            aperture: lens.defaultAperture,
+            shutterSeconds: 1.0 / 120.0,
+            iso: 100,
+            ev100: 10.0,
+            focusMode: .auto,
+            focusDistanceMeters: 1.6,
+            whiteBalanceKelvin: 5500,
+            whiteBalanceTint: 0,
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let request = RenderRequest(
+            mode: .cinemaFull,
+            stock: stock,
+            lens: lens,
+            aperture: lens.defaultAperture,
+            qualityTier: .fullCinemaExport,
+            applyGlare: true,
+            applyDistortion: true,
+            backgroundSamplesOverride: 64,
+            foregroundSamplesOverride: 48
+        )
+        let recorder = PhaseRecorder()
+        let result = try await coordinator.renderLinear(
+            linearRGB: rgb,
+            width: width,
+            height: height,
+            depthMap: depthMap,
+            metadata: metadata,
+            request: request,
+            progress: { event in
+                if event.stage == 6 { recorder.append("optical") }
+            },
+            breadcrumb: { recorder.append($0) }
+        )
+        #expect(result.mode == .cinemaFull)
+        #expect(result.width == width && result.height == height)
+        #expect(result.optical != nil)
+        #expect(result.filmRender != nil)
+        #expect(result.cgImage.width == width && result.cgImage.height == height)
+        #expect(result.displayTexture.width == width && result.displayTexture.height == height)
+        #expect(result.linearOutTexture.width == width && result.linearOutTexture.height == height)
+        let encoded = try #require(result.encodedData)
+        #expect(!encoded.isEmpty)
+        // Non-empty display output: decoded pixels are finite and not all-zero.
+        let displayRGB = result.filmRender?.displayRGB() ?? []
+        #expect(displayRGB.count == width * height * 3)
+        #expect(displayRGB.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+        #expect(displayRGB.contains { $0 > 0.01 })
+
+        // Phase order proves the guided depth pass runs BEFORE the 23 optical stages and that
+        // the encode phase is emitted before returning.
+        let phases = recorder.snapshot()
+        guard let guided = phases.firstIndex(of: "guided"),
+              let optical = phases.firstIndex(of: "optical"),
+              let film = phases.firstIndex(of: "film"),
+              let encode = phases.firstIndex(of: "encode") else {
+            Issue.record("missing render phase breadcrumbs: \(phases)")
+            return
+        }
+        #expect(guided < optical)
+        #expect(optical < film)
+        #expect(film < encode)
+    }
+
+    @Test("Depth watchdog bounds a non-cancellable stalled CoreML-style operation promptly and reports late finish")
+    func watchdogBoundsStalledOperation() async throws {
+        // Normal operations still return their value through the race.
+        let value = try await DepthInferenceWatchdog.run(timeoutSeconds: 5) { 42 }
+        #expect(value == 42)
+
+        // A never-resumed continuation models a blocking CoreML worker call that ignores
+        // cancellation. The old task-group watchdog would wait for it forever (hanging capture).
+        let stalled = StalledOperationBox()
+        let start = ContinuousClock.now
+        do {
+            let result: Int = try await DepthInferenceWatchdog.run(
+                timeoutSeconds: 0.05,
+                onTimeout: { stalled.markTimedOut() },
+                onLateFinish: { stalled.markLateFinish() }
+            ) {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+                    stalled.park(continuation)
+                }
+            }
+            Issue.record("watchdog returned \(result) for a stalled operation")
+        } catch let error as DepthEstimationError {
+            guard case .timedOut = error else {
+                Issue.record("unexpected watchdog error \(error)")
+                return
+            }
+        }
+        let elapsedComponents = start.duration(to: ContinuousClock.now).components
+        let elapsedSeconds = Double(elapsedComponents.seconds)
+            + Double(elapsedComponents.attoseconds) / 1e18
+        #expect(elapsedSeconds < 2.0, "watchdog waited \(elapsedSeconds) s on a stalled operation")
+        #expect(stalled.didTimeOut)
+
+        // When the zombie finally returns, onLateFinish fires so the estimator can clear the stall.
+        stalled.resume(7)
+        var waited = 0
+        while !stalled.didLateFinish && waited < 200 {
+            try await Task.sleep(for: .milliseconds(10))
+            waited += 1
+        }
+        #expect(stalled.didLateFinish)
+    }
+
+    @Test("DepthPro2 estimator falls back promptly without model or FOV head, survives unload and memory-fits")
+    func depthEstimatorFallbackAndMemoryFit() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cineglass-depth-empty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // No compiled depth tier and no depthpro2-fov head in `root`: must fall back to native
+        // depth immediately (no worker hang, no FOV load attempt).
+        let estimator = DepthPro2CoreMLEstimator(
+            modelsRootDirectory: root,
+            resolutionPreference: .auto
+        )
+        let input = DepthPro2CoreMLEstimator.makeSelfTestInput()
+        let start = ContinuousClock.now
+        let map = try await estimator.estimateMetricDepth(for: input, qualityMode: .ultraExport)
+        let elapsedSeconds = Double(start.duration(to: ContinuousClock.now).components.seconds)
+        #expect(elapsedSeconds < 5.0)
+        #expect(map.source == .heuristicFallback)
+        #expect(map.width == input.width && map.height == input.height)
+        #expect(map.inverseDepth.allSatisfy { $0.isFinite && $0 > 0 })
+        let snapshot = await estimator.runtimeSnapshot()
+        #expect(snapshot.lastDepthSource == .heuristicFallback)
+
+        // Concurrent unload + estimate must both return promptly (no deadlock or hang).
+        async let unload: Void = estimator.unloadModel()
+        let concurrent = try await estimator.estimateMetricDepth(for: input, qualityMode: .standard)
+        await unload
+        #expect(concurrent.source == .heuristicFallback)
+        let available = await estimator.isModelAvailable
+        #expect(!available)
+
+        // Memory-fit: 1280×720 on a 6 GB free budget steps B down to 854×480; a tight budget
+        // rejects even 640×360 H+ (caller falls back to native depth); ample memory keeps it.
+        #expect(DepthPro2CoreMLEstimator.memoryFittedFunction(
+            .res1280x720, tier: .b, availableBytes: 6_000_000_000
+        ) == .res854x480)
+        #expect(DepthPro2CoreMLEstimator.memoryFittedFunction(
+            .res640x360, tier: .h, availableBytes: 300_000_000
+        ) == nil)
+        #expect(DepthPro2CoreMLEstimator.memoryFittedFunction(
+            .res1280x720, tier: .s, availableBytes: 12_000_000_000
+        ) == .res1280x720)
+    }
+
+    @Test("AppState shutter capture error path always resets isCapturing and surfaces a visible error")
+    @MainActor
+    func appStateCaptureErrorResetsShutter() async throws {
+        let state = AppState()
+
+        // 1) Camera unavailable: `capture()` returns early with the shutter idle and a message.
+        state.isCameraAvailable = false
+        state.capture()
+        #expect(!state.isCapturing)
+        #expect(state.captureError != nil)
+        #expect(state.statusNoticeMessage != nil)
+
+        // 2) In-flight capture failure: `camera.capturePhoto` throws (no configured device on
+        //    Simulator). The shutter task's `defer` must reset `isCapturing` and publish the error.
+        state.captureError = nil
+        state.isCameraAvailable = true
+        state.capture()
+        var waited = 0
+        while state.isCapturing && waited < 400 {
+            try await Task.sleep(for: .milliseconds(10))
+            waited += 1
+        }
+        #expect(!state.isCapturing, "shutter stayed stuck spinning after a capture error")
+        #expect(state.captureError != nil)
+        #expect(state.statusNoticeMessage != nil)
+    }
+}
+
+/// Lock-protected ordered phase recorder for the render breadcrumb assertions.
+private final class PhaseRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var phases: [String] = []
+
+    func append(_ phase: String) {
+        lock.lock()
+        phases.append(phase)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return phases
+    }
+}
+
+/// Lock-protected never-resumed continuation modelling a non-cancellable CoreML worker call.
+private final class StalledOperationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Int, Never>?
+    private var timedOut = false
+    private var lateFinish = false
+
+    var didTimeOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timedOut
+    }
+
+    var didLateFinish: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return lateFinish
+    }
+
+    func park(_ continuation: CheckedContinuation<Int, Never>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume(_ value: Int) {
+        lock.lock()
+        let parked = continuation
+        continuation = nil
+        lock.unlock()
+        parked?.resume(returning: value)
+    }
+
+    func markTimedOut() {
+        lock.lock()
+        timedOut = true
+        lock.unlock()
+    }
+
+    func markLateFinish() {
+        lock.lock()
+        lateFinish = true
+        lock.unlock()
+    }
 }

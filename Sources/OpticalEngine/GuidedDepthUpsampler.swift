@@ -32,7 +32,12 @@ struct GuidedDepthUpsampleOptions: Sendable, Equatable {
     var isEnabled: Bool
     /// Blend strength in `0...1` between bilinear (`0`) and guided (`1`).
     var strength: Double
-    /// Joint-bilateral search radius in coarse texels (`1...3`).
+    /// Largest supported joint-bilateral search radius in coarse texels. Capped at 2 (25 taps per
+    /// full-resolution pixel) so a 4500×3000–6000×4000 capture stays a short, bounded GPU dispatch
+    /// instead of stalling the Metal watchdog (Stage 9B-Fix-2B).
+    static let maximumRadius = 2
+
+    /// Joint-bilateral search radius in coarse texels (`1...maximumRadius`).
     var radius: Int
     /// Spatial Gaussian sigma in coarse texels.
     var sigmaSpatial: Double
@@ -49,7 +54,7 @@ struct GuidedDepthUpsampleOptions: Sendable, Equatable {
         self.isEnabled = isEnabled
         let safeStrength = strength.isFinite ? strength : 1.0
         self.strength = min(max(safeStrength, 0.0), 1.0)
-        self.radius = min(max(radius, 1), 3)
+        self.radius = min(max(radius, 1), Self.maximumRadius)
         let safeSpatial = sigmaSpatial.isFinite && sigmaSpatial > 0 ? sigmaSpatial : 1.0
         self.sigmaSpatial = safeSpatial
         let safeRange = sigmaRange.isFinite && sigmaRange > 0 ? sigmaRange : 0.10
@@ -72,6 +77,9 @@ struct GuidedDepthUpsampleOptions: Sendable, Equatable {
 final class GuidedDepthUpsampler: @unchecked Sendable {
     static let prepareGuideKernelName = "guidedDepthPrepareGuideKernel"
     static let upsampleKernelName = "guidedDepthUpsampleKernel"
+    /// Hard pixel budget for the full-resolution joint-bilateral pass (covers 6000×6000). Larger
+    /// targets are rejected before any GPU dispatch instead of stalling the watchdog.
+    static let maximumFullResolutionPixels = 36_000_000
 
     let device: MTLDevice
     private let preparePipeline: MTLComputePipelineState
@@ -127,6 +135,22 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         guard fullWidth > 0, fullHeight > 0 else {
             throw GuidedDepthUpsamplerError.invalidInput("Guide texture has zero dimensions.")
         }
+        let pixelProduct = fullWidth.multipliedReportingOverflow(by: fullHeight)
+        guard !pixelProduct.overflow,
+              pixelProduct.partialValue <= Self.maximumFullResolutionPixels else {
+            throw GuidedDepthUpsamplerError.invalidInput(
+                "Guided depth target \(fullWidth)×\(fullHeight) exceeds the \(Self.maximumFullResolutionPixels) px budget."
+            )
+        }
+        guard guide.pixelFormat == .rgba16Float || guide.pixelFormat == .rgba32Float else {
+            throw GuidedDepthUpsamplerError.invalidInput("Guide texture must be rgba16Float or rgba32Float.")
+        }
+        guard guide.usage.contains(.shaderRead) else {
+            throw GuidedDepthUpsamplerError.invalidInput("Guide texture is missing the shaderRead usage flag.")
+        }
+        guard outputDepthMeters.usage.contains(.shaderWrite) else {
+            throw GuidedDepthUpsamplerError.invalidInput("Output depth texture is missing the shaderWrite usage flag.")
+        }
         guard outputDepthMeters.width == fullWidth, outputDepthMeters.height == fullHeight else {
             throw GuidedDepthUpsamplerError.invalidInput("Output depth dimensions must match the RGB guide.")
         }
@@ -149,7 +173,7 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
             fullHeight: fullHeight,
             coarseWidth: coarseWidth,
             coarseHeight: coarseHeight,
-            radius: options.radius,
+            radius: min(max(options.radius, 1), GuidedDepthUpsampleOptions.maximumRadius),
             enabled: options.isActive,
             sigmaSpatial: Float(options.sigmaSpatial),
             sigmaRange: Float(options.sigmaRange),
@@ -211,6 +235,11 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
         _ = temporaries
+        if commandBuffer.status == .error || commandBuffer.error != nil {
+            throw GuidedDepthUpsamplerError.commandBufferFailed(
+                commandBuffer.error?.localizedDescription ?? "Guided depth command buffer reported a GPU error."
+            )
+        }
         if commandBuffer.status != .completed {
             throw GuidedDepthUpsamplerError.commandBufferFailed(
                 commandBuffer.error?.localizedDescription ?? "Guided depth command buffer did not complete."

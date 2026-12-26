@@ -841,3 +841,40 @@ Source of truth for scope and exit gates: `PLAN.md` §10. Update the checkboxes 
 - [x] **`apple-design-hig`** — 0 P0/P1: every new control ≥ 44 × 44 pt (top-bar depth toggle 44, FOV CTA 44, resolution preset cells 44, tier cells 64); text uses existing dark-UI tokens (Optical White 17.4:1, Tungsten Amber 9.2:1 on Obsidian, Success Mint 10.7:1, floating glass ≥ 4.6:1 secondary / ≥ 5.5:1 amber over worst-case white; depth legend labels use full Optical White); active states paired with amber ring + label/checkmark, not color alone; trims top-bar spacing/title with `ViewThatFits` fallbacks for 375 pt widths; only backdrop/background fills use `.ignoresSafeArea()`.
 - [x] **`review-animations` / `interrupt-ui`** — 0 P0/P1: depth map view appears from the existing debounced preview path with no blocking modal; tap-to-focus band updates immediately and remains interruptible; existing Reduce Motion paths unchanged; no implicit animation without value.
 - [x] **`break-ui`** — 0 P0/P1: missing preview/depth shows `Building depth map…` placeholder; 4 tiers fit a 2×2 grid; 5 resolution presets fit 2 columns with `minimumScaleFactor`; long stock/lens titles fall back via `ViewThatFits` in `DarkroomTopBar`; AX sizes hide subtitle and keep 44 pt targets; legend/focus chip fit 375 pt canvas widths; missing refocus value shows `TAP TO FOCUS`.
+
+---
+
+## Stage 9B-Fix-2B — `capture:render-nativefilm` Hang Root-Cause Fix & Granular Render Breadcrumbs
+
+**Status:** 🟡 In Progress — P0 device hang on **Stage 9B-Fix-2** (`da9a19c`): shutter in Native Film spun indefinitely, no image; Settings crash breadcrumb `previous session stopped during capture:render-nativefilm`; wireless `syslog` showed `AVCaptureVideoDataOutput` still at 24.9 fps (process alive). **Fence:** single-stream (no Wave B parallel workers); hang/deadlock/GPU-stall fixes + granular breadcrumbs/logging/error surfacing + tests only. No Stage 9C visual redesign.
+
+> **Budget:** **8 code files** (7 app/source + 1 test, ≤ 8 cap), code diff **+880 / −141 (739 net LOC ≤ 800 cap)**.
+
+### 1. Root-cause fixes across the `capture:render-nativefilm` call graph
+
+- [x] **`DepthInferenceWatchdog.swift` (true timeout).** The old race wrapped the blocking CoreML worker operation in `withTaskGroup`; `MLModel(contentsOf:)` / `makeState()` / `prediction(from:using:)` cannot be cancelled once started, so the group waited for the stuck child before returning — the 15 s / 35 s watchdog never bounded the wait and the capture task hung inside `renderAndSaveFilmV2`. Replaced with a lock-protected first-wins `CheckedContinuation` race (`RaceBox`) + `onTimeout` / `onLateFinish` callbacks: a stalled CoreML call returns `.timedOut` promptly and the abandoned op is reported when it finally returns.
+- [x] **`DepthPro2CoreMLEstimator.swift` (stall guard + memory fit + bounded loads + FOV guard).** Lock-protected `WorkerStallCounter` counts worker ops that outlived their watchdog (increment runs synchronously inside the watchdog's winning critical section before the caller resumes with `.timedOut`, decrement only after the abandoned op returns, so the mark can never leak or be bypassed); while non-zero every new CoreML op (load / predict / FOV) fails fast with `.timedOut` so a wedged op can never queue a second stall behind it and `estimateMetricDepth` falls back to `NativeDepthFallback` immediately. `loadModelIfNeeded` now steps the resolution bucket down to what **currently available** memory can hold (`memoryFittedFunction`, 70 % of `os_proc_available_memory()`; 640×360 minimum, otherwise fail-fast fallback — prevents L/H+ / 1280×720 Jetsam). `loadModelSync` is bounded to preferred + one lower bucket + one package-default attempt and surfaces the real CoreML error. `depthpro2-fov` head is skipped when missing, when the worker is wedged, or when < 600 MB is free.
+- [x] **`GuidedDepthUpsampler.swift` + `GuidedDepthUpsampler.metal`.** Radius capped at 2 (≤ 25 taps/pixel; previously allowed 3 = 49 taps), hard 36 MP dispatch budget (covers 6000×4000), guide/output pixel-format + `.shaderRead`/`.shaderWrite` usage validation, explicit `commandBuffer.status == .error || commandBuffer.error != nil` failure, safe zero-dimension guards + clamped `uint` coarse coords, per-row spatial weight precompute + negligible-tap skip.
+- [x] **`MasterRenderCoordinator.swift`.** Full-sensor demosaiced frame moved into `RenderFrameSlot` and released right after the centered crop / 6000 px working cap (≈390 MB freed before film pool + optical heaps at 48 MP); Step 5 exposure copy released before Film V2 finishing; additive `breadcrumb` callback (`decode` → `depth` → `guided` → `film` → `encode`); error surfaced (never swallowed) by `AppState`.
+- [x] **`FilmPipeline.swift`.** `releasePreparedInput(_:)` drops the pool-owned Step 5 exposure copy after optical; `texturePool.drain()` before display readback + HEIC encode (releases Steps 6–15 intermediates); `onPhase` hook emits `encode`; `payload` overload emits `decode`.
+
+### 2. Non-hanging capture guarantee & granular breadcrumbs (`AppState.swift`)
+
+- [x] `defer { isCapturing = false; ActionBreadcrumb.finish() }` retained around the whole shutter task so no error/early return can leave the shutter spinning; `capture:render-nativefilm` coarse marker → granular `capture:render-nativefilm:{decode,depth,guided,optical,film,encode,save}` written synchronously BEFORE each stage → `capture:done` → `complete`.
+- [x] `CaptureStageTracker` emits matching `os.Logger` notices on `CineGlassCapture` (subsystem `com.cineglass.app`) with per-stage `+Nms` and total `Nms` for wireless `syslog`.
+- [x] Errors no longer swallowed: master render failure sets `captureError` ("Optical render failed · …") before Film V2 fallback; Film V2 coordinator `try?` replaced by `do/catch` surfacing `captureError`; missing Metal engine / render failure sets `captureError` so it appears in the viewfinder status banner.
+
+### 3. Regression tests (`Stage9BFix2Tests.swift`, +5 tests)
+
+- [x] 4500×3000 (Auto-48MP crop) guided upsample pass: radius clamped 2, 36 MP budget, finite output, flat 3.5 m interior drift < 0.01 m.
+- [x] End-to-end `MasterRenderCoordinator` Native Film `.cinemaFull` `.fullCinemaExport` with cached coarse depth (guided enabled): valid CGImage/display/encoded bytes, non-zero finite display, phase order `guided < optical < film < encode`.
+- [x] Watchdog bounds a never-resumed (non-cancellable) operation in < 2 s and fires `onTimeout` + `onLateFinish`.
+- [x] `DepthPro2CoreMLEstimator` missing-model / missing-FOV fallback, concurrent `unloadModel` + estimate, `memoryFittedFunction` step-down & rejection.
+- [x] `AppState` shutter error path resets `isCapturing` and publishes `captureError` / `statusNoticeMessage`.
+
+### 4. Validation & gate
+
+- [x] Local Windows: `swiftc -parse` clean on all Swift files; YAML/plist/JSON parse OK; `python -m pytest Tests/PythonReference -q` → **32 passed**; MSL syntax reviewed (`GuidedDepthUpsampler.metal`).
+- [x] Read-only `verifier` **PASS** (round 2; round 1 BLOCKED on P1 out-of-order/racy watchdog `onTimeout`/`onLateFinish` callbacks that could leak or bypass the stall mark — fixed with synchronous `beforeResume` hook inside the winning critical section + lock-protected synchronous `WorkerStallCounter`; P2 cleanups: exact 70 % memory budget, scoped `opticalRequest` + context extraction before `releasePreparedInput`, identity-crop `depth` marker, doc numbers; remaining P2 notes: AppState render-error test coverage, memory-fit message overwritten by generic fallback copy, cancel-won watchdog decrement clamp — all self-healing/non-blocking).
+- [ ] `macos-15` CI green (0 app Swift / 0 Metal warnings) + `CineGlass-signed-ipa` downloaded to `build/signed-ipa`
+- [ ] Physical iPhone 17 Pro Max verification: Native Film shutter (Auto-48MP Q3 43 crop, H+/L or S/B installed) returns an image; syslog shows `capture:render-nativefilm:*` stage timings; no infinite spin; errors shown in banner.

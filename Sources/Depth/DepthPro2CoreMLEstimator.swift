@@ -117,6 +117,80 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     private var runtimeContinuations: [UUID: AsyncStream<DepthEngineRuntimeSnapshot>.Continuation] = [:]
     /// Bumped by `unloadModel()` so an in-flight background load is discarded instead of retained.
     private var unloadGeneration = 0
+    /// Lock-protected count of blocking CoreML worker operations that outlived their watchdog
+    /// deadline and are still occupying the serial `DepthPro2WorkerQueue` (Stage 9B-Fix-2B).
+    /// While non-zero, new CoreML work fails fast with `timedOut` so a wedged model load / FOV
+    /// compile can never queue a second stall behind it — `estimateMetricDepth` falls back to
+    /// `NativeDepthFallback` at once. The increments/decrements are SYNCHRONOUS (called from the
+    /// watchdog's winning critical section / after the abandoned op returns), never actor hops,
+    /// so an increment can never be reordered behind its matching decrement (which would leak a
+    /// permanent stall mark) and the mark is always visible before the caller sees `.timedOut`.
+    private final class WorkerStallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        var isStalled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return count > 0
+        }
+
+        func increment() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+
+        func decrement() {
+            lock.lock()
+            count = max(count - 1, 0)
+            lock.unlock()
+        }
+    }
+
+    private let workerStall = WorkerStallCounter()
+
+    // MARK: - Worker stall guards (Stage 9B-Fix-2B)
+
+    private func requireHealthyWorker() throws {
+        guard !workerStall.isStalled else {
+            throw DepthEstimationError.timedOut(DepthInferenceWatchdog.fullExportTimeoutSeconds)
+        }
+    }
+
+    private func watchdogCallbacks() -> (
+        onTimeout: @Sendable () -> Void,
+        onLateFinish: @Sendable () -> Void
+    ) {
+        let stall = workerStall
+        return (
+            { stall.increment() },
+            { stall.decrement() }
+        )
+    }
+
+    /// Largest Depth Pro 2 resolution function at or below `function` whose estimated resident
+    /// footprint fits inside `70 %` of the memory currently available to this process, or `nil`
+    /// when even `640×360` does not fit (caller falls back to native depth instead of risking a
+    /// Jetsam kill with L / H+ weights or a 1280×720 bucket).
+    nonisolated static func memoryFittedFunction(
+        _ function: DepthPro2ResolutionFunction,
+        tier: DepthPro2ModelTier,
+        availableBytes: UInt64
+    ) -> DepthPro2ResolutionFunction? {
+        let availableMB = Double(availableBytes) / 1_000_000.0
+        let budgetMB = availableMB * 0.70
+        for candidate in DepthPro2ResolutionFunction.orderedHighToLow
+        where candidate.resolutionRank <= function.resolutionRank {
+            let estimate = Double(
+                DepthPro2TierPolicy.residentMemoryEstimateMB(tier: tier, function: candidate)
+            )
+            if estimate <= budgetMB {
+                return candidate
+            }
+        }
+        return nil
+    }
 
     init(
         modelURL: URL? = nil,
@@ -276,11 +350,16 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         tier: DepthPro2ModelTier,
         preferredFunction: DepthPro2ResolutionFunction
     ) throws -> LoadedDepthModel {
-        for function in functionFallbackOrder(preferred: preferredFunction) {
-            if let configured = try? MLModel(
-                contentsOf: url,
-                configuration: makeConfiguration(functionName: function.functionName)
-            ) {
+        var lastError: Error?
+        // Bounded attempts: the preferred function first, then at most ONE lower safety bucket.
+        // Each `MLModel(contentsOf:)` compiles/loads a multi-hundred-MB graph, so cascading over
+        // all five buckets would multiply a stalled load instead of recovering from it.
+        for function in functionFallbackOrder(preferred: preferredFunction).prefix(2) {
+            do {
+                let configured = try MLModel(
+                    contentsOf: url,
+                    configuration: makeConfiguration(functionName: function.functionName)
+                )
                 let dimensions = resolvedInputDimensions(
                     of: configured,
                     fallbackWidth: function.width,
@@ -293,13 +372,16 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                     inputHeight: dimensions.height,
                     tier: tier
                 )
+            } catch {
+                lastError = error
             }
         }
         // Package default function (no functionName) — e.g. custom local imports.
-        if let defaultModel = try? MLModel(
-            contentsOf: url,
-            configuration: makeConfiguration(functionName: nil)
-        ) {
+        do {
+            let defaultModel = try MLModel(
+                contentsOf: url,
+                configuration: makeConfiguration(functionName: nil)
+            )
             let dimensions = resolvedInputDimensions(of: defaultModel)
             let function = DepthPro2ResolutionFunction.allCases.first(where: {
                 $0.width == dimensions.width && $0.height == dimensions.height
@@ -311,9 +393,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 inputHeight: dimensions.height,
                 tier: tier
             )
+        } catch {
+            lastError = error
         }
+        let detail = lastError?.localizedDescription ?? "unknown CoreML load error"
         throw DepthEstimationError.inferenceFailed(
-            "CoreML could not load \(url.lastPathComponent)."
+            "CoreML could not load \(url.lastPathComponent): \(detail)"
         )
     }
 
@@ -366,7 +451,9 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             lastLoadDurationMs = 0
             return nil
         }
-        let memoryTier = MemoryBudgetMonitor.current().tier
+        try requireHealthyWorker()
+        let memorySnapshot = MemoryBudgetMonitor.current()
+        let memoryTier = memorySnapshot.tier
         let preference = resolvedPreference()
         let desiredFunction = DepthPro2TierPolicy.preferredFunction(
             forPhysicalMemoryBytes: physicalMemoryBytes,
@@ -375,8 +462,27 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             memoryTier: memoryTier,
             preference: preference
         )
+        // Stage 9B-Fix-2B: a static physical-RAM budget is not enough while the 48 MP frame / film
+        // pool is resident. Step the resolution bucket down to what the *currently available*
+        // memory can hold, or fail fast into `NativeDepthFallback` when even 640×360 won't fit.
+        guard let fittedFunction = Self.memoryFittedFunction(
+            desiredFunction,
+            tier: target.tier,
+            availableBytes: memorySnapshot.availableBytes
+        ) else {
+            let neededMB = DepthPro2TierPolicy.residentMemoryEstimateMB(
+                tier: target.tier,
+                function: desiredFunction
+            )
+            let freeMB = Int(memorySnapshot.availableBytes / 1_000_000)
+            let message = "Depth Pro 2 \(target.tier.shortName) needs ~\(neededMB) MB — only \(freeMB) MB free."
+            runtime.loadState = .failed(message)
+            runtime.residentMemoryEstimateMB = nil
+            publishRuntime()
+            throw DepthEstimationError.inferenceFailed(message)
+        }
         if let loaded, loadedModelURL == target.compiledURL, loadedTier == target.tier,
-           loaded.function == desiredFunction {
+           loaded.function == fittedFunction {
             lastLoadDurationMs = loadedLoadMs ?? 0
             return loaded
         }
@@ -384,7 +490,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             clearLoadedModel()
         }
         let generation = unloadGeneration
-        runtime.loadState = .loading(tier: target.tier, function: desiredFunction)
+        runtime.loadState = .loading(tier: target.tier, function: fittedFunction)
         // A new tier/resolution load must never pair the new function with a previous run's ms.
         runtime.lastInferenceMs = nil
         runtime.residentMemoryEstimateMB = nil
@@ -393,13 +499,18 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         let started = ContinuousClock.now
         let timeout = DepthInferenceWatchdog.timeoutSeconds(for: qualityMode)
         let compiledURL = target.compiledURL
+        let callbacks = watchdogCallbacks()
         do {
-            let loadedModel = try await DepthInferenceWatchdog.run(timeoutSeconds: timeout) { [worker] in
+            let loadedModel = try await DepthInferenceWatchdog.run(
+                timeoutSeconds: timeout,
+                onTimeout: callbacks.onTimeout,
+                onLateFinish: callbacks.onLateFinish
+            ) { [worker] in
                 try await worker.run {
                     try Self.loadModelSync(
                         at: compiledURL,
                         tier: target.tier,
-                        preferredFunction: desiredFunction
+                        preferredFunction: fittedFunction
                     )
                 }
             }
@@ -917,9 +1028,15 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         focalLengthPxModel: Double,
         timeoutSeconds: Double
     ) async throws -> ModelDepthOutput {
+        try requireHealthyWorker()
+        let callbacks = watchdogCallbacks()
         let modelBox = QueueConfinedBox(model)
         let inputBox = QueueConfinedBox(inputRGBHalf)
-        return try await DepthInferenceWatchdog.run(timeoutSeconds: timeoutSeconds) { [worker] in
+        return try await DepthInferenceWatchdog.run(
+            timeoutSeconds: timeoutSeconds,
+            onTimeout: callbacks.onTimeout,
+            onLateFinish: callbacks.onLateFinish
+        ) { [worker] in
             try await worker.run {
                 try autoreleasepool {
                     try Self.predictDepth(
@@ -1177,7 +1294,12 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     /// installed or prediction fails (caller falls back to metadata / 50 mm).
     private func equivalentFocalLengthFromFOVHead(input: DepthEstimationInput) async -> Double? {
         let compiledURL = ModelDownloader.compiledFOVModelURL(in: modelsRootDirectory)
-        guard FileManager.default.fileExists(atPath: compiledURL.path),
+        // Never stall a capture on the 91 MB FOV head when the file is missing, the shared
+        // depth worker is wedged, or free memory is too tight to compile it — caller falls back
+        // to model metadata / 50 mm immediately.
+        guard !workerStall.isStalled,
+              MemoryBudgetMonitor.current().availableBytes >= 600_000_000,
+              FileManager.default.fileExists(atPath: compiledURL.path),
               input.width > 0, input.height > 0,
               let sourceRGB = input.rgbLinear,
               sourceRGB.count >= input.width * input.height * 3 else {
@@ -1196,10 +1318,13 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
         do {
             let fovModel = try await loadFOVModelIfNeeded(at: compiledURL)
+            let callbacks = watchdogCallbacks()
             let modelBox = QueueConfinedBox(fovModel)
             let inputBox = QueueConfinedBox(half)
             let degrees = try await DepthInferenceWatchdog.run(
-                timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds
+                timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds,
+                onTimeout: callbacks.onTimeout,
+                onLateFinish: callbacks.onLateFinish
             ) { [worker] in
                 try await worker.run {
                     try autoreleasepool {
@@ -1233,11 +1358,15 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         guard !isFOVModelLoading else {
             throw CancellationError()
         }
+        try requireHealthyWorker()
         isFOVModelLoading = true
         defer { isFOVModelLoading = false }
         let generation = unloadGeneration
+        let callbacks = watchdogCallbacks()
         let boxed = try await DepthInferenceWatchdog.run(
-            timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds
+            timeoutSeconds: DepthInferenceWatchdog.interactiveTimeoutSeconds,
+            onTimeout: callbacks.onTimeout,
+            onLateFinish: callbacks.onLateFinish
         ) { [worker] in
             try await worker.run {
                 try autoreleasepool {

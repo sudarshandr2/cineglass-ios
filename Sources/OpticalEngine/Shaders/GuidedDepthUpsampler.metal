@@ -91,7 +91,8 @@ kernel void guidedDepthPrepareGuideKernel(
     uint fullH = u.image.y;
     uint coarseW = u.image.z;
     uint coarseH = u.image.w;
-    if (coarseW == 0u || coarseH == 0u || gid.x >= coarseW || gid.y >= coarseH) {
+    if (fullW == 0u || fullH == 0u || coarseW == 0u || coarseH == 0u ||
+        gid.x >= coarseW || gid.y >= coarseH) {
         return;
     }
     float fx = (float(gid.x) + 0.5f) * float(fullW) / float(coarseW) - 0.5f;
@@ -113,7 +114,7 @@ kernel void guidedDepthUpsampleKernel(
     uint fullH = u.image.y;
     uint coarseW = u.image.z;
     uint coarseH = u.image.w;
-    if (gid.x >= fullW || gid.y >= fullH) {
+    if (fullW == 0u || fullH == 0u || gid.x >= fullW || gid.y >= fullH) {
         return;
     }
     if (coarseW == 0u || coarseH == 0u) {
@@ -133,11 +134,13 @@ kernel void guidedDepthUpsampleKernel(
     }
 
     float3 centerColor = guidedEncodeColor(guide.read(gid).rgb);
-    int radius = min(max(int(u.params.x), 1), 3);
-    int cx = int(floor(uu + 0.5f));
-    int cy = int(floor(vv + 0.5f));
-    int maxQX = int(coarseW) - 1;
-    int maxQY = int(coarseH) - 1;
+    // Bounded 5×5 joint-bilateral support (radius 1...2): at most 25 taps per pixel even at the
+    // 6000 px / 24 MP export cap, so the dispatch can never stall the Metal watchdog.
+    int radius = min(max(int(u.params.x), 1), 2);
+    int maxQX = max(int(coarseW) - 1, 0);
+    int maxQY = max(int(coarseH) - 1, 0);
+    int cx = clamp(int(floor(uu + 0.5f)), 0, maxQX);
+    int cy = clamp(int(floor(vv + 0.5f)), 0, maxQY);
     float invSpatial = 1.0f / max(2.0f * u.options.x * u.options.x, 1e-6f);
     float invRange = 1.0f / max(2.0f * u.options.y * u.options.y, 1e-8f);
 
@@ -145,17 +148,23 @@ kernel void guidedDepthUpsampleKernel(
     float weightSum = 0.0f;
     for (int dy = -radius; dy <= radius; ++dy) {
         int qy = clamp(cy + dy, 0, maxQY);
+        float dqy = float(qy) - vv;
+        float spatialY = exp(-(dqy * dqy) * invSpatial);
+        if (spatialY < 1e-6f) {
+            continue;
+        }
+        uint uy = uint(qy);
         for (int dx = -radius; dx <= radius; ++dx) {
             int qx = clamp(cx + dx, 0, maxQX);
-            float depth = coarseDepth.read(uint2(uint(qx), uint(qy))).r;
+            uint2 coord = uint2(uint(qx), uy);
+            float depth = coarseDepth.read(coord).r;
             if (!(depth > 0.0f) || isnan(depth) || isinf(depth)) {
                 continue;
             }
-            float3 tapColor = coarseGuide.read(uint2(uint(qx), uint(qy))).rgb;
+            float3 tapColor = coarseGuide.read(coord).rgb;
             float3 deltaColor = tapColor - centerColor;
             float dqx = float(qx) - uu;
-            float dqy = float(qy) - vv;
-            float spatialWeight = exp(-(dqx * dqx + dqy * dqy) * invSpatial);
+            float spatialWeight = exp(-(dqx * dqx) * invSpatial) * spatialY;
             float rangeWeight = exp(-dot(deltaColor, deltaColor) * invRange);
             float weight = spatialWeight * rangeWeight;
             acc += weight * depth;

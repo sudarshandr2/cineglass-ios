@@ -157,7 +157,8 @@ actor FilmPipeline {
         stock: FilmStockProfile,
         metadata: CaptureMetadata? = nil,
         overrides: LabTimingOverrides = LabTimingOverrides(),
-        pipelineTag: String = "FilmV2"
+        pipelineTag: String = "FilmV2",
+        onPhase: (@Sendable (String) -> Void)? = nil
     ) async throws -> FilmRenderOutput {
         try await renderCore(
             inputTexture: linearTexture,
@@ -165,7 +166,8 @@ actor FilmPipeline {
             metadata: metadata,
             overrides: overrides,
             pipelineTag: pipelineTag,
-            priorMilliseconds: 0
+            priorMilliseconds: 0,
+            onPhase: onPhase
         )
     }
 
@@ -174,11 +176,13 @@ actor FilmPipeline {
         payload: CapturedFramePayload,
         stock: FilmStockProfile,
         overrides: LabTimingOverrides = LabTimingOverrides(),
-        pipelineTag: String = "FilmV2"
+        pipelineTag: String = "FilmV2",
+        onPhase: (@Sendable (String) -> Void)? = nil
     ) async throws -> FilmRenderOutput {
         let clock = ContinuousClock()
         let start = clock.now
         let metalDevice = device
+        onPhase?("decode")
         let linearTexture: MTLTexture = try autoreleasepool {
             try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice)
         }
@@ -189,7 +193,8 @@ actor FilmPipeline {
             metadata: payload.metadata,
             overrides: overrides,
             pipelineTag: pipelineTag,
-            priorMilliseconds: demosaicMilliseconds
+            priorMilliseconds: demosaicMilliseconds,
+            onPhase: onPhase
         )
     }
 
@@ -256,14 +261,24 @@ actor FilmPipeline {
     /// scene-linear texture produced by the optical engine.
     func finishFromLinearExposure(
         linearTexture: MTLTexture,
-        context: FilmSessionContext
+        context: FilmSessionContext,
+        onPhase: (@Sendable (String) -> Void)? = nil
     ) async throws -> FilmRenderOutput {
         defer { texturePool.drain() }
         return try await finishPhase(
             linearTexture: linearTexture,
             context: context,
-            recycleInput: false
+            recycleInput: false,
+            onPhase: onPhase
         )
+    }
+
+    /// Releases the Step 5 scene-linear exposure copy owned by `texturePool` once the optical
+    /// engine has consumed it (216 MB at the 6000 px / 24 MP cap) so the Film V2 finishing phase
+    /// does not stack on top of it. `context` stays valid for `finishFromLinearExposure`.
+    func releasePreparedInput(_ exposure: FilmLinearExposure) {
+        texturePool.recycle(exposure.linearTexture)
+        texturePool.drain()
     }
 
     // MARK: Split phase implementations
@@ -274,7 +289,8 @@ actor FilmPipeline {
         metadata: CaptureMetadata?,
         overrides: LabTimingOverrides,
         pipelineTag: String,
-        priorMilliseconds: Double
+        priorMilliseconds: Double,
+        onPhase: (@Sendable (String) -> Void)? = nil
     ) async throws -> FilmRenderOutput {
         defer { texturePool.drain() }
         let prepared = try await preparePhase(
@@ -288,7 +304,8 @@ actor FilmPipeline {
         return try await finishPhase(
             linearTexture: prepared.linearTexture,
             context: prepared.context,
-            recycleInput: true
+            recycleInput: true,
+            onPhase: onPhase
         )
     }
 
@@ -390,7 +407,8 @@ actor FilmPipeline {
     private func finishPhase(
         linearTexture: MTLTexture,
         context: FilmSessionContext,
-        recycleInput: Bool
+        recycleInput: Bool,
+        onPhase: (@Sendable (String) -> Void)? = nil
     ) async throws -> FilmRenderOutput {
         let clock = ContinuousClock()
         let finishStart = clock.now
@@ -553,6 +571,10 @@ actor FilmPipeline {
         }
         try await commitAndWait(exportCommandBuffer)
         texturePool.recycle(current)
+        // Release every recycled Steps 6–15 intermediate (px × 16 B each — hundreds of MB at
+        // 24 MP) before the CPU display readback + HEIC encode allocate their own buffers.
+        texturePool.drain()
+        onPhase?("encode")
 
         // --- Preview CGImage + encoded HEIF/JPEG with custom EXIF ------------------
         guard let displayRGB = Self.readDisplayRGB(from: display) else {

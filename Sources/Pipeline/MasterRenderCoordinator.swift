@@ -97,35 +97,40 @@ final class MasterRenderCoordinator: Sendable {
         payload: CapturedFramePayload,
         request: RenderRequest,
         cachedDepthMap: MetricDepthMap? = nil,
-        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
+        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil,
+        breadcrumb: (@Sendable (String) -> Void)? = nil
     ) async throws -> MasterRenderResult {
         let clock = ContinuousClock()
         let start = clock.now
         guard let metalDevice = MTLCreateSystemDefaultDevice() else {
             throw MasterRenderError.metalUnavailable
         }
-        let inputTexture: MTLTexture
+        breadcrumb?("decode")
+        var decoded: MTLTexture?
         do {
             // `.up`: decode the raw landscape sensor buffer so `captureCropGeometry` applies the
             // single centered capture-orientation rotation + focal/aspect crop (Stage 9B-Fix-1B2).
-            inputTexture = try autoreleasepool {
+            decoded = try autoreleasepool {
                 try RawDemosaic.makeLinearTexture(from: payload, device: metalDevice, orientationOverride: .up)
             }
         } catch {
             throw MasterRenderError.invalidInput(error.localizedDescription)
         }
         let demosaicMilliseconds = OpticalPipeline.milliseconds(from: start, to: clock.now)
+        let frame = RenderFrameSlot(decoded)
+        decoded = nil
         var depthArchive: DepthMapArchive?
         if let depthData = payload.depthMapData {
             depthArchive = try? PropertyListDecoder().decode(DepthMapArchive.self, from: depthData)
         }
         return try await renderResolved(
-            inputTexture: inputTexture,
+            frame: frame,
             metadata: payload.metadata,
             depthMap: cachedDepthMap,
             depthArchive: depthArchive,
             request: request,
             progress: progress,
+            breadcrumb: breadcrumb,
             demosaicMilliseconds: demosaicMilliseconds
         )
     }
@@ -181,7 +186,8 @@ final class MasterRenderCoordinator: Sendable {
         depthMap: MetricDepthMap? = nil,
         metadata: CaptureMetadata? = nil,
         request: RenderRequest,
-        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil
+        progress: (@Sendable (OpticalStageProgress) -> Void)? = nil,
+        breadcrumb: (@Sendable (String) -> Void)? = nil
     ) async throws -> MasterRenderResult {
         guard width > 0, height > 0, linearRGB.count == width * height * 3 else {
             throw MasterRenderError.invalidInput("Linear RGB buffer must be width * height * 3.")
@@ -189,14 +195,17 @@ final class MasterRenderCoordinator: Sendable {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw MasterRenderError.metalUnavailable
         }
-        let inputTexture = try Self.makeLinearTexture(rgb: linearRGB, width: width, height: height, device: device)
+        var decoded: MTLTexture? = try Self.makeLinearTexture(rgb: linearRGB, width: width, height: height, device: device)
+        let frame = RenderFrameSlot(decoded)
+        decoded = nil
         return try await renderResolved(
-            inputTexture: inputTexture,
+            frame: frame,
             metadata: metadata,
             depthMap: depthMap,
             depthArchive: nil,
             request: request,
             progress: progress,
+            breadcrumb: breadcrumb,
             demosaicMilliseconds: 0
         )
     }
@@ -212,16 +221,20 @@ final class MasterRenderCoordinator: Sendable {
     }
 
     private func renderResolved(
-        inputTexture: sending MTLTexture,
+        frame: RenderFrameSlot,
         metadata: CaptureMetadata?,
         depthMap: MetricDepthMap?,
         depthArchive: DepthMapArchive?,
         request: RenderRequest,
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
-        let sourceWidth = max(inputTexture.width, 1)
-        let sourceHeight = max(inputTexture.height, 1)
+        guard var sourceTexture = frame.texture else {
+            throw MasterRenderError.invalidInput("Decoded frame texture was released before render.")
+        }
+        let sourceWidth = max(sourceTexture.width, 1)
+        let sourceHeight = max(sourceTexture.height, 1)
         // A non-landscape-right capture orientation also needs the centered geometry pass: the
         // coordinator decodes RAW `.up` (raw landscape buffer), so `.portrait` / `.landscapeLeft`
         // / `.portraitUpsideDown` must go through `captureCropGeometry` to land upright.
@@ -274,30 +287,42 @@ final class MasterRenderCoordinator: Sendable {
             if let depthMap {
                 fullDepthMap = depthMap
             } else if !isIdentityCrop, request.mode != .filmOnly {
+                breadcrumb?("depth")
                 let targetFocal35mm = metadata?.exifFocalLength35mm ?? request.lens.equivalentFocalLength35mm
                 let fullFrameFocal35mm = request.fullFrameFocalLength35mm
                     ?? (targetFocal35mm / max(geometry.cropZoomFactor, 1.0))
                 fullDepthMap = try await opticalPipeline.estimateMetricDepth(
-                    from: QueueConfinedBox(inputTexture),
+                    from: QueueConfinedBox(sourceTexture),
                     exifFocalLength35mm: fullFrameFocal35mm,
                     depthArchive: depthArchive,
                     qualityTier: request.qualityTier
                 )
             } else {
+                if isIdentityCrop, request.mode != .filmOnly {
+                    // Identity crop: `OpticalPipeline.render` estimates depth internally after the
+                    // `guided` marker; emit the stage marker for stream completeness.
+                    breadcrumb?("depth")
+                }
                 fullDepthMap = nil
             }
 
             let textureToRender: MTLTexture
             if isIdentityCrop {
-                textureToRender = inputTexture
+                textureToRender = sourceTexture
             } else {
                 textureToRender = try await opticalPipeline.cropResample(
-                    texture: inputTexture,
+                    texture: sourceTexture,
                     cropNormalized: rect,
                     rotationSteps: geometry.rotationSteps,
                     targetWidth: targetWidth,
                     targetHeight: targetHeight
                 )
+                // Stage 9B-Fix-2B: the full-sensor demosaiced frame (≈390 MB at 48 MP) is dead
+                // once the centered crop exists; drop every reference before film / optical
+                // allocate their 24 MP heaps. Reassigning `sourceTexture` (the last strong local
+                // binding of the full-sensor frame) releases it immediately, not at scope exit.
+                frame.texture = nil
+                sourceTexture = textureToRender
             }
 
             // Crop/rotate the cached depth map to match the rendered crop exactly — but keep the
@@ -360,6 +385,7 @@ final class MasterRenderCoordinator: Sendable {
                 depthArchive: depthArchive,
                 request: croppedRequest,
                 progress: progress,
+                breadcrumb: breadcrumb,
                 demosaicMilliseconds: demosaicMilliseconds
             )
             // Return the full-sensor depth map for caching; only the working copy was cropped.
@@ -397,7 +423,7 @@ final class MasterRenderCoordinator: Sendable {
             )
             if max(sourceWidth, sourceHeight) > cap {
                 let resized = try await opticalPipeline.readDownsampledTextureRGB(
-                    inputTexture,
+                    sourceTexture,
                     maxLongEdge: cap
                 )
                 let workingTexture: MTLTexture = try autoreleasepool {
@@ -408,6 +434,9 @@ final class MasterRenderCoordinator: Sendable {
                         device: device
                     )
                 }
+                frame.texture = nil
+                // Releases the over-cap full-sensor frame immediately (last local binding).
+                sourceTexture = workingTexture
                 // Tap-to-focus pixels are expressed in source-sensor coordinates: rescale them
                 // into the capped working texture so retroactive focus stays on the tapped subject.
                 let scaleX = Double(resized.width) / Double(sourceWidth)
@@ -428,17 +457,19 @@ final class MasterRenderCoordinator: Sendable {
                     depthArchive: depthArchive,
                     request: workingRequest,
                     progress: progress,
+                    breadcrumb: breadcrumb,
                     demosaicMilliseconds: demosaicMilliseconds
                 )
             }
         }
         return try await dispatchResolved(
-            inputTexture: inputTexture,
+            inputTexture: sourceTexture,
             metadata: metadata,
             depthMap: depthMap,
             depthArchive: depthArchive,
             request: request,
             progress: progress,
+            breadcrumb: breadcrumb,
             demosaicMilliseconds: demosaicMilliseconds
         )
     }
@@ -482,6 +513,7 @@ final class MasterRenderCoordinator: Sendable {
         depthArchive: DepthMapArchive?,
         request: RenderRequest,
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
         switch request.mode {
@@ -490,7 +522,8 @@ final class MasterRenderCoordinator: Sendable {
                 inputTexture: inputTexture,
                 metadata: metadata,
                 request: request,
-                demosaicMilliseconds: demosaicMilliseconds
+                demosaicMilliseconds: demosaicMilliseconds,
+                breadcrumb: breadcrumb
             )
         case .opticalOnly:
             return try await runOpticalOnly(
@@ -500,6 +533,7 @@ final class MasterRenderCoordinator: Sendable {
                 depthArchive: depthArchive,
                 request: request,
                 progress: progress,
+                breadcrumb: breadcrumb,
                 demosaicMilliseconds: demosaicMilliseconds
             )
         case .cinemaFull:
@@ -510,6 +544,7 @@ final class MasterRenderCoordinator: Sendable {
                 depthArchive: depthArchive,
                 request: request,
                 progress: progress,
+                breadcrumb: breadcrumb,
                 demosaicMilliseconds: demosaicMilliseconds
             )
         }
@@ -519,8 +554,10 @@ final class MasterRenderCoordinator: Sendable {
         inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
         request: RenderRequest,
-        demosaicMilliseconds: Double
+        demosaicMilliseconds: Double,
+        breadcrumb: (@Sendable (String) -> Void)?
     ) async throws -> MasterRenderResult {
+        breadcrumb?("film")
         let film: FilmRenderOutput
         do {
             film = try await filmPipeline.render(
@@ -528,7 +565,8 @@ final class MasterRenderCoordinator: Sendable {
                 stock: request.stock,
                 metadata: metadata,
                 overrides: request.overrides,
-                pipelineTag: PipelineMode.filmOnly.pipelineTag
+                pipelineTag: PipelineMode.filmOnly.pipelineTag,
+                onPhase: breadcrumb
             )
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
@@ -560,6 +598,7 @@ final class MasterRenderCoordinator: Sendable {
         depthArchive: DepthMapArchive?,
         request: RenderRequest,
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
         let opticalRequest = OpticalRenderRequest(
@@ -585,6 +624,9 @@ final class MasterRenderCoordinator: Sendable {
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
             captureRefinedDepth: request.qualityTier == .interactivePreview
         )
+        if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
+            breadcrumb?("guided")
+        }
         let optical: OpticalRenderResult
         do {
             optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
@@ -602,6 +644,7 @@ final class MasterRenderCoordinator: Sendable {
         }
         // Stage 9A P0: clamp every display sample to a finite [0, 1] before CGImage / HEIC encoding.
         let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA).map(PhotoKitSaver.sanitizedDisplayValue)
+        breadcrumb?("encode")
         let cgImage: CGImage
         do {
             cgImage = try autoreleasepool {
@@ -654,6 +697,7 @@ final class MasterRenderCoordinator: Sendable {
         depthArchive: DepthMapArchive?,
         request: RenderRequest,
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
         // Film V2 Steps 2-5: Light Analysis → Lab Timing → CAT16 + Virtual Exposure.
@@ -670,43 +714,59 @@ final class MasterRenderCoordinator: Sendable {
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }
-        // Optical Stages 1-23 operate on scene-linear exposed light.
-        let opticalRequest = OpticalRenderRequest(
-            linearTexture: prepared.linearTexture,
-            lens: request.lens,
-            aperture: request.aperture,
-            focusTapX: request.focusTapX,
-            focusTapY: request.focusTapY,
-            manualFocusDistanceMeters: request.manualFocusDistanceMeters,
-            manualFocalLengthMM: request.manualFocalLengthMM,
-            maxCoCPx: request.maxCoCPx,
-            qualityTier: request.qualityTier,
-            backgroundSamples: request.backgroundSamplesOverride,
-            foregroundSamples: request.foregroundSamplesOverride,
-            rlIterations: nil,
-            applyGlare: request.applyGlare,
-            applyDistortion: request.applyDistortion,
-            produceDisplayOutput: false,
-            depthMap: depthMap,
-            depthArchive: depthArchive,
-            exifFocalLength35mm: metadata?.exifFocalLength35mm,
-            depthRGBLinear: nil,
-            guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
-            captureRefinedDepth: request.qualityTier == .interactivePreview
-        )
+        // Optical Stages 1-23 operate on scene-linear exposed light. The request (which retains
+        // `prepared.linearTexture`) is scoped to this block so its reference is released right
+        // after the optical render completes, before `releasePreparedInput`.
         let optical: OpticalRenderResult
         do {
-            optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
-        } catch {
-            throw MasterRenderError.renderingFailed(error.localizedDescription)
+            let opticalRequest = OpticalRenderRequest(
+                linearTexture: prepared.linearTexture,
+                lens: request.lens,
+                aperture: request.aperture,
+                focusTapX: request.focusTapX,
+                focusTapY: request.focusTapY,
+                manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+                manualFocalLengthMM: request.manualFocalLengthMM,
+                maxCoCPx: request.maxCoCPx,
+                qualityTier: request.qualityTier,
+                backgroundSamples: request.backgroundSamplesOverride,
+                foregroundSamples: request.foregroundSamplesOverride,
+                rlIterations: nil,
+                applyGlare: request.applyGlare,
+                applyDistortion: request.applyDistortion,
+                produceDisplayOutput: false,
+                depthMap: depthMap,
+                depthArchive: depthArchive,
+                exifFocalLength35mm: metadata?.exifFocalLength35mm,
+                depthRGBLinear: nil,
+                guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
+                captureRefinedDepth: request.qualityTier == .interactivePreview
+            )
+            if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
+                breadcrumb?("guided")
+            }
+            do {
+                optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
+            } catch {
+                throw MasterRenderError.renderingFailed(error.localizedDescription)
+            }
         }
+        // Extract the context first so `prepared` (which retains the Step 5 exposure texture) is
+        // no longer referenced after `releasePreparedInput`.
+        let context = prepared.context
+        // Stage 9B-Fix-2B: the Step 5 scene-linear exposure copy (pool-owned, px × 16 B —
+        // 216 MB at the 24 MP cap) is dead once the optical engine has produced its own result;
+        // release it before the finishing phase allocates its Steps 6–15 intermediates.
+        await filmPipeline.releasePreparedInput(prepared)
         // Film V2 Steps 6-15: Halation → Negative/DIR/Grain/Fade → Print → Viewing →
         // Oklab Hunt → Dye Matrix + Export (EXIF pipeline "Optical23+FilmV2").
+        breadcrumb?("film")
         let film: FilmRenderOutput
         do {
             film = try await filmPipeline.finishFromLinearExposure(
                 linearTexture: optical.linearTexture,
-                context: prepared.context
+                context: context,
+                onPhase: breadcrumb
             )
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
@@ -732,6 +792,17 @@ final class MasterRenderCoordinator: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Single-owner slot for the full-sensor demosaiced frame so the coordinator can drop it as
+    /// soon as the centered crop / working-cap texture exists (frees ≈390 MB for a 48 MP capture
+    /// before the film pool and optical heaps allocate).
+    private final class RenderFrameSlot: @unchecked Sendable {
+        var texture: MTLTexture?
+
+        init(_ texture: MTLTexture?) {
+            self.texture = texture
+        }
+    }
 
     private static func makeLinearTexture(
         rgb: [Float],

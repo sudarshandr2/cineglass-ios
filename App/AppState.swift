@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import Observation
+import os
 import UIKit
 
 /// MainActor coordinator for the CineGlass viewfinder.
@@ -1619,7 +1620,9 @@ final class AppState {
                     allowsAuto48MPReadout: !hasExplicitResolutionSelection
                 )
                 cameraError = nil
-                ActionBreadcrumb.write("capture:render-\(mode.rawValue)")
+                ActionBreadcrumb.write(
+                    mode == .nativeFilm ? "capture:render-nativefilm" : "capture:render-\(mode.rawValue)"
+                )
                 switch mode {
                 case .processZero:
                     await captureProcessZero(payload: payload, framing: framing)
@@ -1632,7 +1635,7 @@ final class AppState {
                 case .appleProRAW, .appleMaxProcessed:
                     await saveDirectAppleCapture(payload: payload, mode: mode, framing: framing)
                 }
-                ActionBreadcrumb.write("capture:persist")
+                ActionBreadcrumb.write("capture:done")
                 await refreshTelemetry()
             } catch {
                 captureError = (error as? CameraError)?.errorDescription ?? error.localizedDescription
@@ -1798,6 +1801,13 @@ final class AppState {
             await renderAndSaveFilmV2(payload: payload, framing: framing)
             return
         }
+        let tracker = CaptureStageTracker()
+        let breadcrumb: @Sendable (String) -> Void = { stage in tracker.mark(stage) }
+        // `OpticalPipeline` emits Stage 6 only after the guided depth pass finishes, so the
+        // first Stage 6 progress event is the exact moment the 23-stage optical graph begins.
+        let progress: @Sendable (OpticalStageProgress) -> Void = { event in
+            if event.stage == 6 { tracker.mark("optical") }
+        }
         let request = RenderRequest(
             mode: pipelineMode,
             stock: stock,
@@ -1820,9 +1830,17 @@ final class AppState {
         )
         let result: MasterRenderResult
         do {
-            result = try await coordinator.render(payload: payload, request: request)
+            result = try await coordinator.render(
+                payload: payload,
+                request: request,
+                progress: progress,
+                breadcrumb: breadcrumb
+            )
         } catch {
-            await renderAndSaveFilmV2(payload: payload, framing: framing)
+            // Never swallow a Metal / depth / film failure: surface it in the viewfinder banner
+            // and still fall back to Film V2 so the capture produces an image.
+            captureError = "Optical render failed · \(error.localizedDescription)"
+            await renderAndSaveFilmV2(payload: payload, framing: framing, stage: tracker)
             return
         }
         // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
@@ -1832,6 +1850,7 @@ final class AppState {
         depthRuntime = await estimator.runtimeSnapshot()
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
         lastThumbnailData = result.encodedData ?? payload.heifData
+        tracker.mark("save")
         await persistCaptureSession(payload: payload, depthMap: result.depthMap, framing: framing)
         await saveCaptureToPhotos(
             encodedData: result.encodedData,
@@ -1935,8 +1954,15 @@ final class AppState {
     /// summary, persists the session (always, including render-failure paths), then saves the
     /// rendered HEIC/JPEG + untouched RAW DNG + custom EXIF through PhotoKit. A Film V2 or Photos
     /// failure never drops the captured preview.
-    private func renderAndSaveFilmV2(payload: CapturedFramePayload, framing: CaptureFraming) async {
+    private func renderAndSaveFilmV2(
+        payload: CapturedFramePayload,
+        framing: CaptureFraming,
+        stage existingTracker: CaptureStageTracker? = nil
+    ) async {
+        let tracker = existingTracker ?? CaptureStageTracker()
+        let breadcrumb: @Sendable (String) -> Void = { stage in tracker.mark(stage) }
         guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
+            captureError = "Film V2 Metal engine unavailable · showing RAW preview."
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -1973,24 +1999,40 @@ final class AppState {
                 focusPointNormalized: nil,
                 fullFrameFocalLength35mm: framing.physicalBaseFocalMm
             )
-            if let result = try? await coordinator.render(payload: payload, request: request),
-               let film = result.filmRender {
-                lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: film)
-                lastThumbnailData = film.encodedData ?? payload.heifData
-                await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
-                await saveCaptureToPhotos(
-                    encodedData: film.encodedData,
-                    rawDNGData: payload.rawDNGData,
-                    rawIsPrimary: false,
-                    missingDataNotice: "Film V2 rendered, but export encoding failed."
+            do {
+                let result = try await coordinator.render(
+                    payload: payload,
+                    request: request,
+                    breadcrumb: breadcrumb
                 )
-                return
+                if let film = result.filmRender {
+                    lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: film)
+                    lastThumbnailData = film.encodedData ?? payload.heifData
+                    tracker.mark("save")
+                    await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+                    await saveCaptureToPhotos(
+                        encodedData: film.encodedData,
+                        rawDNGData: payload.rawDNGData,
+                        rawIsPrimary: false,
+                        missingDataNotice: "Film V2 rendered, but export encoding failed."
+                    )
+                    return
+                }
+                captureError = "Film V2 render returned no image."
+            } catch {
+                captureError = "Film V2 render failed · \(error.localizedDescription)"
             }
         }
         let render: FilmRenderOutput
         do {
-            render = try await pipeline.render(payload: payload, stock: stock, overrides: overrides)
+            render = try await pipeline.render(
+                payload: payload,
+                stock: stock,
+                overrides: overrides,
+                onPhase: breadcrumb
+            )
         } catch {
+            captureError = "Film V2 render failed · \(error.localizedDescription)"
             lastCapture = CaptureSummary(payload: payload)
             lastThumbnailData = payload.heifData
             await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
@@ -2006,6 +2048,7 @@ final class AppState {
 
         lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
         lastThumbnailData = render.encodedData ?? payload.heifData
+        tracker.mark("save")
         await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
         await saveCaptureToPhotos(
             encodedData: render.encodedData,
@@ -2210,6 +2253,43 @@ final class AppState {
         } else {
             cameraError = .configurationFailed(error.localizedDescription)
         }
+    }
+}
+
+/// Granular, synchronous per-stage breadcrumb + `os.Logger` timing for the Native Film capture
+/// render (`capture:render-nativefilm:*`, visible in wireless `syslog`). Each `mark` overwrites
+/// `last_action_breadcrumb.txt` BEFORE the stage starts, so a device that dies, jetsams or stalls
+/// mid-render leaves the exact stage (e.g. `capture:render-nativefilm:guided`) behind.
+final class CaptureStageTracker: @unchecked Sendable {
+    static let logger = Logger(subsystem: "com.cineglass.app", category: "CineGlassCapture")
+
+    private let lock = NSLock()
+    private let start = ContinuousClock.now
+    private var lastMark = ContinuousClock.now
+
+    func mark(_ stage: String) {
+        let now = ContinuousClock.now
+        lock.lock()
+        let stageMS = Self.milliseconds(from: lastMark, to: now)
+        let totalMS = Self.milliseconds(from: start, to: now)
+        lastMark = now
+        lock.unlock()
+        let marker = "capture:render-nativefilm:\(stage)"
+        ActionBreadcrumb.write(marker)
+        Self.logger.notice(
+            "\(marker, privacy: .public) +\(Int(stageMS))ms total \(Int(totalMS))ms"
+        )
+    }
+
+    private static func milliseconds(
+        from start: ContinuousClock.Instant,
+        to end: ContinuousClock.Instant
+    ) -> Double {
+        let components = start.duration(to: end).components
+        let seconds = Double(components.seconds) * 1_000.0
+        let attoseconds = Double(components.attoseconds) / 1_000_000_000_000_000.0
+        let value = seconds + attoseconds
+        return value.isFinite ? max(value, 0) : 0
     }
 }
 
