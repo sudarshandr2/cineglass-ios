@@ -615,6 +615,14 @@ final class OpticalTelemetryRecorder: @unchecked Sendable {
         return lastStatus
     }
 
+    /// Stage currently being recorded (used by the terminal `optical:cancelled` / `optical:error`
+    /// breadcrumbs so a disappeared render names the exact stage it stopped at).
+    var currentStageLabel: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentStage
+    }
+
     var lastFailureDescription: String? {
         lock.lock()
         defer { lock.unlock() }
@@ -861,9 +869,10 @@ actor OpticalPipeline {
         _ stage: String,
         elapsedMilliseconds: Double,
         recorder: OpticalTelemetryRecorder,
+        recorderStage: String? = nil,
         details: String
     ) {
-        let snapshot = recorder.snapshot(stage)
+        let snapshot = recorder.snapshot(recorderStage ?? stage)
         let gpuText = snapshot.gpuMilliseconds > 0
             ? String(format: "%.1f", snapshot.gpuMilliseconds)
             : "0"
@@ -1045,16 +1054,48 @@ actor OpticalPipeline {
             "optical:enter dims=\(request.linearTexture.width)x\(request.linearTexture.height) lens=\(request.lens.id) aperture=\(apertureText) tier=\(request.qualityTier.rawValue) guided=\(String(format: "%.2f", request.guidedDepthUpsampleStrength)) unloadAfterGuided=\(request.unloadDepthModelAfterGuided) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
             flushImmediately: true
         )
+        // Stage 9B-Fix-3D terminal guard: every `optical:enter` line must be paired with a
+        // terminal line (`optical:done` on success, `optical:cancelled` on task cancellation,
+        // `optical:error` on any thrown failure). If the task unwinds through a cancellation
+        // path that never reaches `performRender`'s end, the `defer` still emits
+        // `optical:cancelled` flush-immediately so a render can never disappear silently.
+        let dimsText = "\(request.linearTexture.width)x\(request.linearTexture.height)"
+        var loggedTerminal = false
+        defer {
+            if !loggedTerminal {
+                let elapsed = Self.milliseconds(from: start, to: ContinuousClock.now)
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .warning,
+                    "optical:cancelled elapsedMs=\(Int(elapsed.rounded())) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) stage=\(recorder.currentStageLabel) reason=unterminated ramMB=\(AppSessionLogger.currentPhysFootprintMB()) dims=\(dimsText) commandBufferError=\(recorder.lastFailureDescription ?? "none")",
+                    flushImmediately: true
+                )
+            }
+        }
         do {
-            return try await OpticalTelemetryContext.$recorder.withValue(recorder) {
+            let result = try await OpticalTelemetryContext.$recorder.withValue(recorder) {
                 try await self.performRender(request: request, progress: progress, recorder: recorder)
             }
+            // `performRender` logs `optical:done` as its terminal line before returning.
+            loggedTerminal = true
+            return result
+        } catch is CancellationError {
+            loggedTerminal = true
+            let elapsed = Self.milliseconds(from: start, to: ContinuousClock.now)
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .warning,
+                "optical:cancelled elapsedMs=\(Int(elapsed.rounded())) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) stage=\(recorder.currentStageLabel) reason=task-cancelled ramMB=\(AppSessionLogger.currentPhysFootprintMB()) dims=\(dimsText) commandBufferError=\(recorder.lastFailureDescription ?? "none")",
+                flushImmediately: true
+            )
+            throw CancellationError()
         } catch {
+            loggedTerminal = true
             let elapsed = Self.milliseconds(from: start, to: ContinuousClock.now)
             AppSessionLogger.shared.log(
                 .capture,
                 level: .error,
-                "optical:error elapsedMs=\(Int(elapsed.rounded())) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) error=\(error.localizedDescription) commandBufferError=\(recorder.lastFailureDescription ?? "none")",
+                "optical:error elapsedMs=\(Int(elapsed.rounded())) status=\(recorder.lastStatusLabel) buffers=\(recorder.totalBufferCount) stage=\(recorder.currentStageLabel) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) dims=\(dimsText) error=\(error.localizedDescription) commandBufferError=\(recorder.lastFailureDescription ?? "none")",
                 flushImmediately: true
             )
             throw error
@@ -1075,6 +1116,12 @@ actor OpticalPipeline {
         guard sourceWidth > 0, sourceHeight > 0 else {
             throw OpticalPipelineError.invalidInput("Input texture has zero dimensions.")
         }
+        // Stage 9B-Fix-3D: cancelled Darkroom preview tasks (every slider edit calls
+        // `previewTask?.cancel()` while an in-flight render keeps running through the shared
+        // optical actors) exit at stage boundaries with a typed `CancellationError` that
+        // `render` logs as `optical:cancelled` instead of piling superseded renders onto the
+        // shared CoC / PSF / optical command queues.
+        try Task.checkCancellation()
 
         // --- Stages 1-5: metric depth ------------------------------------------
         emit(progress, 1, "Running Global Metric Depth Baseline")
@@ -1164,6 +1211,7 @@ actor OpticalPipeline {
         // Refine the coarse Depth Pro 2 metric depth map against the full-resolution cropped RGB
         // guide before focus/CoC so bokeh edges snap onto thin stems, hair and high-contrast
         // silhouettes instead of bleeding through a coarse bilinear upsample.
+        try Task.checkCancellation()
         let guidedStrength: Double = {
             let value = request.guidedDepthUpsampleStrength
             return value.isFinite ? min(max(value, 0.0), 1.0) : 1.0
@@ -1245,6 +1293,7 @@ actor OpticalPipeline {
         }
 
         // --- Stages 6-9: focus, dual-sign PSF atlases, signed CoC, tile bounds --
+        try Task.checkCancellation()
         let cocStart = clock.now
         AppSessionLogger.shared.log(
             .capture,
@@ -1267,20 +1316,24 @@ actor OpticalPipeline {
             rgbLinearTexture: workingTexture,
             fusedDepthMetersTexture: depthTexture
         )
-        // Dedicated PSF telemetry recorder so the PSF bake's GPU ms / buffer count / status are
-        // isolated from the concurrent CoC engine work (and a cache hit is explicit: buffers=0).
+        // Stage 9B-Fix-3D: the Stage 6–9 PSF bake and CoC engine run sequentially on this actor
+        // instead of racing two `async let` child tasks across the shared `PSFBaker` and
+        // `CoCAndTileEngine` actors. The concurrent `async let` join was the ONLY un-timed,
+        // un-logged suspension point between `coc:tiles` and `optical:coc`: if either child's
+        // completion or the parent join resumption stalled, the 20 s command-buffer timeout
+        // could never fire and the render vanished with no terminal log. Every GPU pass below
+        // still routes through `commitAndAwaitMetalCommandBuffer` (hard 20 s timeout + full
+        // status/error check), and every step after `coc:tiles` (`coc:post-tiles` from the CoC
+        // engine, `optical:coc-join`, `optical:coc-prep`, then `optical:coc`) is logged
+        // flush-immediately on BOTH quality tiers (`optical:` namespace keeps interactive
+        // previews `coc:*`-quiet).
         let psfRecorder = OpticalTelemetryRecorder()
-        async let atlasTask: PSFAtlasPair = OpticalTelemetryContext.$recorder.withValue(psfRecorder) {
-            try await psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
-        }
-        async let cocTask = cocEngine.process(
-            inputs: cocInputs,
-            request: cocRequest
-        )
         let atlasPair: PSFAtlasPair
         var cocResult: CoCRenderResult
         do {
-            atlasPair = try await atlasTask
+            atlasPair = try await OpticalTelemetryContext.$recorder.withValue(psfRecorder) {
+                try await psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
+            }
             let psfSnapshot = psfRecorder.snapshot("coc")
             let psfGpuText = psfSnapshot.gpuMilliseconds > 0
                 ? String(format: "%.1f", psfSnapshot.gpuMilliseconds)
@@ -1292,10 +1345,25 @@ actor OpticalPipeline {
                 flushImmediately: true
             )
             emit(progress, 7, "Baking Dual-Sign Chromatic PSF Atlases")
-            cocResult = try await cocTask
+            try Task.checkCancellation()
+            cocResult = try await cocEngine.process(
+                inputs: cocInputs,
+                request: cocRequest
+            )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw OpticalPipelineError.pipelineCreationFailed(error.localizedDescription)
         }
+        // First parent-side breadcrumb after the CoC actor returned: proves the actor result
+        // delivery / `await` resumption completed (pairs with the engine's `coc:post-tiles`).
+        Self.logOpticalStage(
+            "coc-join",
+            elapsedMilliseconds: Self.milliseconds(from: cocStart, to: clock.now),
+            recorder: recorder,
+            recorderStage: "coc",
+            details: "join=resumed dims=\(width)x\(height) lens=\(request.lens.id) tiles=\(cocResult.tileCols)x\(cocResult.tileRows) focus=\(String(format: "%.2f", cocResult.focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
+        )
         // The pre-Stage 6 guided depth texture has been consumed by the CoC engine; release its
         // heap slice immediately for the Stage 10–23 transients (the shared preview copy stays
         // readable for the Darkroom Depth Map View).
@@ -1349,11 +1417,21 @@ actor OpticalPipeline {
         let fieldWidth = max(Int((Double(width) * fieldScale).rounded()), 1)
         let fieldHeight = max(Int((Double(height) * fieldScale).rounded()), 1)
 
+        // Final pre-`optical:coc` breadcrumb: arena alias, tile-bounds copy and sampling/field
+        // policy all completed with ZERO additional GPU command buffers in this gap.
+        Self.logOpticalStage(
+            "coc-prep",
+            elapsedMilliseconds: Self.milliseconds(from: cocStart, to: clock.now),
+            recorder: recorder,
+            recorderStage: "coc",
+            details: "dims=\(width)x\(height) lens=\(request.lens.id) field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) tileRecords=\(cocResult.dilatedTileBounds.count) bgSamples=\(backgroundSamples) fgSamples=\(foregroundSamples) rl=\(rlIterations)"
+        )
+        try Task.checkCancellation()
         Self.logOpticalStage(
             "coc",
             elapsedMilliseconds: Self.milliseconds(from: stageStart, to: clock.now),
             recorder: recorder,
-            details: "dims=\(width)x\(height) field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) maxCoC=\(String(format: "%.1f", maxCoCPx)) focus=\(String(format: "%.2f", focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
+            details: "dims=\(width)x\(height) lens=\(request.lens.id) field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) maxCoC=\(String(format: "%.1f", maxCoCPx)) focus=\(String(format: "%.2f", focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
         )
         stageStart = clock.now
         recorder.beginStage("pullpush")
@@ -1414,6 +1492,7 @@ actor OpticalPipeline {
         // =====================================================================
         // Stage group A: Stages 10-13 (inpainting, speculars, mip bases)
         // =====================================================================
+        try Task.checkCancellation()
         emit(progress, 10, "Cutting Foreground & Pull-Push Inpainting")
         let holeMask = try await runHoleMask(
             coc: graphCoc,
@@ -1524,6 +1603,7 @@ actor OpticalPipeline {
         // =====================================================================
         // Stage group B: Stages 14-20 (layers, gather, RL splat, defringe, over)
         // =====================================================================
+        try Task.checkCancellation()
         emit(progress, 14, "Partitioning Foreground Into Discontinuity Layers")
         // Stage 9B-Fix-3: the field CoC map is `coc * fieldScale` sampled at `1/fieldScale`
         // larger pixel spacing, so its per-field-pixel gradient is already the same physical
@@ -1860,6 +1940,7 @@ actor OpticalPipeline {
             let compositeRowsPerBand = max(Self.gatherBandPixelBudget / max(width, 1), 1)
             var compositeRowStart = 0
             while compositeRowStart < height {
+                try Task.checkCancellation()
                 let compositeRowCount = min(compositeRowsPerBand, height - compositeRowStart)
                 let compositeBand = SIMD2<UInt32>(
                     UInt32(clamping: compositeRowStart),
@@ -1904,6 +1985,7 @@ actor OpticalPipeline {
             cocTexture: dummyLayerTexture
         )
 
+        try Task.checkCancellation()
         let resultLinear = try makeResultTexture(width: width, height: height, pixelFormat: .rgba16Float)
         let finalLinear = try await runFinishing(
             composite: compositeForFinishing,

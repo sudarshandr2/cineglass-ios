@@ -56,9 +56,9 @@ struct CoCRequest: Sendable, Equatable {
     let maxCoCPx: Double?
     /// Stage 9 tile size (16 px).
     let tileSize: Int
-    /// Stage 9B-Fix-3C: emit flush-immediate `coc:luma-hist` → `coc:map` → `coc:tiles`
-    /// sub-stage breadcrumbs. Enabled only for `.fullCinemaExport` renders so Darkroom preview
-    /// scrubbing stays quiet.
+    /// Stage 9B-Fix-3C/3D: emit flush-immediate `coc:luma-hist` → `coc:map` → `coc:tiles` →
+    /// `coc:post-tiles` sub-stage breadcrumbs. Enabled only for `.fullCinemaExport` renders so
+    /// Darkroom preview scrubbing stays quiet.
     let logsSubStages: Bool
 
     init(
@@ -363,15 +363,25 @@ actor CoCAndTileEngine {
         var passStart = clock.now
         var committedBuffers = 0
         var lastStatus = "n/a"
+        var lastGPUMs = 0.0
+        func recordStats(_ stats: MetalCommandBufferStats) {
+            committedBuffers += 1
+            lastStatus = stats.statusLabel
+            lastGPUMs = stats.gpuMilliseconds
+        }
         func logSubStage(_ name: String, details: String) {
             guard request.logsSubStages else { return }
             let elapsed = OpticalPipeline.milliseconds(from: passStart, to: clock.now)
+            let gpuText = lastGPUMs > 0 ? String(format: "%.1f", lastGPUMs) : "0"
             AppSessionLogger.shared.log(
                 .capture,
-                "coc:\(name) elapsedMs=\(Int(elapsed.rounded())) status=\(lastStatus) buffers=\(committedBuffers) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) \(details)",
+                "coc:\(name) elapsedMs=\(Int(elapsed.rounded())) gpuMs=\(gpuText) status=\(lastStatus) buffers=\(committedBuffers) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) \(details)",
                 flushImmediately: true
             )
             passStart = clock.now
+            // Each logged pass reports only its own GPU time: the following pass starts from 0
+            // (so `coc:post-tiles`, logged after result assembly with no new commit, shows gpuMs=0).
+            lastGPUMs = 0.0
         }
 
         // --- Stage 6: focus plane selection ------------------------------------
@@ -402,8 +412,7 @@ actor CoCAndTileEngine {
             )
             encoder.endEncoding()
             let focusStats = try await commitAndWait(commandBuffer)
-            committedBuffers += 1
-            lastStatus = focusStats.statusLabel
+            recordStats(focusStats)
             let result: FocusResult = focusBuffer.contents()
                 .assumingMemoryBound(to: FocusResult.self)
                 .pointee
@@ -431,8 +440,7 @@ actor CoCAndTileEngine {
         blit.fill(buffer: histogramBuffer, range: 0..<histogramBuffer.length, value: 0)
         blit.endEncoding()
         let clearStats = try await commitAndWait(clearBuffer)
-        committedBuffers += 1
-        lastStatus = clearStats.statusLabel
+        recordStats(clearStats)
 
         let initialUniforms = makeUniforms(
             focusMeters: focusDistanceMeters,
@@ -452,8 +460,7 @@ actor CoCAndTileEngine {
             encoder.setBuffer(histogramBuffer, offset: 0, index: 2)
         }
         let lumaStats = try await commitAndWait(lumaCommandBuffer)
-        committedBuffers += 1
-        lastStatus = lumaStats.statusLabel
+        recordStats(lumaStats)
         let histogram = Self.readUInt32Buffer(histogramBuffer, count: Self.histogramBins)
         let guideScale = Self.guideScaleFromHistogram(
             histogram,
@@ -504,8 +511,7 @@ actor CoCAndTileEngine {
             encoder.setTexture(cocTexture, index: 1)
         }
         let mapStats = try await commitAndWait(bilateralCommandBuffer)
-        committedBuffers += 1
-        lastStatus = mapStats.statusLabel
+        recordStats(mapStats)
         logSubStage(
             "map",
             details: "dims=\(width)x\(height) maxCoC=\(String(format: "%.1f", maxCoCPx)) deadzone=\(String(format: "%.3f", deadzonePx)) guideScale=\(String(format: "%.4f", guideScale))"
@@ -527,8 +533,7 @@ actor CoCAndTileEngine {
             encoder.setBuffer(rawBoundsBuffer, offset: 0, index: 1)
         }
         let boundsStats = try await commitAndWait(boundsCommandBuffer)
-        committedBuffers += 1
-        lastStatus = boundsStats.statusLabel
+        recordStats(boundsStats)
 
         // --- Stage 9b: parallel neighbor dilation by ceil(maxRadius / 16) ------
         let dilatedBoundsBuffer = try makeEmptyBuffer(
@@ -546,8 +551,7 @@ actor CoCAndTileEngine {
             encoder.setBuffer(dilatedBoundsBuffer, offset: 0, index: 2)
         }
         let dilateStats = try await commitAndWait(dilateCommandBuffer)
-        committedBuffers += 1
-        lastStatus = dilateStats.statusLabel
+        recordStats(dilateStats)
 
         let rawBounds = Self.readTileBounds(rawBoundsBuffer, count: tileCount)
         let dilatedBounds = Self.readTileBounds(dilatedBoundsBuffer, count: tileCount)
@@ -555,7 +559,7 @@ actor CoCAndTileEngine {
             "tiles",
             details: "tiles=\(tileCols)x\(tileRows) tileSize=\(tileSize) searchRadius=\(searchRadiusTiles) maxCoC=\(String(format: "%.1f", maxCoCPx)) dims=\(width)x\(height)"
         )
-        return CoCRenderResult(
+        let result = CoCRenderResult(
             width: width,
             height: height,
             tileSize: tileSize,
@@ -573,6 +577,16 @@ actor CoCAndTileEngine {
             rawTileBounds: rawBounds,
             dilatedTileBounds: dilatedBounds
         )
+        // Stage 9B-Fix-3D: the engine-side step AFTER `coc:tiles` — proves the result bundle was
+        // assembled and the actor is returning to the caller. The parent's matching
+        // `optical:coc-join` line proves the `await` resumed; the gap between the two lines has
+        // zero GPU work (the last committed buffer is #7 = the CoC `tileDilate` pass counted in
+        // the parent recorder together with the guided depth pass).
+        logSubStage(
+            "post-tiles",
+            details: "stage=return dims=\(width)x\(height) tiles=\(tileCols)x\(tileRows) tileRecords=\(result.dilatedTileBounds.count) gpuBuffers=\(committedBuffers)"
+        )
+        return result
     }
 
     // MARK: GPU encoding helpers

@@ -1605,7 +1605,9 @@ struct Stage9BFix2Tests {
             let digits = line[range.upperBound...].prefix { $0.isNumber }
             return Int(digits)
         }
-        let cocLine = try #require(renderLines.first(where: { $0.contains("optical:coc ") }))
+        let cocLine = try #require(renderLines.first(where: {
+            $0.contains("optical:coc ") && $0.contains("lens=leica_q_28_f17")
+        }))
         let cocElapsedMs = try #require(metricInt("elapsedMs", in: cocLine))
         #expect(cocElapsedMs < 5000, "optical:coc elapsedMs \(cocElapsedMs) exceeded the 5 s pre-CoC gate")
         // PSF telemetry is cache-aware: `cached` (buffers=0, cache hit) or `completed` (fresh bake).
@@ -1985,6 +1987,374 @@ struct Stage9BFix2Tests {
             !previewLines.contains(where: { $0.contains("coc:") }),
             "interactivePreview renders must not emit coc:* sub-stage breadcrumbs"
         )
+    }
+
+    // MARK: - 10. Stage 9B-Fix-3D post-coc:tiles / pre-optical:coc gap regression
+
+    /// Reproduces the exact device failure mode: both the 2304x3456 `fullCinemaExport`
+    /// (`hc_50_f35` f/3.5 — a lens distinct from the existing `leica_q_28_f17` 2304x3456 timing
+    /// gate so concurrent tests' lines stay scoped by `lens=`) and the 768x1024
+    /// `interactivePreview` (`hc_80_f28`, the exact device preview configuration) must complete
+    /// the post-`coc:tiles` / pre-`optical:coc`
+    /// gap with ZERO unlogged/un-timed steps:
+    ///   `coc:tiles` → `coc:post-tiles` → `optical:coc-join` → `optical:coc-prep` →
+    ///   `optical:coc` → … → `optical:done`
+    /// every line carrying `elapsedMs` + `gpuMs` + `status=completed` + `buffers` + `ramMB`, and
+    /// the recorded command-buffer count must be IDENTICAL on `optical:coc-join`,
+    /// `optical:coc-prep` and `optical:coc` (proving buffer #7 is the CoC `tileDilate` pass —
+    /// counted with the guided depth pass — and that no hidden GPU pass sits in the gap).
+    @Test("Post-coc:tiles / pre-optical:coc gap is timed, logged and buffer-clean on 2304x3456 fullCinemaExport and 768x1024 hc_80_f28 interactivePreview")
+    func postCoCTilesGapTelemetryAcrossTiers() async throws {
+        let metal = try Self.makeMetal()
+        // Render A uses a different lens (`hc_50_f35`) than the existing `leica_q_28_f17`
+        // 2304x3456 timing gate so both tests' `optical:coc` lines are uniquely scoped by
+        // `lens=` even when Swift Testing runs them concurrently against the shared log file.
+        let fullLens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "hc_50_f35" }))
+        let previewLens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "hc_80_f28" }))
+
+        func fillCheckerScene(
+            width: Int,
+            height: Int,
+            seed: Float
+        ) throws -> MTLTexture {
+            let texture = try GuidedDepthUpsampler.makeSharedRGBATexture(
+                device: metal.device,
+                width: width,
+                height: height,
+                pixelFormat: .rgba16Float
+            )
+            let bandHeight = 16
+            let band = Self.makeHalfFloatBand(width: width, height: bandHeight) { x, y in
+                let inPatch = x >= width / 2 - width / 10 && x < width / 2 + width / 10
+                let checker: Float = ((x / 16 + y / 8) % 2 == 0) ? 1.0 : 0.7
+                let base = 0.06 + 0.05 * seed
+                if inPatch {
+                    return (0.82 * checker, 0.62 * checker, 0.42 * checker)
+                }
+                return (base, base * 1.05, base * 1.15)
+            }
+            var row = 0
+            while row < height {
+                let rows = min(bandHeight, height - row)
+                band.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        texture.replace(
+                            region: MTLRegion(
+                                origin: MTLOrigin(x: 0, y: row, z: 0),
+                                size: MTLSize(width: width, height: rows, depth: 1)
+                            ),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: width * 4 * MemoryLayout<UInt16>.stride
+                        )
+                    }
+                }
+                row += rows
+            }
+            return texture
+        }
+
+        func twoPlaneDepth(
+            width: Int,
+            height: Int,
+            source: DepthSource
+        ) -> MetricDepthMap {
+            var inverse = [Float](repeating: 0, count: width * height)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let fx = Float(x) / Float(max(width - 1, 1))
+                    let fy = Float(y) / Float(max(height - 1, 1))
+                    let subject = abs(fx - 0.5) < 0.2 && abs(fy - 0.5) < 0.24
+                    inverse[y * width + x] = subject ? (1.0 / 1.6) : (1.0 / 6.0)
+                }
+            }
+            return MetricDepthMap(
+                width: width,
+                height: height,
+                inverseDepth: inverse,
+                focalLengthPx: 600,
+                source: source
+            )
+        }
+
+        // ---- Render A: 2304x3456 hc_50_f35 f/3.5 fullCinemaExport ----
+        let fullWidth = 2304
+        let fullHeight = 3456
+        let fullPipeline = try OpticalPipeline()
+        // Hot-path warm-up on the SAME pipeline instance (compiles the lazy 23-stage PSOs and
+        // caches the hc_50_f35 f/3.5 PSF atlas) so the 2304x3456 render measures the real gap.
+        let warmupInput = try fillCheckerScene(width: 256, height: 320, seed: 1.0)
+        let warmupDepth = twoPlaneDepth(width: 64, height: 48, source: .depthPro2Global)
+        _ = try await fullPipeline.render(
+            request: OpticalRenderRequest(
+                linearTexture: warmupInput,
+                lens: fullLens,
+                aperture: 3.5,
+                manualFocusDistanceMeters: nil,
+                qualityTier: .fullCinemaExport,
+                applyGlare: true,
+                applyDistortion: true,
+                produceDisplayOutput: false,
+                depthMap: warmupDepth,
+                guidedDepthUpsampleStrength: 1.0,
+                captureRefinedDepth: false,
+                unloadDepthModelAfterGuided: false
+            )
+        )
+        let fullInput = try fillCheckerScene(width: fullWidth, height: fullHeight, seed: 1.0)
+        let fullDepth = twoPlaneDepth(width: 576, height: 768, source: .depthPro2Global)
+        let fullResult = try await fullPipeline.render(
+            request: OpticalRenderRequest(
+                linearTexture: fullInput,
+                lens: fullLens,
+                aperture: 3.5,
+                manualFocusDistanceMeters: nil,
+                qualityTier: .fullCinemaExport,
+                applyGlare: true,
+                applyDistortion: true,
+                produceDisplayOutput: false,
+                depthMap: fullDepth,
+                guidedDepthUpsampleStrength: 1.0,
+                captureRefinedDepth: false,
+                unloadDepthModelAfterGuided: false
+            )
+        )
+        #expect(fullResult.width == fullWidth && fullResult.height == fullHeight)
+        #expect(fullResult.depthSource == .depthPro2Global)
+
+        // ---- Render B: 768x1024 hc_80_f28 interactivePreview (device Render 2 config) ----
+        let previewWidth = 768
+        let previewHeight = 1024
+        let previewInput = try fillCheckerScene(width: previewWidth, height: previewHeight, seed: 2.0)
+        let previewDepth = twoPlaneDepth(width: 384, height: 512, source: .avDepthData)
+        let previewPipeline = try OpticalPipeline()
+        let previewResult = try await previewPipeline.render(
+            request: OpticalRenderRequest(
+                linearTexture: previewInput,
+                lens: previewLens,
+                aperture: 2.8,
+                manualFocusDistanceMeters: nil,
+                qualityTier: .interactivePreview,
+                applyGlare: true,
+                applyDistortion: true,
+                produceDisplayOutput: false,
+                depthMap: previewDepth,
+                guidedDepthUpsampleStrength: 1.0,
+                captureRefinedDepth: true,
+                unloadDepthModelAfterGuided: false
+            )
+        )
+        #expect(previewResult.width == previewWidth && previewResult.height == previewHeight)
+        #expect(previewResult.refinedDepthMap != nil)
+
+        // ---- Telemetry assertions ----
+        let allLines = AppSessionLogger.shared.logText(scope: .current)
+            .split(separator: "\n")
+            .map(String.init)
+        func metricInt(_ key: String, in line: String) -> Int? {
+            guard let range = line.range(of: "\(key)=") else { return nil }
+            let digits = line[range.upperBound...].prefix { $0.isNumber }
+            return Int(digits)
+        }
+        func metricString(_ key: String, in line: String) -> String? {
+            guard let range = line.range(of: "\(key)=") else { return nil }
+            let value = line[range.upperBound...].prefix { !$0.isWhitespace }
+            return value.isEmpty ? nil : String(value)
+        }
+        func assertOrdered(_ tokens: [String], in lines: [String]) {
+            var cursor = 0
+            for token in tokens {
+                guard let found = lines[cursor...].firstIndex(where: { $0.contains("\(token) ") }) else {
+                    Issue.record("missing or out-of-order '\(token)' log line")
+                    continue
+                }
+                cursor = found + 1
+            }
+        }
+        func assertTimedCompleted(_ tokens: [String], in lines: [String]) {
+            for token in tokens {
+                guard let line = lines.first(where: { $0.contains("\(token) ") }) else {
+                    Issue.record("missing '\(token)' log line")
+                    continue
+                }
+                #expect(line.contains("elapsedMs="), "'\(token)' missing elapsedMs")
+                #expect(line.contains("gpuMs="), "'\(token)' missing gpuMs")
+                #expect(line.contains("buffers="), "'\(token)' missing buffers")
+                #expect(line.contains("ramMB="), "'\(token)' missing ramMB")
+                #expect(line.contains("status=completed"), "'\(token)' lacks status=completed: \(line)")
+            }
+        }
+
+        // Render A (fullCinemaExport): full ordered chain including the previously unlogged gap.
+        let fullLines = allLines.filter { $0.contains("dims=\(fullWidth)x\(fullHeight)") }
+        #expect(!fullLines.isEmpty)
+        #expect(
+            !fullLines.contains(where: { $0.contains("optical:error ") || $0.contains("optical:cancelled ") }),
+            "fullCinemaExport render logged a terminal error/cancel"
+        )
+        assertOrdered(
+            [
+                "optical:enter", "optical:setup", "optical:coc-start", "optical:psf",
+                "coc:luma-hist", "coc:map", "coc:tiles", "coc:post-tiles",
+                "optical:coc-join", "optical:coc-prep", "optical:coc",
+                "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"
+            ],
+            in: fullLines
+        )
+        assertTimedCompleted(
+            [
+                "coc:luma-hist", "coc:map", "coc:tiles", "coc:post-tiles",
+                "optical:coc-join", "optical:coc-prep", "optical:coc",
+                "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"
+            ],
+            in: fullLines
+        )
+        let fullPostTiles = try #require(fullLines.first(where: { $0.contains("coc:post-tiles ") }))
+        let fullJoin = try #require(fullLines.first(where: { $0.contains("optical:coc-join ") && $0.contains("lens=hc_50_f35") }))
+        let fullPrep = try #require(fullLines.first(where: { $0.contains("optical:coc-prep ") && $0.contains("lens=hc_50_f35") }))
+        let fullCoC = try #require(fullLines.first(where: { $0.contains("optical:coc ") && $0.contains("lens=hc_50_f35") }))
+        #expect(fullJoin.contains("join=resumed"))
+        // Buffer #7 = guided depth pass (1) + CoC focus/clear/luma/bilateral/bounds/dilate (6).
+        #expect(metricInt("buffers", in: fullPostTiles) == 6)
+        let fullJoinBuffers = try #require(metricInt("buffers", in: fullJoin))
+        let fullPrepBuffers = try #require(metricInt("buffers", in: fullPrep))
+        let fullCoCBuffers = try #require(metricInt("buffers", in: fullCoC))
+        #expect(fullJoinBuffers == 7, "expected guided + 6 CoC buffers, got \(fullJoinBuffers)")
+        // Zero hidden GPU command buffer in the post-coc:tiles / pre-optical:coc gap.
+        #expect(fullJoinBuffers == fullPrepBuffers && fullPrepBuffers == fullCoCBuffers)
+
+        // Render B (interactivePreview 768x1024 hc_80_f28): same gap proof, coc:* stays silent.
+        let previewLines = allLines.filter { $0.contains("dims=\(previewWidth)x\(previewHeight)") }
+        #expect(!previewLines.isEmpty)
+        #expect(
+            !previewLines.contains(where: { $0.contains("coc:") }),
+            "interactivePreview must stay coc:* quiet"
+        )
+        #expect(
+            !previewLines.contains(where: { $0.contains("optical:error ") || $0.contains("optical:cancelled ") }),
+            "interactivePreview render logged a terminal error/cancel"
+        )
+        assertOrdered(
+            [
+                "optical:enter", "optical:setup", "optical:coc-start", "optical:psf",
+                "optical:coc-join", "optical:coc-prep", "optical:coc",
+                "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"
+            ],
+            in: previewLines
+        )
+        assertTimedCompleted(
+            [
+                "optical:coc-join", "optical:coc-prep", "optical:coc",
+                "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"
+            ],
+            in: previewLines
+        )
+        let previewJoin = try #require(previewLines.first(where: { $0.contains("optical:coc-join ") && $0.contains("lens=hc_80_f28") }))
+        let previewPrep = try #require(previewLines.first(where: { $0.contains("optical:coc-prep ") && $0.contains("lens=hc_80_f28") }))
+        let previewCoC = try #require(previewLines.first(where: { $0.contains("optical:coc ") && $0.contains("lens=hc_80_f28") }))
+        #expect(previewJoin.contains("join=resumed"))
+        let previewJoinBuffers = try #require(metricInt("buffers", in: previewJoin))
+        let previewPrepBuffers = try #require(metricInt("buffers", in: previewPrep))
+        let previewCoCBuffers = try #require(metricInt("buffers", in: previewCoC))
+        #expect(previewJoinBuffers == 7, "expected guided + 6 CoC buffers, got \(previewJoinBuffers)")
+        #expect(previewJoinBuffers == previewPrepBuffers && previewPrepBuffers == previewCoCBuffers)
+        #expect(metricString("status", in: previewJoin) == "completed")
+    }
+
+    /// A cancelled optical render must always terminate with a flush-immediate
+    /// `optical:cancelled` line naming the stage, buffers and RAM — never disappear silently —
+    /// and must never emit `optical:done`.
+    @Test("Cancelled optical render logs a terminal optical:cancelled line instead of vanishing silently")
+    func cancelledOpticalRenderLogsTerminalLine() async throws {
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let width = 192
+        let height = 128
+        let input = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: try Self.makeMetal().device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let depth = MetricDepthMap(
+            width: 48,
+            height: 32,
+            inverseDepth: [Float](repeating: 0.25, count: 48 * 32),
+            focalLengthPx: 80,
+            source: .heuristicFallback
+        )
+        let pipeline = try OpticalPipeline()
+        let request = OpticalRenderRequest(
+            linearTexture: input,
+            lens: lens,
+            aperture: 1.7,
+            manualFocusDistanceMeters: 1.0,
+            qualityTier: .interactivePreview,
+            applyGlare: false,
+            applyDistortion: false,
+            produceDisplayOutput: false,
+            depthMap: depth,
+            guidedDepthUpsampleStrength: 1.0,
+            captureRefinedDepth: false,
+            unloadDepthModelAfterGuided: false
+        )
+        // Deterministic cancellation: hold the render behind a gate, cancel the task first, then
+        // open the gate so `render` always starts with `Task.isCancelled == true`.
+        let startGate = CancellationStartGate()
+        let task = Task {
+            await startGate.wait()
+            return try await pipeline.render(request: request)
+        }
+        task.cancel()
+        startGate.open()
+        do {
+            _ = try await task.value
+            Issue.record("cancelled render unexpectedly returned a result")
+        } catch is CancellationError {
+            // Expected: `render` converts the cancellation into a terminal `optical:cancelled` log.
+        } catch {
+            Issue.record("cancelled render threw a non-cancellation error: \(error)")
+        }
+        let lines = AppSessionLogger.shared.logText(scope: .current)
+            .split(separator: "\n")
+            .map(String.init)
+            .filter { $0.contains("dims=\(width)x\(height)") }
+        #expect(lines.contains(where: { $0.contains("optical:enter ") }))
+        let cancelled = try #require(lines.first(where: { $0.contains("optical:cancelled ") }))
+        #expect(cancelled.contains("stage="))
+        #expect(cancelled.contains("buffers="))
+        #expect(cancelled.contains("ramMB="))
+        #expect(cancelled.contains("elapsedMs="))
+        #expect(cancelled.contains("reason=task-cancelled"))
+        #expect(!lines.contains(where: { $0.contains("optical:done ") }))
+    }
+}
+
+/// Lock-protected one-shot start gate for deterministic cancellation tests.
+private final class CancellationStartGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+
+    func open() {
+        lock.lock()
+        opened = true
+        let pending = waiter
+        waiter = nil
+        lock.unlock()
+        pending?.resume()
     }
 }
 
