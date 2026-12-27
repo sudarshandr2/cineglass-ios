@@ -895,6 +895,52 @@ actor OpticalPipeline {
         AppSessionLogger.shared.log(.capture, message, flushImmediately: true)
     }
 
+    // MARK: - Swift 6.4 `-O` executor-hop safe telemetry scopes (Stage 9B-Fix-3E)
+
+    /// Installs the per-render `OpticalTelemetryContext` recorder task-local and awaits the
+    /// actor-isolated `performRender` from a **nonisolated** static helper.
+    ///
+    /// The `TaskLocal.withValue` scope must not be written inline around actor-isolated work.
+    /// In the Swift 6.4 SDK the async `withValue(_:operation:)` parameter is
+    /// `nonisolated(nonsending)`, so a closure created inside `OpticalPipeline` that touches
+    /// `self` (calling `self.performRender`) "behaves like" a `nonisolated(nonsending)` function
+    /// and receives the actor as an implicit `Builtin.ImplicitActor` parameter. Swift 6.4.0–6.4.3
+    /// at `-O` shipped an `OptimizeHopToExecutor` regression (swift#92915, fixed by swift#93358 in
+    /// Swift 6.4.4 / Xcode 27.3) that dropped the hop back to the calling actor for exactly those
+    /// closures once they suspended on another actor or on a continuation: the render task kept
+    /// running **off** the `OpticalPipeline` executor after the Stage 6–9 awaits (unsynchronized
+    /// actor state, lost resumptions) with no error and no command-buffer timeout — visible only
+    /// in the Release `-O` device archive because CI compiles Simulator tests with `-Onone`.
+    ///
+    /// Creating the `withValue` closure here (a nonisolated context) makes it a plain nonisolated
+    /// async closure without an implicit actor parameter: it crosses into the actor with one real
+    /// `await` hop into `performRender`, and every suspension inside `performRender` is then an
+    /// ordinary actor-isolated function hop.
+    private nonisolated static func renderWithTelemetryRecorder(
+        pipeline: OpticalPipeline,
+        request: OpticalRenderRequest,
+        progress: (@Sendable (OpticalStageProgress) -> Void)?,
+        recorder: OpticalTelemetryRecorder
+    ) async throws -> OpticalRenderResult {
+        try await OpticalTelemetryContext.$recorder.withValue(recorder) {
+            try await pipeline.performRender(request: request, progress: progress, recorder: recorder)
+        }
+    }
+
+    /// Same nonisolated task-local scope for the Stage 7 PSF bake, so the PSF recorder's GPU
+    /// time / buffer counts never leak into the `optical:coc` counters (see
+    /// `renderWithTelemetryRecorder` for why the closure must not inherit actor isolation).
+    private nonisolated static func bakeAtlasesWithTelemetryRecorder(
+        _ baker: PSFBaker,
+        lens: LensProfile,
+        aperture: Double?,
+        recorder: OpticalTelemetryRecorder
+    ) async throws -> PSFAtlasPair {
+        try await OpticalTelemetryContext.$recorder.withValue(recorder) {
+            try await baker.bakeDualSignAtlases(for: lens, aperture: aperture)
+        }
+    }
+
     /// Equal-mass log-spaced strata centers for continuous-depth foreground scenes (Stage
     /// 9B-Fix-3): splits a jump-weighted histogram into `count` quantile strata, deduplicated by
     /// the same 25% log-distance merge used by peak picking.
@@ -1073,9 +1119,25 @@ actor OpticalPipeline {
             }
         }
         do {
-            let result = try await OpticalTelemetryContext.$recorder.withValue(recorder) {
-                try await self.performRender(request: request, progress: progress, recorder: recorder)
-            }
+            // Stage 9B-Fix-3E: install the telemetry task-local from a **nonisolated** static
+            // helper instead of wrapping `self.performRender` in an inline
+            // `OpticalTelemetryContext.$recorder.withValue(recorder) { try await self.performRender(...) }`
+            // closure. In the Swift 6.4 SDK `TaskLocal.withValue`'s async operation parameter is
+            // `nonisolated(nonsending)`, so a closure created inside this actor that touches
+            // `self` "behaves like" a `nonisolated(nonsending)` function (implicit
+            // `Builtin.ImplicitActor` parameter), and Swift 6.4.0–6.4.3 at `-O` shipped an
+            // `OptimizeHopToExecutor` regression (swift#92915, fixed in swift#93358 / Swift 6.4.4
+            // / Xcode 27.3) that deleted such a closure's hop back to its actor after it
+            // suspended on another actor or a continuation. The Release (`-O`) device build then
+            // continued the optical render off the `OpticalPipeline` executor — the Release-only
+            // stall right after `optical:coc-join` that never fired a command-buffer timeout or
+            // `optical:error` while `-Onone` Simulator CI stayed green.
+            let result = try await Self.renderWithTelemetryRecorder(
+                pipeline: self,
+                request: request,
+                progress: progress,
+                recorder: recorder
+            )
             // `performRender` logs `optical:done` as its terminal line before returning.
             loggedTerminal = true
             return result
@@ -1292,6 +1354,14 @@ actor OpticalPipeline {
             )
         }
 
+        // Stage 9B-Fix-3E: sample the memory budget ONCE here — after the Depth Pro 2 model unload
+        // (full exports) and immediately before the CoC engine allocates its luma / inverse-depth /
+        // CoC textures — instead of inside the `optical:coc-join` → `optical:coc-prep` window
+        // (pure synchronous CPU code). This keeps the device-only `os_proc_available_memory()`
+        // kernel query out of the instrumented gap while preserving the 9B-Fix-3D memory state
+        // the Stage 15/19 gather-sample tier is calibrated against.
+        let budgetSnapshot = MemoryBudgetMonitor.current()
+
         // --- Stages 6-9: focus, dual-sign PSF atlases, signed CoC, tile bounds --
         try Task.checkCancellation()
         let cocStart = clock.now
@@ -1331,9 +1401,12 @@ actor OpticalPipeline {
         let atlasPair: PSFAtlasPair
         var cocResult: CoCRenderResult
         do {
-            atlasPair = try await OpticalTelemetryContext.$recorder.withValue(psfRecorder) {
-                try await psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
-            }
+            atlasPair = try await Self.bakeAtlasesWithTelemetryRecorder(
+                psfBaker,
+                lens: request.lens,
+                aperture: request.aperture,
+                recorder: psfRecorder
+            )
             let psfSnapshot = psfRecorder.snapshot("coc")
             let psfGpuText = psfSnapshot.gpuMilliseconds > 0
                 ? String(format: "%.1f", psfSnapshot.gpuMilliseconds)
@@ -1364,14 +1437,32 @@ actor OpticalPipeline {
             recorderStage: "coc",
             details: "join=resumed dims=\(width)x\(height) lens=\(request.lens.id) tiles=\(cocResult.tileCols)x\(cocResult.tileRows) focus=\(String(format: "%.2f", cocResult.focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
         )
+        // Stage 9B-Fix-3E: fine-grained flush-immediate sub-breadcrumbs for EVERY discrete step
+        // between `optical:coc-join` and `optical:coc-prep` (full exports only, same scope as
+        // `coc:*`). This window is pure synchronous CPU code with zero GPU submissions; one line
+        // per step means a future device stall inside it can never be a black box again.
+        let logsGapSteps = qualityTier == .fullCinemaExport
+        func logGapStep(_ step: String, _ extra: String = "") {
+            guard logsGapSteps else { return }
+            let suffix = extra.isEmpty ? "" : " \(extra)"
+            Self.logOpticalStage(
+                "coc-gap-\(step)",
+                elapsedMilliseconds: Self.milliseconds(from: cocStart, to: clock.now),
+                recorder: recorder,
+                recorderStage: "coc",
+                details: "dims=\(width)x\(height) lens=\(request.lens.id)\(suffix)"
+            )
+        }
         // The pre-Stage 6 guided depth texture has been consumed by the CoC engine; release its
         // heap slice immediately for the Stage 10–23 transients (the shared preview copy stays
         // readable for the Darkroom Depth Map View).
         if !request.captureRefinedDepth {
             arena.makeAliasable([depthTexture])
         }
+        logGapStep("arena", "alias=\(request.captureRefinedDepth ? "skipped" : "done")")
         emit(progress, 8, "Refining Depth & Computing Signed CoC")
         emit(progress, 9, "Bounding & Dilating Per-Tile PSF Radii")
+        logGapStep("emit", "progress=8,9")
 
         guard cocResult.width == width, cocResult.height == height else {
             throw OpticalPipelineError.invalidInput("CoC engine output dimensions changed unexpectedly.")
@@ -1382,6 +1473,7 @@ actor OpticalPipeline {
         let shortEdge = min(width, height)
         let physicalMaxCoCPx = max(Float(shortEdge) * 0.12, 2.0)
         let maxCoCPx = min(Float(cocResult.maxCoCPx), physicalMaxCoCPx)
+        logGapStep("maxcoc", "maxCoC=\(String(format: "%.1f", maxCoCPx)) physical=\(String(format: "%.1f", physicalMaxCoCPx))")
         // Drop the Stage 8 refined inverse-depth texture (96 MB at 24 MP): Stages 10–23 only
         // consume `cocPxTexture`. `dummyLayerTexture` is a 1×1 placeholder, never read.
         cocResult = replacingCoCTextures(
@@ -1389,23 +1481,27 @@ actor OpticalPipeline {
             inverseDepthTexture: dummyLayerTexture,
             cocTexture: cocResult.cocPxTexture
         )
+        logGapStep("release", "released=inverseDepth")
         let focusDistanceMeters = cocResult.focusDistanceMeters
         let usedManualFocus = cocResult.usedManualFocus
-        let tileBoundsBuffer = try buffers.make(length: max(cocResult.dilatedTileBounds.count, 1) * MemoryLayout<TileBoundsRecord>.stride)
+        let tileBoundsByteCount = max(cocResult.dilatedTileBounds.count, 1) * MemoryLayout<TileBoundsRecord>.stride
+        let tileBoundsBuffer = try buffers.make(length: tileBoundsByteCount)
         cocResult.dilatedTileBounds.withUnsafeBytes { raw in
             if let base = raw.baseAddress, !cocResult.dilatedTileBounds.isEmpty {
                 tileBoundsBuffer.contents().copyMemory(from: base, byteCount: raw.count)
             }
         }
+        logGapStep("tilecopy", "tileRecords=\(cocResult.dilatedTileBounds.count) tileBytes=\(tileBoundsByteCount)")
 
         // Sampling configuration: MemoryBudgetMonitor scales full export; interactive is 64/48.
-        let budgetTier = MemoryBudgetMonitor.current().tier
+        let budgetTier = budgetSnapshot.tier
         let budgetSamples = MemoryBudgetMonitor.recommendedGatherSamples(for: budgetTier)
         let backgroundSamples = request.backgroundSamples
             ?? (qualityTier.isInteractive ? qualityTier.backgroundGatherSamples : min(qualityTier.fullBackgroundSamples, budgetSamples.background))
         let foregroundSamples = request.foregroundSamples
             ?? (qualityTier.isInteractive ? qualityTier.foregroundGatherSamples : min(qualityTier.fullForegroundSamples, budgetSamples.foreground))
         let rlIterations = request.rlIterations ?? qualityTier.rlIterations
+        logGapStep("budget", "tier=\(budgetTier.rawValue) bgSamples=\(backgroundSamples) fgSamples=\(foregroundSamples) rl=\(rlIterations)")
 
         // Stage 9B-Fix-2D: reduced-resolution bokeh field policy. At 4000×6000 (24 MP) the naive
         // full-res Stages 15/19 gather (448/384 taps × 24 M px) is ~11 billion samples in ONE
@@ -1416,6 +1512,7 @@ actor OpticalPipeline {
         let usesBokehField = fieldScale < 0.999
         let fieldWidth = max(Int((Double(width) * fieldScale).rounded()), 1)
         let fieldHeight = max(Int((Double(height) * fieldScale).rounded()), 1)
+        logGapStep("field", "field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) usesBokehField=\(usesBokehField)")
 
         // Final pre-`optical:coc` breadcrumb: arena alias, tile-bounds copy and sampling/field
         // policy all completed with ZERO additional GPU command buffers in this gap.
