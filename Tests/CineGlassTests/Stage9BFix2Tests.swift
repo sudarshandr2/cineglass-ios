@@ -1027,7 +1027,6 @@ struct Stage9BFix2Tests {
     @Test("CoC falls off progressively across 0.3/0.45/0.75/1.4 m without plateau and the field handoff is seamless")
     func continuousDistanceFalloffAndFieldHandoff() async throws {
         // --- Real-Metal Stage 8 CoC engine: 4 depth bands focused at 0.3 m ----------------
-        let metal = try Self.makeMetal()
         let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
         let engine = try CoCAndTileEngine()
         let width = 512
