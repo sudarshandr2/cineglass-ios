@@ -751,7 +751,14 @@ struct Stage9BFix1BTests {
         ))
         #expect(planWithArchive.primaryPhotoData == encoded)
         #expect(planWithArchive.resources.first?.kind == .photo)
-        #expect(planWithArchive.resources.contains(where: { $0.kind == .alternatePhoto && $0.data == rawArchive }))
+        // Stage 9B-Fix-2E: a cropped rendered HEIC plus full-sensor DNG is NOT paired as
+        // `.alternatePhoto` (mismatched dimensions cause PHPhotosError 3300); the RAW bytes are
+        // queued as their own standalone `.photo` asset instead.
+        #expect(planWithArchive.alternateResources.isEmpty)
+        #expect(planWithArchive.standaloneSecondary?.data == rawArchive)
+        #expect(planWithArchive.standaloneSecondary?.kind == .photo)
+        #expect(planWithArchive.unpairedFallbackResources.count == 2)
+        #expect(planWithArchive.unpairedFallbackResources.allSatisfy { $0.kind == .photo })
         let planNoArchive = try #require(PhotoKitSaver.savePlan(
             encodedData: encoded,
             rawDNGData: nil,
@@ -759,6 +766,7 @@ struct Stage9BFix1BTests {
         ))
         #expect(planNoArchive.primaryPhotoData == encoded)
         #expect(planNoArchive.alternateResources.isEmpty)
+        #expect(planNoArchive.standaloneSecondary == nil)
         // Darkroom export never promotes RAW over the rendered image (rawIsPrimary: false).
         let rawPrimaryPlan = try #require(PhotoKitSaver.savePlan(
             encodedData: encoded,
@@ -767,8 +775,10 @@ struct Stage9BFix1BTests {
         ))
         #expect(rawPrimaryPlan.primaryPhotoData == encoded)
         #expect(rawPrimaryPlan.resources.first?.kind == .photo)
-        #expect(rawPrimaryPlan.alternateResources.count == 1)
-        // Apple ProRAW Max capture explicitly keeps DNG primary with HEIF alternate.
+        #expect(rawPrimaryPlan.alternateResources.isEmpty)
+        #expect(rawPrimaryPlan.standaloneSecondary?.data == rawArchive)
+        // Apple ProRAW Max capture explicitly keeps DNG primary; the companion HEIC is saved as
+        // its own standalone `.photo` asset because the unreadable RAW header cannot prove pair parity.
         let proRAWPlan = try #require(PhotoKitSaver.savePlan(
             encodedData: encoded,
             rawDNGData: rawArchive,
@@ -777,7 +787,9 @@ struct Stage9BFix1BTests {
         #expect(proRAWPlan.primaryPhotoData == rawArchive)
         #expect(proRAWPlan.resources.first?.kind == .photo)
         #expect(proRAWPlan.resources.first?.uniformTypeIdentifier != nil)
-        #expect(proRAWPlan.resources.contains(where: { $0.kind == .alternatePhoto && $0.data == encoded }))
+        #expect(proRAWPlan.alternateResources.isEmpty)
+        #expect(proRAWPlan.standaloneSecondary?.data == encoded)
+        #expect(proRAWPlan.standaloneSecondary?.kind == .photo)
 
         // Display P3 conversion preserves dimensions and tags Display P3.
         let p3 = try #require(PhotoKitSaver.makeDisplayP3Image(from: result.cgImage))

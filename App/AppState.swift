@@ -235,15 +235,7 @@ final class AppState {
                 mapping = previewMapping(for: lens.equivalentFocalLength35mm)
                 _ = try? await camera.selectLens(lens, autoZoom: true)
             }
-            let auto48Active = isUsingAuto48MPReadout
-            let resolved = await camera.setCaptureMode(
-                captureMode,
-                resolution: selectedResolution,
-                allowsAuto48MPReadout: !hasExplicitResolutionSelection
-            )
-            if let resolved, !auto48Active || resolved == selectedResolution {
-                selectedResolution = resolved
-            }
+            await reapplyCaptureModeResolution()
             await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
             startTelemetryPolling()
@@ -325,6 +317,11 @@ final class AppState {
             cameraError = nil
             await camera.applyStartupUpgrades()
             await refreshCameraHardwareSnapshot()
+            // Re-apply the capture mode / requested resolution after a lifecycle restart so an
+            // active Auto-48MP readout on a cropped Main-sensor lens is preserved (and explicit
+            // user resolution overrides are never rewritten).
+            await reapplyCaptureModeResolution()
+            await refreshCameraHardwareSnapshot()
             await camera.setVideoRotationAngle(videoRotationAngle)
             await camera.setFlashMode(flashMode)
             await refreshTelemetry()
@@ -332,7 +329,7 @@ final class AppState {
             startLiveHistogram()
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout)",
+                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -734,6 +731,27 @@ final class AppState {
             return FocalLengthMapper(geometry: physical).map(targetFocalLength35mm: targetFocalLength35mm)
         }
         return FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: targetFocalLength35mm)
+    }
+
+    /// Re-applies the current capture mode + requested resolution to `CameraActor`. Preserves an
+    /// active Auto-48MP optical-crop readout (`selectedResolution` stays at the requested 12MP
+    /// class so `effectiveCaptureResolution` keeps auto-selecting 48MP) and never overrides an
+    /// explicit user resolution choice. Shared by startup and foreground resume so a lifecycle
+    /// restart cannot silently fall back to 12MP on a cropped Main-sensor lens.
+    @discardableResult
+    func reapplyCaptureModeResolution() async -> CaptureProcessingMode.Resolution? {
+        syncResolutionForCaptureMode()
+        let auto48Active = isUsingAuto48MPReadout
+        let requested = selectedResolution
+        let resolved = await camera.setCaptureMode(
+            captureMode,
+            resolution: requested,
+            allowsAuto48MPReadout: !hasExplicitResolutionSelection
+        )
+        if let resolved, !auto48Active || resolved == requested {
+            selectedResolution = resolved
+        }
+        return resolved
     }
 
     /// Keeps `selectedResolution` valid for the active mode + physical lens after mode/lens changes.

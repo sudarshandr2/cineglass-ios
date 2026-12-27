@@ -145,6 +145,8 @@ actor CameraActor {
 
             // 2. ProRAW + exact-member maxPhotoDimensions only after the format has been
             //    committed (supportedMaxPhotoDimensions of the active format is authoritative).
+            //    Even when no max dimensions are advertised, restore Apple ProRAW support so a
+            //    foreground resume can never lose the 48MP readout capability on cropped lenses.
             if let clamped = Self.clampedPhotoDimensions(of: target) {
                 session.beginConfiguration()
                 defer { session.commitConfiguration() }
@@ -152,6 +154,10 @@ actor CameraActor {
                     maxPhotoDimensions: clamped,
                     activeFormatSupported: Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
                 )
+            } else if pipeline.isAppleProRAWSupportedByOutput {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                _ = pipeline.setAppleProRAWEnabled(true)
             }
             pipeline.updateVideoRotationAngle(rotation)
 
@@ -1202,7 +1208,14 @@ actor CameraActor {
         // refresh RAW / depth capabilities for the new physical input.
         let refreshed = result.inspected
         if let index = catalog.firstIndex(where: { $0.id == target.uniqueID }) {
-            catalog[index] = refreshed
+            // `inspect` starts RAW/depth capabilities at `false`; preserve the previously
+            // observed capabilities instead of downgrading them during a lens switch/restart.
+            let prior = catalog[index].capabilities
+            catalog[index] = refreshed.withPhotoOutputSupport(
+                bayerRAW: refreshed.capabilities.supportsBayerRAW || prior.supportsBayerRAW,
+                appleProRAW: refreshed.capabilities.supportsAppleProRAW || prior.supportsAppleProRAW,
+                depthData: refreshed.capabilities.supportsDepthData || prior.supportsDepthData
+            )
         } else {
             catalog.append(refreshed)
         }

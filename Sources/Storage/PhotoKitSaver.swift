@@ -34,21 +34,83 @@ struct PhotoKitResourceSpec: Sendable, Equatable {
     let kind: Kind
     let data: Data
     let uniformTypeIdentifier: String?
+    /// Original filename passed to `PHAssetResourceCreationOptions`; its extension always
+    /// matches `uniformTypeIdentifier` (`.heic` / `.jpg` / `.png` / `.dng`).
+    let originalFilename: String
+
+    /// The same bytes repackaged as a standalone `.photo` resource (used by the automatic unpaired
+    /// fallback and when saving RAW DNG bytes as their own Photos asset).
+    func asStandalonePhoto() -> PhotoKitResourceSpec {
+        PhotoKitResourceSpec(
+            kind: .photo,
+            data: data,
+            uniformTypeIdentifier: uniformTypeIdentifier,
+            originalFilename: originalFilename
+        )
+    }
 }
 
-/// Pure resource plan for one Photos asset: proves the rendered graded image is the primary
-/// `.photo` resource and that any RAW archive can only ever be an alternate resource.
+/// Pixel dimensions parsed from an encoded image container (ImageIO metadata), used to gate
+/// `.photo` + `.alternatePhoto` RAW pairing because mismatched dimensions / aspect ratio is the
+/// documented cause of `PHPhotosErrorDomain` error 3300 (`invalidResource`).
+struct PhotoKitPixelDimensions: Sendable, Equatable {
+    let width: Int
+    let height: Int
+}
+
+/// Pure resource plan for one Photos save.
+///
+/// * `primary` is always a `.photo` resource (the rendered graded image, or the untouched RAW DNG
+///   when the caller explicitly passes `rawIsPrimary: true` such as Apple ProRAW Max capture).
+/// * `alternate` is populated ONLY when the resource pair is strictly PhotoKit-valid (both
+///   containers validated, distinct formats, identical pixel dimensions). Cropped renders paired
+///   with full-sensor DNGs are therefore never sent as `.alternatePhoto`.
+/// * `standaloneSecondary` carries remaining image/RAW bytes that are saved as their own `.photo`
+///   asset so nothing captured is ever lost when pairing is not attempted or rejected.
 struct PhotoKitSavePlan: Sendable, Equatable {
-    let resources: [PhotoKitResourceSpec]
+    let primary: PhotoKitResourceSpec?
+    let alternate: PhotoKitResourceSpec?
+    let standaloneSecondary: PhotoKitResourceSpec?
+
+    /// Resources attached to ONE `PHAssetCreationRequest` (primary + strictly valid alternate).
+    var resources: [PhotoKitResourceSpec] {
+        [primary, alternate].compactMap { $0 }
+    }
+
+    var isPaired: Bool {
+        primary != nil && alternate != nil
+    }
 
     var primaryPhotoData: Data? {
-        resources.first(where: { $0.kind == .photo })?.data
+        primary?.data
     }
 
     var alternateResources: [PhotoKitResourceSpec] {
-        resources.filter { $0.kind == .alternatePhoto }
+        alternate.map { [$0] } ?? []
+    }
+
+    /// The RAW DNG / companion resource saved as its own standalone `.photo` asset.
+    var secondaryResource: PhotoKitResourceSpec? {
+        (alternate ?? standaloneSecondary)?.asStandalonePhoto()
+    }
+
+    /// Ordered resources for an unpaired save — each entry is saved as its own `PHAsset` (never
+    /// combined into one request): the rendered primary `.photo` first (never lost), then the RAW
+    /// DNG / companion as its own standalone `.photo` asset.
+    var unpairedFallbackResources: [PhotoKitResourceSpec] {
+        guard let primary else { return [] }
+        let secondary = (alternate ?? standaloneSecondary)?.asStandalonePhoto()
+        return [primary.asStandalonePhoto()] + (secondary.map { [$0] } ?? [])
     }
 }
+
+/// HEVC-coded HEIF brands that map to `UTType.heic`, generic HEIF brands that map to
+/// `UTType.heif` (never mislabeled as JPEG), and AVIF brands that are always rejected.
+private let photoKitHEICBrands: Set<String> = [
+    "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"
+]
+private let photoKitGenericHEIFBrands: Set<String> = ["mif1", "msf1"]
+private let photoKitAVIFBrands: Set<String> = ["avif", "avis"]
 
 /// PhotoKit saver + custom cinema EXIF encoder for Film V2 renders.
 ///
@@ -66,41 +128,125 @@ actor PhotoKitSaver {
         try await save(encodedData: encodedData, rawDNGData: nil, rawIsPrimary: false)
     }
 
-    /// Saves a rendered / processed image and, when present, its untouched RAW DNG as a single
-    /// paired Photos asset (`PHAssetCreationRequest` with a primary `.photo` resource and a
-    /// paired `.alternatePhoto` resource).
+    /// Saves a rendered / processed image and, when present, its untouched RAW DNG.
     ///
-    /// * `rawIsPrimary == false` (Darkroom export / Process Zero / Native Film): rendered HEIF is
-    ///   primary, untouched DNG is attached as the paired RAW resource only when explicitly passed.
-    /// * `rawIsPrimary == true` (Apple ProRAW Max capture mode): untouched full-resolution DNG is
-    ///   the primary resource, with the companion HEIF as the alternate.
+    /// * The rendered `.photo` asset is saved as a valid standalone `PHAsset` by default. RAW
+    ///   bytes are attached as `.alternatePhoto` ONLY when the pair is strictly PhotoKit-valid
+    ///   (validated containers, distinct formats, identical pixel dimensions) — a cropped render
+    ///   paired with a full-sensor DNG is rejected by PhotoKit with `PHPhotosErrorDomain` 3300.
+    /// * If a paired request is still rejected (e.g. error 3300), the rendered `.photo` is saved
+    ///   unpaired first and the RAW DNG / companion is saved as its own `.photo` asset, so a
+    ///   rendered photo is NEVER lost.
+    /// * `rawIsPrimary == true` (Apple ProRAW Max capture): the untouched full-resolution DNG is
+    ///   the primary `.photo` resource and the companion HEIF is only ever an alternate/standalone.
+    /// * Bytes are passed in-memory (`addResource(with:data:options:)`); no temporary file URL is
+    ///   ever handed to PhotoKit, so nothing can be moved or deleted prematurely.
+    /// * Only `.addOnly` authorization is requested; no custom album / `PHAssetCollectionChangeRequest`
+    ///   is attempted (album modification requires `.readWrite` and is skipped gracefully).
     func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws {
         guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary),
-              let primary = plan.primaryPhotoData, !primary.isEmpty else {
+              let primary = plan.primary,
+              !primary.data.isEmpty,
+              let primaryUTI = primary.uniformTypeIdentifier,
+              !primaryUTI.isEmpty else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:failed PhotoKitSaveError.encodingFailed — no valid HEIC/JPEG/PNG/DNG container in plan",
+                flushImmediately: true
+            )
             throw PhotoKitSaveError.encodingFailed
         }
         // Explicit add-only authorization check: request once when undetermined, otherwise honour
         // the current status and surface an actionable reason instead of an opaque failure.
         let status = await Self.requestAddAuthorization()
+        let authLabel = Self.authorizationLabel(status)
+        let dims = Self.imagePixelDimensions(for: primary.data)
+        let dimsText = dims.map { "\($0.width)x\($0.height)" } ?? "unknown"
+        let dngIdentifier = UTType.dng.identifier
+        let rawBytes: Int = {
+            if let secondary = plan.secondaryResource, secondary.uniformTypeIdentifier == dngIdentifier {
+                return secondary.data.count
+            }
+            if primary.uniformTypeIdentifier == dngIdentifier {
+                return primary.data.count
+            }
+            return 0
+        }()
+        AppSessionLogger.shared.log(
+            .capture,
+            "save:request auth=\(authLabel) photoBytes=\(primary.data.count) uti=\(primaryUTI) dims=\(dimsText) rawBytes=\(rawBytes) paired=\(plan.isPaired) album=false",
+            flushImmediately: true
+        )
         guard status == .authorized || status == .limited else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:denied auth=\(authLabel)",
+                flushImmediately: true
+            )
             throw PhotoKitSaveError.permissionDenied
         }
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let request = PHAssetCreationRequest.forAsset()
-                for resource in plan.resources {
-                    let options = PHAssetResourceCreationOptions()
-                    options.uniformTypeIdentifier = resource.uniformTypeIdentifier
-                    switch resource.kind {
-                    case .photo:
-                        request.addResource(with: .photo, data: resource.data, options: options)
-                    case .alternatePhoto:
-                        request.addResource(with: .alternatePhoto, data: resource.data, options: options)
-                    }
-                }
+
+        let started = ContinuousClock.now
+        if plan.isPaired, let alternate = plan.alternate {
+            do {
+                let assetID = try await Self.performCreation(resources: [primary, alternate])
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=none",
+                    flushImmediately: true
+                )
+                return
+            } catch {
+                let nsError = error as NSError
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .warning,
+                    "save:paired-failed \(Self.detailedErrorDescription(nsError)) — retrying rendered primary as standalone",
+                    flushImmediately: true
+                )
             }
+            // Automatic unpaired fallback: rendered/primary `.photo` first, then the RAW DNG /
+            // companion as its own standalone `.photo` asset.
+            do {
+                let assetID = try await Self.performCreation(resources: [primary.asStandalonePhoto()])
+                let secondaryStatus = await Self.saveSecondaryIfPresent(plan.secondaryResource)
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=unpaired secondary=\(secondaryStatus)",
+                    flushImmediately: true
+                )
+                return
+            } catch {
+                let nsError = error as NSError
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .error,
+                    "save:failed \(Self.detailedErrorDescription(nsError))",
+                    flushImmediately: true
+                )
+                throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
+            }
+        }
+
+        do {
+            let assetID = try await Self.performCreation(resources: [primary])
+            let secondaryStatus = await Self.saveSecondaryIfPresent(plan.secondaryResource)
+            AppSessionLogger.shared.log(
+                .capture,
+                "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=none secondary=\(secondaryStatus)",
+                flushImmediately: true
+            )
         } catch {
-            throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(error as NSError))
+            let nsError = error as NSError
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:failed \(Self.detailedErrorDescription(nsError))",
+                flushImmediately: true
+            )
+            throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
         }
     }
 
@@ -114,57 +260,289 @@ actor PhotoKitSaver {
         return message.isEmpty ? code : "\(message) (\(code))"
     }
 
-    /// Pure resource planner shared by `save` and tests. Darkroom export always calls this with
-    /// `rawIsPrimary: false` (and omits RAW unless archived), guaranteeing the graded rendered
-    /// image is the primary `.photo` resource. Apple ProRAW Max capture keeps its explicit
-    /// DNG-primary paired-resource behavior.
-    static func savePlan(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) -> PhotoKitSavePlan? {
-        let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
-        let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
-        guard encoded != nil || raw != nil else { return nil }
-        // Photos requires a valid uniform type identifier for the primary `.photo` resource;
-        // detect it from the encoded bytes (HEIC / JPEG / PNG) so ImageIO output is never rejected
-        // as unidentified data.
-        let encodedUTI = encoded.flatMap { encodedUniformTypeIdentifier(for: $0) }
-        var resources: [PhotoKitResourceSpec] = []
-        // A RAW-only payload (no encoded companion) always becomes the primary `.photo` resource so
-        // the plan never contains an alternate without a primary.
-        if (rawIsPrimary || encoded == nil), let raw {
-            resources.append(PhotoKitResourceSpec(kind: .photo, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
-            if let encoded {
-                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: encoded, uniformTypeIdentifier: encodedUTI))
-            }
-        } else {
-            if let encoded {
-                resources.append(PhotoKitResourceSpec(kind: .photo, data: encoded, uniformTypeIdentifier: encodedUTI))
-            }
-            if let raw {
-                resources.append(PhotoKitResourceSpec(kind: .alternatePhoto, data: raw, uniformTypeIdentifier: UTType.dng.identifier))
+    /// Full diagnostic text for a Photos save failure: domain, code, localized description and
+    /// every `userInfo` key, including nested underlying errors.
+    nonisolated static func detailedErrorDescription(_ error: NSError) -> String {
+        Self.errorSegments(error, depth: 0).joined(separator: " | ")
+    }
+
+    nonisolated private static func errorSegments(_ error: NSError, depth: Int) -> [String] {
+        guard depth <= 2 else { return [] }
+        let keys = error.userInfo.keys.sorted().joined(separator: ",")
+        let label = depth == 0 ? "error" : "underlying\(depth - 1)"
+        var segments = [
+            "\(label)=domain:\(error.domain) code:\(error.code) desc:\(error.localizedDescription) userInfoKeys:[\(keys)]"
+        ]
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            segments.append(contentsOf: Self.errorSegments(underlying, depth: depth + 1))
+        }
+        if let multiple = error.userInfo["NSMultipleUnderlyingErrorsKey"] as? [NSError] {
+            for (index, nested) in multiple.enumerated() where index < 3 {
+                segments.append(contentsOf: Self.errorSegments(nested, depth: depth + 1))
             }
         }
-        return PhotoKitSavePlan(resources: resources)
+        return segments
+    }
+
+    /// Pure resource planner shared by `save` and tests.
+    ///
+    /// Encoded bytes are accepted only when they start with a valid HEIC/HEIF (`ftyp`), JPEG
+    /// (`FF D8 FF`) or PNG container header, and RAW bytes only with a valid TIFF/DNG header.
+    /// Any such bytes are assigned a UTI and filename extension that match the detected format.
+    /// `.alternatePhoto` pairing is planned only when both resources are valid and have identical
+    /// ImageIO pixel dimensions; otherwise the rendered image stays a standalone `.photo` and the
+    /// RAW/companion becomes `standaloneSecondary` (saved as its own `.photo` asset).
+    static func savePlan(
+        encodedData: Data?,
+        rawDNGData: Data?,
+        rawIsPrimary: Bool,
+        timestamp: Date = Date()
+    ) -> PhotoKitSavePlan? {
+        let encoded = encodedData.flatMap { $0.isEmpty ? nil : $0 }
+        let raw = rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
+        let encodedUTI = encoded.flatMap { encodedUniformTypeIdentifier(for: $0) }
+        let rawUTI = raw.flatMap { isValidDNGContainer($0) ? UTType.dng.identifier : nil }
+        guard encodedUTI != nil || rawUTI != nil else { return nil }
+
+        let stem = filenameStem(timestamp: timestamp)
+        let encodedSpec: PhotoKitResourceSpec? = {
+            guard let encoded, let encodedUTI else { return nil }
+            return PhotoKitResourceSpec(
+                kind: .photo,
+                data: encoded,
+                uniformTypeIdentifier: encodedUTI,
+                originalFilename: originalFilename(stem: stem, uniformTypeIdentifier: encodedUTI)
+            )
+        }()
+        let rawSpec: PhotoKitResourceSpec? = {
+            guard let raw, let rawUTI else { return nil }
+            return PhotoKitResourceSpec(
+                kind: .photo,
+                data: raw,
+                uniformTypeIdentifier: rawUTI,
+                originalFilename: originalFilename(stem: stem + "-RAW", uniformTypeIdentifier: rawUTI)
+            )
+        }()
+
+        let primary: PhotoKitResourceSpec
+        let candidateAlternate: PhotoKitResourceSpec?
+        if rawIsPrimary, let rawSpec {
+            primary = rawSpec
+            candidateAlternate = encodedSpec
+        } else if let encodedSpec {
+            primary = encodedSpec
+            candidateAlternate = rawSpec
+        } else if let rawSpec {
+            primary = rawSpec
+            candidateAlternate = nil
+        } else {
+            return nil
+        }
+
+        if let candidateAlternate,
+           isPhotoKitPairedSaveValid(
+               primaryUTI: primary.uniformTypeIdentifier,
+               primaryDimensions: imagePixelDimensions(for: primary.data),
+               alternateUTI: candidateAlternate.uniformTypeIdentifier,
+               alternateDimensions: imagePixelDimensions(for: candidateAlternate.data)
+           ) {
+            let alternate = PhotoKitResourceSpec(
+                kind: .alternatePhoto,
+                data: candidateAlternate.data,
+                uniformTypeIdentifier: candidateAlternate.uniformTypeIdentifier,
+                originalFilename: candidateAlternate.originalFilename
+            )
+            return PhotoKitSavePlan(primary: primary, alternate: alternate, standaloneSecondary: nil)
+        }
+        return PhotoKitSavePlan(
+            primary: primary,
+            alternate: nil,
+            standaloneSecondary: candidateAlternate?.asStandalonePhoto()
+        )
+    }
+
+    /// Strict gate for attaching a second image/RAW resource to the same `PHAsset` as
+    /// `.alternatePhoto`: both UTIs must be known distinct image/DNG formats and their pixel
+    /// dimensions must be identical (mismatched dimensions/aspect ratio triggers
+    /// `PHPhotosErrorDomain` 3300). Unknown dimensions are never paired.
+    nonisolated static func isPhotoKitPairedSaveValid(
+        primaryUTI: String?,
+        primaryDimensions: PhotoKitPixelDimensions?,
+        alternateUTI: String?,
+        alternateDimensions: PhotoKitPixelDimensions?
+    ) -> Bool {
+        guard let primaryUTI, let alternateUTI,
+              let primaryDimensions, let alternateDimensions else {
+            return false
+        }
+        guard primaryDimensions.width > 0, primaryDimensions.height > 0 else { return false }
+        let supportedUTIs: Set<String> = [
+            UTType.heic.identifier,
+            UTType.heif.identifier,
+            UTType.jpeg.identifier,
+            UTType.png.identifier,
+            UTType.dng.identifier
+        ]
+        guard supportedUTIs.contains(primaryUTI), supportedUTIs.contains(alternateUTI) else { return false }
+        guard primaryUTI != alternateUTI else { return false }
+        return primaryDimensions == alternateDimensions
     }
 
     /// Detects the Photos uniform type identifier of encoded image bytes from their magic numbers:
-    /// ISO-BMFF `ftyp` HEIC/HEIF brands → `UTType.heic`, JPEG (`FF D8 FF`) → `UTType.jpeg`, PNG
-    /// signature → `UTType.png`. Returns `nil` for unrecognized bytes.
+    /// ISO-BMFF `ftyp` HEIC brands → `UTType.heic`, generic HEIF brands (major or compatible) →
+    /// `UTType.heif`, JPEG (`FF D8 FF`) → `UTType.jpeg`, PNG signature → `UTType.png`. Returns `nil`
+    /// for unrecognized or truncated containers (e.g. AVIF, random bytes) so mislabeled data is
+    /// never handed to PhotoKit.
     nonisolated static func encodedUniformTypeIdentifier(for data: Data) -> String? {
-        let bytes = [UInt8](data.prefix(12))
+        let bytes = [UInt8](data.prefix(64))
         if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
             return UTType.jpeg.identifier
-        }
-        if bytes.count >= 12,
-           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
-            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
-            let heicBrands: Set<String> = ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"]
-            if heicBrands.contains(brand) {
-                return UTType.heic.identifier
-            }
         }
         if bytes.count >= 8, Array(bytes[0..<8]) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
             return UTType.png.identifier
         }
-        return nil
+        guard bytes.count >= 12,
+              bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 else {
+            return nil
+        }
+        let majorBrand = String(bytes: bytes[8..<12], encoding: .ascii)?.lowercased() ?? ""
+        if photoKitAVIFBrands.contains(majorBrand) {
+            return nil
+        }
+        if photoKitHEICBrands.contains(majorBrand) {
+            return UTType.heic.identifier
+        }
+        // Inspect compatible brands inside the ftyp box (after size/type/major/minor) before
+        // falling back to the generic HEIF brand, so `mif1` + compatible `heic` maps to HEIC.
+        // Any AVIF compatible brand rejects the whole file.
+        let boxSize = (Int(bytes[0]) << 24) | (Int(bytes[1]) << 16) | (Int(bytes[2]) << 8) | Int(bytes[3])
+        let boxEnd = min(max(boxSize, 0), bytes.count)
+        var sawGenericHEIFBrand = photoKitGenericHEIFBrands.contains(majorBrand)
+        if boxEnd >= 20 {
+            var offset = 16
+            while offset + 4 <= boxEnd {
+                let brand = String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii)?.lowercased() ?? ""
+                if photoKitAVIFBrands.contains(brand) {
+                    return nil
+                }
+                if photoKitHEICBrands.contains(brand) {
+                    return UTType.heic.identifier
+                }
+                if photoKitGenericHEIFBrands.contains(brand) {
+                    sawGenericHEIFBrand = true
+                }
+                offset += 4
+            }
+        }
+        return sawGenericHEIFBrand ? UTType.heif.identifier : nil
+    }
+
+    /// Validates the TIFF container header (`II*\0` little-endian or `MM\0*` big-endian) used by
+    /// DNG RAW files before any RAW bytes are handed to PhotoKit.
+    nonisolated static func isValidDNGContainer(_ data: Data) -> Bool {
+        let header = [UInt8](data.prefix(4))
+        guard header.count == 4 else { return false }
+        return header == [0x49, 0x49, 0x2A, 0x00] || header == [0x4D, 0x4D, 0x00, 0x2A]
+    }
+
+    /// Reads pixel dimensions from an encoded image container with ImageIO. Returns `nil` for
+    /// unrecognized / header-only data so pairing is never assumed without real dimensions.
+    nonisolated static func imagePixelDimensions(for data: Data) -> PhotoKitPixelDimensions? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let rawProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let properties = rawProperties as NSDictionary
+        let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue ?? 0
+        let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue ?? 0
+        guard width > 0, height > 0 else { return nil }
+        return PhotoKitPixelDimensions(width: width, height: height)
+    }
+
+    /// Filename extension matching the detected UTI so `originalFilename` and
+    /// `uniformTypeIdentifier` can never disagree (`.heic` / `.heif` vs `.jpg`).
+    nonisolated static func filenameExtension(forUniformTypeIdentifier uti: String) -> String {
+        switch uti {
+        case UTType.heic.identifier: "heic"
+        case UTType.heif.identifier: "heif"
+        case UTType.jpeg.identifier: "jpg"
+        case UTType.png.identifier: "png"
+        case UTType.dng.identifier: "dng"
+        default: "bin"
+        }
+    }
+
+    nonisolated static func authorizationLabel(_ status: PHAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: "authorized"
+        case .limited: "limited"
+        case .denied: "denied"
+        case .restricted: "restricted"
+        case .notDetermined: "notDetermined"
+        @unknown default: "unknown"
+        }
+    }
+
+    /// Creates one Photos asset from the given resources in a single `performChanges` block and
+    /// returns its local identifier (for save telemetry).
+    nonisolated private static func performCreation(resources: [PhotoKitResourceSpec]) async throws -> String? {
+        let box = AssetCreationIdentifierBox()
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            for resource in resources {
+                guard let uti = resource.uniformTypeIdentifier, !uti.isEmpty else { continue }
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = uti
+                options.originalFilename = resource.originalFilename
+                let type: PHAssetResourceType = resource.kind == .alternatePhoto ? .alternatePhoto : .photo
+                request.addResource(with: type, data: resource.data, options: options)
+            }
+            box.set(request.placeholderForCreatedAsset?.localIdentifier)
+        }
+        return box.get()
+    }
+
+    /// Saves the secondary RAW/companion resource as its own `.photo` asset. Best-effort after
+    /// the primary rendered photo is already saved: a secondary failure is logged, never thrown.
+    /// Returns `ok` / `failed` / `none` for the success telemetry line.
+    nonisolated private static func saveSecondaryIfPresent(_ secondary: PhotoKitResourceSpec?) async -> String {
+        guard let secondary, !secondary.data.isEmpty else { return "none" }
+        do {
+            let assetID = try await performCreation(resources: [secondary])
+            AppSessionLogger.shared.log(
+                .capture,
+                "save:secondary-ok assetId=\(assetID ?? "unknown") bytes=\(secondary.data.count) uti=\(secondary.uniformTypeIdentifier ?? "none")"
+            )
+            return "ok"
+        } catch {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:secondary-failed \(detailedErrorDescription(error as NSError))",
+                flushImmediately: true
+            )
+            return "failed"
+        }
+    }
+
+    nonisolated private static func filenameStem(timestamp: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return "CineGlass-\(formatter.string(from: timestamp))"
+    }
+
+    nonisolated private static func originalFilename(stem: String, uniformTypeIdentifier: String) -> String {
+        "\(stem).\(filenameExtension(forUniformTypeIdentifier: uniformTypeIdentifier))"
+    }
+
+    nonisolated private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let components = start.duration(to: ContinuousClock.now).components
+        let seconds = Double(components.seconds) * 1_000.0
+        let attoseconds = Double(components.attoseconds) / 1_000_000_000_000_000.0
+        let value = seconds + attoseconds
+        return value.isFinite ? max(0, Int(value.rounded())) : 0
     }
 
     private static func requestAddAuthorization() async -> PHAuthorizationStatus {
@@ -503,5 +881,24 @@ actor PhotoKitSaver {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
         return formatter.string(from: date)
+    }
+}
+
+/// Lock-protected handoff for the Photos asset local identifier read inside the synchronous
+/// `PHPhotoLibrary.performChanges` change block (Swift 6 `@Sendable` closure).
+private final class AssetCreationIdentifierBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func set(_ identifier: String?) {
+        lock.lock()
+        value = identifier
+        lock.unlock()
+    }
+
+    func get() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
