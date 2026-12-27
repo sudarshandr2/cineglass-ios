@@ -1095,19 +1095,19 @@ struct Stage9BFix2Tests {
         var previousField: Float = 0
         var previousMicro: Float = 0
         var maxStep: Float = 0
-        var coc: Float = 0
-        while coc <= handoff.max * 1.5 {
+        var cocSample: Float = 0
+        while cocSample <= handoff.max * 1.5 {
             let weights = OpticalPipeline.bokehFieldCompositeWeights(
-                cocMagnitude: coc,
+                cocMagnitude: cocSample,
                 handoffMin: handoff.min,
                 handoffMax: handoff.max
             )
-            #expect(weights.field >= previousField - 1e-6, "field weight not monotonic at \(coc)")
-            #expect(weights.micro >= previousMicro - 1e-6, "micro weight not monotonic at \(coc)")
+            #expect(weights.field >= previousField - 1e-6, "field weight not monotonic at \(cocSample)")
+            #expect(weights.micro >= previousMicro - 1e-6, "micro weight not monotonic at \(cocSample)")
             maxStep = max(maxStep, weights.field - previousField)
             previousField = weights.field
             previousMicro = weights.micro
-            coc += 0.05
+            cocSample += 0.05
         }
         #expect(maxStep < 0.02, "handoff discontinuity step \(maxStep) per 0.05 px")
         let atFocus = OpticalPipeline.bokehFieldCompositeWeights(
