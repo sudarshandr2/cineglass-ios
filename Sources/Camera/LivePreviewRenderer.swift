@@ -218,7 +218,16 @@ final class LivePreviewRenderer {
         render.endEncoding()
         if !didScheduleFirstPresented {
             didScheduleFirstPresented = true
-            drawable.addPresentedHandler { [weak self] _ in
+            if let metalDrawable = drawable as? any MTLDrawable {
+                metalDrawable.addPresentedHandler { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.onFirstFramePresented?()
+                    }
+                }
+            } else {
+                // Defensive fallback for drawable implementations without MTLDrawable
+                // conformance: fire on the next main-actor turn (the short CameraActor
+                // deferred-start fallback also backs this up).
                 Task { @MainActor [weak self] in
                     self?.onFirstFramePresented?()
                 }
