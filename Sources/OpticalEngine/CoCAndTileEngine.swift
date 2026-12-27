@@ -56,6 +56,10 @@ struct CoCRequest: Sendable, Equatable {
     let maxCoCPx: Double?
     /// Stage 9 tile size (16 px).
     let tileSize: Int
+    /// Stage 9B-Fix-3C: emit flush-immediate `coc:luma-hist` → `coc:map` → `coc:tiles`
+    /// sub-stage breadcrumbs. Enabled only for `.fullCinemaExport` renders so Darkroom preview
+    /// scrubbing stays quiet.
+    let logsSubStages: Bool
 
     init(
         lens: LensProfile,
@@ -65,7 +69,8 @@ struct CoCRequest: Sendable, Equatable {
         manualFocusDistanceMeters: Double? = nil,
         manualFocalLengthMM: Double? = nil,
         maxCoCPx: Double? = nil,
-        tileSize: Int = 16
+        tileSize: Int = 16,
+        logsSubStages: Bool = false
     ) {
         self.lens = lens
         self.aperture = aperture
@@ -75,6 +80,7 @@ struct CoCRequest: Sendable, Equatable {
         self.manualFocalLengthMM = manualFocalLengthMM
         self.maxCoCPx = maxCoCPx
         self.tileSize = tileSize
+        self.logsSubStages = logsSubStages
     }
 }
 
@@ -243,10 +249,19 @@ actor CoCAndTileEngine {
             throw CoCAndTileError.invalidInput("Depth texture dimensions must match RGB texture.")
         }
         let lens = request.lens
-        let tileSize = max(request.tileSize, 1)
+        let tileSize = min(max(request.tileSize, 1), 1024)
         let tileCols = max((width + tileSize - 1) / tileSize, 1)
         let tileRows = max((height + tileSize - 1) / tileSize, 1)
-        let tileCount = tileCols * tileRows
+        let tileCountProduct = tileCols.multipliedReportingOverflow(by: tileRows)
+        guard !tileCountProduct.overflow else {
+            throw CoCAndTileError.invalidInput("Tile grid is too large for this frame.")
+        }
+        let tileCount = tileCountProduct.partialValue
+        let pixelProduct = width.multipliedReportingOverflow(by: height)
+        guard !pixelProduct.overflow else {
+            throw CoCAndTileError.invalidInput("Pixel count is too large for this frame.")
+        }
+        let pixelCount = pixelProduct.partialValue
 
         let focalMM = request.manualFocalLengthMM ?? lens.equivalentFocalLength35mm
         guard focalMM.isFinite, focalMM > 0 else {
@@ -276,16 +291,24 @@ actor CoCAndTileEngine {
         let longEdge = Double(max(width, height))
         let shortEdge = Double(min(width, height))
         let defaultSoftMaxCoCPx = max(longEdge * Self.softMaxCoCFraction, 2.0)
+        // Stage 9B-Fix-3C: reject a non-finite diagnostic override (NaN / +Inf) instead of
+        // feeding it into `CoCUniforms.focus.y` and `searchRadiusTiles` (an infinite search
+        // radius would turn the tile dilation into a multi-billion-iteration GPU loop).
+        let requestedMaxCoCPx = request.maxCoCPx.flatMap { $0.isFinite ? $0 : nil }
         let maxCoCPx = max(
-            request.maxCoCPx ?? defaultSoftMaxCoCPx,
+            requestedMaxCoCPx ?? defaultSoftMaxCoCPx,
             1.0
         )
         let deadzonePx = Self.focusDeadzonePx(shortEdge: shortEdge)
         let tapX = request.focusTapX ?? (width / 2)
         let tapY = request.focusTapY ?? (height / 2)
-        let searchRadiusTiles = max(
-            1,
-            Int(ceil((maxCoCPx * 0.5) / Double(tileSize)))
+        // Bounded O(tiles × (2r+1)²) dilation support: the production ceiling is ≤ 23 tiles at
+        // the 12%-of-short-edge physical cap, so 64 can never be reached by a real frame while
+        // guaranteeing the GPU dilation loop stays strictly finite for any override.
+        let searchRadiusRaw = ceil((maxCoCPx * 0.5) / Double(tileSize))
+        let searchRadiusTiles = min(
+            max(Int(searchRadiusRaw.isFinite ? min(searchRadiusRaw, 1_000_000) : 1), 1),
+            64
         )
 
         func makeUniforms(
@@ -333,6 +356,24 @@ actor CoCAndTileEngine {
             )
         }
 
+        // Stage 9B-Fix-3C per-pass sub-telemetry (full exports only): every pass between
+        // `optical:psf` and `optical:coc` now emits a flush-immediate breadcrumb so a hang can
+        // never hide in a black box again.
+        let clock = ContinuousClock()
+        var passStart = clock.now
+        var committedBuffers = 0
+        var lastStatus = "n/a"
+        func logSubStage(_ name: String, details: String) {
+            guard request.logsSubStages else { return }
+            let elapsed = OpticalPipeline.milliseconds(from: passStart, to: clock.now)
+            AppSessionLogger.shared.log(
+                .capture,
+                "coc:\(name) elapsedMs=\(Int(elapsed.rounded())) status=\(lastStatus) buffers=\(committedBuffers) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) \(details)",
+                flushImmediately: true
+            )
+            passStart = clock.now
+        }
+
         // --- Stage 6: focus plane selection ------------------------------------
         let focusDistanceMeters: Double
         let usedManualFocus: Bool
@@ -360,7 +401,9 @@ actor CoCAndTileEngine {
                 threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
             )
             encoder.endEncoding()
-            try await commitAndWait(commandBuffer)
+            let focusStats = try await commitAndWait(commandBuffer)
+            committedBuffers += 1
+            lastStatus = focusStats.statusLabel
             let result: FocusResult = focusBuffer.contents()
                 .assumingMemoryBound(to: FocusResult.self)
                 .pointee
@@ -377,7 +420,6 @@ actor CoCAndTileEngine {
         }
 
         // --- Stage 8a: luma + histogram (70th percentile guide scale) ----------
-        let pixelCount = width * height
         let lumaBuffer = try makeBuffer(length: pixelCount * MemoryLayout<Float>.stride)
         let histogramBuffer = try makeEmptyBuffer(
             length: Self.histogramBins * MemoryLayout<UInt32>.stride
@@ -388,7 +430,9 @@ actor CoCAndTileEngine {
         }
         blit.fill(buffer: histogramBuffer, range: 0..<histogramBuffer.length, value: 0)
         blit.endEncoding()
-        try await commitAndWait(clearBuffer)
+        let clearStats = try await commitAndWait(clearBuffer)
+        committedBuffers += 1
+        lastStatus = clearStats.statusLabel
 
         let initialUniforms = makeUniforms(
             focusMeters: focusDistanceMeters,
@@ -407,12 +451,18 @@ actor CoCAndTileEngine {
             encoder.setBuffer(lumaBuffer, offset: 0, index: 1)
             encoder.setBuffer(histogramBuffer, offset: 0, index: 2)
         }
-        try await commitAndWait(lumaCommandBuffer)
+        let lumaStats = try await commitAndWait(lumaCommandBuffer)
+        committedBuffers += 1
+        lastStatus = lumaStats.statusLabel
         let histogram = Self.readUInt32Buffer(histogramBuffer, count: Self.histogramBins)
         let guideScale = Self.guideScaleFromHistogram(
             histogram,
             percentile: 0.70,
             maxValue: Self.lumaHistogramMax
+        )
+        logSubStage(
+            "luma-hist",
+            details: "p70=\(String(format: "%.4f", guideScale)) bins=\(Self.histogramBins) focus=\(String(format: "%.3f", focusDistanceMeters))m dims=\(width)x\(height) sigmaR=\(String(format: "%.3f", Self.bilateralSigmaR))"
         )
         let uniforms = makeUniforms(
             focusMeters: focusDistanceMeters,
@@ -453,7 +503,13 @@ actor CoCAndTileEngine {
             bindUniform(uniforms, to: encoder, index: 0)
             encoder.setTexture(cocTexture, index: 1)
         }
-        try await commitAndWait(bilateralCommandBuffer)
+        let mapStats = try await commitAndWait(bilateralCommandBuffer)
+        committedBuffers += 1
+        lastStatus = mapStats.statusLabel
+        logSubStage(
+            "map",
+            details: "dims=\(width)x\(height) maxCoC=\(String(format: "%.1f", maxCoCPx)) deadzone=\(String(format: "%.3f", deadzonePx)) guideScale=\(String(format: "%.4f", guideScale))"
+        )
 
         // --- Stage 9a: per-16x16 tile bounds -----------------------------------
         let rawBoundsBuffer = try makeEmptyBuffer(
@@ -470,7 +526,9 @@ actor CoCAndTileEngine {
             bindUniform(uniforms, to: encoder, index: 0)
             encoder.setBuffer(rawBoundsBuffer, offset: 0, index: 1)
         }
-        try await commitAndWait(boundsCommandBuffer)
+        let boundsStats = try await commitAndWait(boundsCommandBuffer)
+        committedBuffers += 1
+        lastStatus = boundsStats.statusLabel
 
         // --- Stage 9b: parallel neighbor dilation by ceil(maxRadius / 16) ------
         let dilatedBoundsBuffer = try makeEmptyBuffer(
@@ -487,10 +545,16 @@ actor CoCAndTileEngine {
             encoder.setBuffer(rawBoundsBuffer, offset: 0, index: 1)
             encoder.setBuffer(dilatedBoundsBuffer, offset: 0, index: 2)
         }
-        try await commitAndWait(dilateCommandBuffer)
+        let dilateStats = try await commitAndWait(dilateCommandBuffer)
+        committedBuffers += 1
+        lastStatus = dilateStats.statusLabel
 
         let rawBounds = Self.readTileBounds(rawBoundsBuffer, count: tileCount)
         let dilatedBounds = Self.readTileBounds(dilatedBoundsBuffer, count: tileCount)
+        logSubStage(
+            "tiles",
+            details: "tiles=\(tileCols)x\(tileRows) tileSize=\(tileSize) searchRadius=\(searchRadiusTiles) maxCoC=\(String(format: "%.1f", maxCoCPx)) dims=\(width)x\(height)"
+        )
         return CoCRenderResult(
             width: width,
             height: height,
@@ -611,11 +675,11 @@ actor CoCAndTileEngine {
         return buffer
     }
 
-    private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
+    private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws -> MetalCommandBufferStats {
         // Shared Stage 9B-Fix-2D helper: hard timeout + full status/error check so a stalled GPU
         // command buffer can never leave the render task waiting forever.
         do {
-            _ = try await commitAndAwaitMetalCommandBuffer(
+            return try await commitAndAwaitMetalCommandBuffer(
                 commandBuffer,
                 timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
                 label: "coc"
@@ -628,15 +692,20 @@ actor CoCAndTileEngine {
     // MARK: Pure helpers (nonisolated, unit-testable)
 
     /// Estimates the 70th percentile guide scale from the 2048-bin luma histogram.
+    ///
+    /// Strictly `O(bins)` with every degenerate input guarded: empty histogram, zero total
+    /// count (flat/empty frame), non-finite percentile or `maxValue`, and non-finite results
+    /// all fall back to a finite scale in `[1e-3, maxValue]`.
     nonisolated static func guideScaleFromHistogram(
         _ counts: [UInt32],
         percentile: Double,
         maxValue: Double
     ) -> Float {
-        guard !counts.isEmpty, maxValue > 0 else { return 1.0 }
+        guard !counts.isEmpty, maxValue.isFinite, maxValue > 0 else { return 1.0 }
         let total = counts.reduce(UInt64(0)) { $0 + UInt64($1) }
         guard total > 0 else { return 1.0 }
-        let target = min(max(percentile, 0.0), 1.0) * Double(total)
+        let safePercentile = percentile.isFinite ? min(max(percentile, 0.0), 1.0) : 0.70
+        let target = safePercentile * Double(total)
         var cumulative = 0.0
         var chosenBin = counts.count - 1
         for (bin, count) in counts.enumerated() {
@@ -648,7 +717,8 @@ actor CoCAndTileEngine {
         }
         let binCount = Double(counts.count)
         let value = (Double(chosenBin) + 0.5) * maxValue / binCount
-        return Float(max(value, 1e-3))
+        let scale = Float(value)
+        return scale.isFinite ? max(scale, 1e-3) : 1.0
     }
 
     /// Reads an `r32Float` texture into row-major floats.

@@ -297,9 +297,11 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         return [coarseDepthTexture]
     }
 
-    /// Synchronous convenience used by real-Metal unit tests (waits on the command buffer on the
-    /// caller's queue without crossing actor isolation).
-    func upsampleSync(
+    /// Asynchronous convenience used by real-Metal unit tests: routes the command buffer through
+    /// the shared hard-timeout + full status/error-checked `commitAndAwaitMetalCommandBuffer`
+    /// (Stage 9B-Fix-3C: no GPU submission in this file blocks synchronously in
+    /// `waitUntilCompleted()`, so a stalled guided pass always surfaces as a typed error).
+    func upsample(
         guide: MTLTexture,
         coarseDepthMeters: [Float],
         coarseWidth: Int,
@@ -307,7 +309,7 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         outputDepthMeters: MTLTexture,
         options: GuidedDepthUpsampleOptions,
         commandQueue: MTLCommandQueue
-    ) throws {
+    ) async throws {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             throw GuidedDepthUpsamplerError.commandBufferFailed("Unable to allocate a command buffer.")
         }
@@ -320,18 +322,15 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
             options: options,
             commandBuffer: commandBuffer
         )
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        _ = temporaries
-        if commandBuffer.status == .error || commandBuffer.error != nil {
-            throw GuidedDepthUpsamplerError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "Guided depth command buffer reported a GPU error."
+        defer { _ = temporaries }
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "guidedDepth"
             )
-        }
-        if commandBuffer.status != .completed {
-            throw GuidedDepthUpsamplerError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "Guided depth command buffer did not complete."
-            )
+        } catch let failure as MetalCommandBufferFailure {
+            throw GuidedDepthUpsamplerError.commandBufferFailed(failure.localizedDescription)
         }
     }
 

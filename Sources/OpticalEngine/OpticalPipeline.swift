@@ -425,6 +425,78 @@ private func metalErrorDescription(_ error: (any Error)?) -> String? {
     return "domain=\(ns.domain) code=\(ns.code) description=\(error.localizedDescription) raw=\(String(describing: error))"
 }
 
+/// Finalizes a `MetalCommandBufferGate` outcome into recorded stats or a typed failure.
+///
+/// Pure and synchronous so it is directly unit-testable (including the `.timedOut` path that
+/// must surface a visible `optical:error` on a stalled command buffer).
+func resolveMetalCommandBufferOutcome(
+    _ outcome: MetalCommandBufferGate.Outcome,
+    liveStatusLabel: String,
+    liveErrorDescription: String?,
+    timeoutSeconds: TimeInterval,
+    label: String
+) throws -> MetalCommandBufferStats {
+    switch outcome {
+    case .finished(let handlerStatus, let handlerError, let gpuMilliseconds):
+        let completedOK = handlerStatus == "completed"
+            && liveStatusLabel == "completed"
+            && liveErrorDescription == nil
+            && handlerError == nil
+        if completedOK {
+            let stats = MetalCommandBufferStats(gpuMilliseconds: gpuMilliseconds, statusLabel: "completed")
+            OpticalTelemetryContext.recorder?.record(stats)
+            return stats
+        }
+        let detail = "\(label) status=\(handlerStatus) error=\(handlerError ?? liveErrorDescription ?? "nil")"
+        OpticalTelemetryContext.recorder?.recordFailure(detail)
+        throw MetalCommandBufferFailure.failed(detail)
+    case .timedOut:
+        let safeTimeout = timeoutSeconds.isFinite ? min(max(timeoutSeconds, 0.0), 3600.0) : 20.0
+        let detail = "\(label) timed out after \(Int((safeTimeout * 1000.0).rounded()))ms status=\(liveStatusLabel) error=\(liveErrorDescription ?? "nil")"
+        OpticalTelemetryContext.recorder?.recordFailure(detail)
+        throw MetalCommandBufferFailure.failed(detail)
+    }
+}
+
+/// Races a `MetalCommandBufferGate` against an un-cancellable timeout task, invoking `start`
+/// (normally `MTLCommandBuffer.commit()`) AFTER the timer is armed.
+///
+/// Stage 9B-Fix-3C timeout-delivery fix:
+/// * The timer is armed **before** `start()` runs, so the timeout outcome can no longer be
+///   suppressed by a synchronous `commit()` that blocks in the Metal driver (device fault /
+///   command-queue stall): previously the `Task` was created after `commit()`, leaving that
+///   whole window un-timed; the timeout error is thrown once `commit()` returns.
+/// * The timer is a `Task.detached` so it never inherits the caller's actor executor. Because
+///   the helper is `nonisolated(nonsending)` and runs on the caller's executor
+///   (`CoCAndTileEngine` / `PSFBaker` / `OpticalPipeline`), a structured `Task { }` would be
+///   enqueued on that same serial executor — if the caller's actor is pinned by the stalled
+///   synchronous Metal call, the timer could never start. A detached, un-cancellable timer
+///   always fires, so `optical:error ... timed out after 20000ms` can never be skipped.
+/// * The gate's checked continuation is cancellation-safe and resumed exactly once; the timer
+///   is cancelled only after the first outcome has been delivered.
+nonisolated(nonsending) func awaitMetalCommandGate(
+    _ gate: MetalCommandBufferGate,
+    timeoutSeconds: TimeInterval,
+    start: () -> Void
+) async -> MetalCommandBufferGate.Outcome {
+    let clampedTimeout = timeoutSeconds.isFinite ? min(max(timeoutSeconds, 0.001), 3600.0) : 20.0
+    let timeoutMilliseconds = Int64((clampedTimeout * 1000.0).rounded())
+    // Justified `Task.detached` (AGENTS §2): the watchdog timer must not inherit the caller's
+    // actor isolation/executor, or a stalled caller actor would also starve the timeout task.
+    let timer = Task.detached(priority: .utility) {
+        do {
+            try await Task.sleep(for: .milliseconds(timeoutMilliseconds))
+        } catch {
+            return
+        }
+        gate.resume(.timedOut)
+    }
+    start()
+    let outcome = await gate.wait()
+    timer.cancel()
+    return outcome
+}
+
 /// Commits a Metal command buffer and awaits its completion handler under a hard timeout, so a
 /// GPU stall / device removal can never leave a Swift continuation unresumed. Every command
 /// buffer outcome is checked for `status == .error`, non-nil `error`, or non-`.completed` status
@@ -448,44 +520,18 @@ nonisolated(nonsending) func commitAndAwaitMetalCommandBuffer(
             gpuMilliseconds: gpuMs
         ))
     }
-    commandBuffer.commit()
-
-    // Unstructured timeout timer (does NOT inherit parent-task cancellation, so the 20 s bound
-    // still fires even when Darkroom cancels the render task mid-preview). Awaiting the gate's
-    // checked continuation is itself cancellation-safe and always resumes once.
-    let timeoutMilliseconds = Int64(max(timeoutSeconds, 0.001) * 1000.0)
-    let timer = Task {
-        do {
-            try await Task.sleep(for: .milliseconds(timeoutMilliseconds))
-        } catch {
-            return
-        }
-        gate.resume(.timedOut)
+    let outcome = await awaitMetalCommandGate(gate, timeoutSeconds: timeoutSeconds) {
+        commandBuffer.commit()
     }
-    let outcome = await gate.wait()
-    timer.cancel()
-
     let observedStatus = metalCommandBufferStatusLabel(commandBuffer.status)
     let observedError = metalErrorDescription(commandBuffer.error)
-    switch outcome {
-    case .finished(let handlerStatus, let handlerError, let gpuMilliseconds):
-        let completedOK = handlerStatus == "completed"
-            && commandBuffer.status == .completed
-            && commandBuffer.error == nil
-            && handlerError == nil
-        if completedOK {
-            let stats = MetalCommandBufferStats(gpuMilliseconds: gpuMilliseconds, statusLabel: "completed")
-            OpticalTelemetryContext.recorder?.record(stats)
-            return stats
-        }
-        let detail = "\(label) status=\(handlerStatus) error=\(handlerError ?? observedError ?? "nil")"
-        OpticalTelemetryContext.recorder?.recordFailure(detail)
-        throw MetalCommandBufferFailure.failed(detail)
-    case .timedOut:
-        let detail = "\(label) timed out after \(Int((timeoutSeconds * 1000.0).rounded()))ms status=\(observedStatus) error=\(observedError ?? "nil")"
-        OpticalTelemetryContext.recorder?.recordFailure(detail)
-        throw MetalCommandBufferFailure.failed(detail)
-    }
+    return try resolveMetalCommandBufferOutcome(
+        outcome,
+        liveStatusLabel: observedStatus,
+        liveErrorDescription: observedError,
+        timeoutSeconds: timeoutSeconds,
+        label: label
+    )
 }
 
 /// Lock-protected per-render optical telemetry accumulator: per-sub-stage GPU execution time
@@ -825,6 +871,21 @@ actor OpticalPipeline {
         AppSessionLogger.shared.log(.capture, message, flushImmediately: true)
     }
 
+    /// Stage 9B-Fix-3C: flush-immediate `coc:<pass>` breadcrumb for the Stage 14 foreground
+    /// layer partition (full exports only) carrying the live telemetry-recorder status.
+    nonisolated static func logCoCSubStage(
+        _ name: String,
+        elapsedMilliseconds: Double,
+        details: String
+    ) {
+        let recorder = OpticalTelemetryContext.recorder
+        let status = recorder?.lastStatusLabel ?? "n/a"
+        let buffers = recorder?.totalBufferCount ?? 0
+        let elapsed = elapsedMilliseconds.isFinite ? max(elapsedMilliseconds, 0) : 0
+        let message = "coc:\(name) elapsedMs=\(Int(elapsed.rounded())) status=\(status) buffers=\(buffers) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) \(details)"
+        AppSessionLogger.shared.log(.capture, message, flushImmediately: true)
+    }
+
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let library: MTLLibrary
@@ -1150,7 +1211,8 @@ actor OpticalPipeline {
             manualFocusDistanceMeters: request.manualFocusDistanceMeters,
             manualFocalLengthMM: request.manualFocalLengthMM,
             maxCoCPx: request.maxCoCPx,
-            tileSize: 16
+            tileSize: 16,
+            logsSubStages: qualityTier == .fullCinemaExport
         )
         let cocInputs = CoCTextureInputs(
             rgbLinearTexture: workingTexture,
@@ -1434,7 +1496,8 @@ actor OpticalPipeline {
             transient: &transient,
             shared: false,
             buffers: buffers,
-            persistentOutput: true
+            persistentOutput: true,
+            subStageTelemetry: qualityTier == .fullCinemaExport
         )
         let layerCount = partition.layerCount
         let layerIndexTexture = partition.layerIndexTexture
@@ -3235,10 +3298,24 @@ private extension OpticalPipeline {
         transient: inout [MTLTexture],
         shared: Bool,
         buffers: OpticalBufferCache,
-        persistentOutput: Bool
+        persistentOutput: Bool,
+        subStageTelemetry: Bool = false
     ) async throws -> OcclusionPartitionResult {
         let sRangeMax = max(maxCoCPx, 1.0)
         let statsBins = OcclusionLayerMath.statsBins
+        // Stage 9B-Fix-3C: flush-immediate `coc:depth-hist` → `coc:layers` breadcrumbs for full
+        // exports so the Stage 14 partition can never be a black box either.
+        let partitionClock = ContinuousClock()
+        var partitionPassStart = partitionClock.now
+        func logPartitionSubStage(_ name: String, details: String) {
+            guard subStageTelemetry else { return }
+            Self.logCoCSubStage(
+                name,
+                elapsedMilliseconds: Self.milliseconds(from: partitionPassStart, to: partitionClock.now),
+                details: details
+            )
+            partitionPassStart = partitionClock.now
+        }
         let valueHistogramBuffer = try buffers.zeroed(length: statsBins * MemoryLayout<UInt32>.stride)
         let baseOptions = SIMD4<Float>(bgThreshold, jumpThreshold, minLayerFraction, sRangeMax)
         let baseExtra = SIMD4<UInt32>(UInt32(max(maxLayers, 1)), UInt32(width), UInt32(height), 0)
@@ -3281,6 +3358,11 @@ private extension OpticalPipeline {
                 encoder.setTexture(emptyLayer, index: 0)
             }
             try await commitAndWait(fillBuffer)
+            logPartitionSubStage(
+                "depth-hist",
+                details: "p50=0.000 sMin=0.000 sMax=0.000 bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=0 dims=\(width)x\(height)"
+            )
+            logPartitionSubStage("layers", details: "layers=0 fg=0 dims=\(width)x\(height)")
             return OcclusionPartitionResult(layerIndexTexture: emptyLayer, centersCoc: [], layerCount: 0, fgCount: 0)
         }
 
@@ -3362,6 +3444,10 @@ private extension OpticalPipeline {
         if centerMagnitudes.count > maxLayers {
             centerMagnitudes = Array(centerMagnitudes.prefix(maxLayers))
         }
+        logPartitionSubStage(
+            "depth-hist",
+            details: "p50=\(String(format: "%.3f", medianMagnitude)) sMin=\(String(format: "%.3f", sMin)) sMax=\(String(format: "%.3f", sMax)) bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=\(fgCount) candidates=\(centerMagnitudes.count)"
+        )
         let layerCount = max(centerMagnitudes.count, 1)
         let signedCenters = centerMagnitudes.map { Float(-$0) }
 
@@ -3502,6 +3588,11 @@ private extension OpticalPipeline {
             try await commitAndWait(remapCommand)
             finalTexture = remapTexture
         }
+        let centerList = keptCenters.map { String(format: "%.3f", $0) }.joined(separator: ",")
+        logPartitionSubStage(
+            "layers",
+            details: "layers=\(keptCenters.count) centers=[\(centerList)] fg=\(fgTotal) dims=\(width)x\(height)"
+        )
         return OcclusionPartitionResult(
             layerIndexTexture: finalTexture,
             centersCoc: keptCenters,
@@ -3513,6 +3604,10 @@ private extension OpticalPipeline {
     /// Equal-mass log-spaced strata centers for continuous-depth foreground scenes (Stage
     /// 9B-Fix-3): splits a jump-weighted histogram into `count` quantile strata, deduplicated by
     /// the same 25% log-distance merge used by peak picking.
+    ///
+    /// Strictly `O(count × bins)` with every loop bounded; empty/zero-mass histograms, mismatched
+    /// edges, non-finite totals/edges/centers and huge `count` values are all guarded so the
+    /// function always returns finite, strictly positive, sorted centres.
     nonisolated static func stratifiedLayerCenters(
         weightedHistogram: [UInt32],
         edges: [Double],
@@ -3520,14 +3615,15 @@ private extension OpticalPipeline {
     ) -> [Double] {
         let bins = weightedHistogram.count
         guard bins > 0, edges.count == bins + 1, count >= 2 else { return [] }
+        let strataCount = min(count, bins)
         var total = 0.0
         for value in weightedHistogram {
             total += Double(value)
         }
-        guard total > 0 else { return [] }
+        guard total.isFinite, total > 0 else { return [] }
         var centers: [Double] = []
-        for stratum in 0..<count {
-            let target = (Double(stratum) + 0.5) / Double(count) * total
+        for stratum in 0..<strataCount {
+            let target = (Double(stratum) + 0.5) / Double(strataCount) * total
             var cumulative = 0.0
             var chosen = bins - 1
             for (index, value) in weightedHistogram.enumerated() {
@@ -3537,7 +3633,12 @@ private extension OpticalPipeline {
                     break
                 }
             }
-            let center = (max(edges[chosen], 1e-9) * max(edges[chosen + 1], 1e-9)).squareRoot()
+            let lowEdge = edges[chosen]
+            let highEdge = edges[chosen + 1]
+            let safeLow = lowEdge.isFinite ? max(lowEdge, 1e-9) : 1e-9
+            let safeHigh = highEdge.isFinite ? max(highEdge, 1e-9) : safeLow
+            let center = (safeLow * max(safeHigh, safeLow)).squareRoot()
+            guard center.isFinite, center > 0 else { continue }
             if let last = centers.last,
                abs(log(center / last)) <= OcclusionLayerMath.mergeLogDistance {
                 continue

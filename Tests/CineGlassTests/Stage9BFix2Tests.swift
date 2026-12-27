@@ -42,7 +42,7 @@ struct Stage9BFix2Tests {
     // MARK: - 1. Real Metal guided depth upsampling
 
     @Test("RGB-guided depth upsampling snaps a coarse depth edge to the RGB boundary (<= 2 px) and preserves flat depth")
-    func guidedDepthUpsampleEdgeSharpness() throws {
+    func guidedDepthUpsampleEdgeSharpness() async throws {
         let metal = try Self.makeMetal()
         let upsampler = try GuidedDepthUpsampler(device: metal.device, library: metal.library)
         // Production-like 2400×1600 frame: Fast Guided Filter working grid downsamples to
@@ -96,7 +96,7 @@ struct Stage9BFix2Tests {
             sigmaSpatial: 1.0,
             sigmaRange: 0.10
         )
-        try upsampler.upsampleSync(
+        try await upsampler.upsample(
             guide: guide,
             coarseDepthMeters: coarse,
             coarseWidth: coarseWidth,
@@ -141,7 +141,7 @@ struct Stage9BFix2Tests {
             width: width,
             height: height
         )
-        try upsampler.upsampleSync(
+        try await upsampler.upsample(
             guide: guide,
             coarseDepthMeters: coarse,
             coarseWidth: coarseWidth,
@@ -442,7 +442,7 @@ struct Stage9BFix2Tests {
     // MARK: - 5. Stage 9B-Fix-2B hang root-cause regression tests
 
     @Test("Guided depth upsampler is bounded to radius 1...16 and completes a 4500x3000 (Auto-48MP crop) pass")
-    func guidedDepthHighResolutionCompletes() throws {
+    func guidedDepthHighResolutionCompletes() async throws {
         // Stage 9B-Fix-3 Fast Guided Filter: working-guide box radius is bounded to 1...16
         // (≤ 33 taps/axis at ≤ 1024 px long edge) so every pass stays a short, bounded dispatch.
         #expect(GuidedDepthUpsampleOptions.maximumRadius == 16)
@@ -475,7 +475,7 @@ struct Stage9BFix2Tests {
             width: width,
             height: height
         )
-        try upsampler.upsampleSync(
+        try await upsampler.upsample(
             guide: guide,
             coarseDepthMeters: coarse,
             coarseWidth: coarseWidth,
@@ -929,7 +929,7 @@ struct Stage9BFix2Tests {
     // MARK: - 7. Stage 9B-Fix-3 Fast Guided Filter, continuous distance falloff & circular bokeh
 
     @Test("Fast Guided Filter snaps a 576x768 coarse depth step to a 4000x6000 RGB edge with sharp alignment")
-    func fastGuidedFilterSnapsCoarseStepAt24MP() throws {
+    func fastGuidedFilterSnapsCoarseStepAt24MP() async throws {
         let metal = try Self.makeMetal()
         let upsampler = try GuidedDepthUpsampler(device: metal.device, library: metal.library)
         let width = 4000
@@ -989,7 +989,7 @@ struct Stage9BFix2Tests {
         descriptor.storageMode = .shared
         let output = try #require(metal.device.makeTexture(descriptor: descriptor))
 
-        try upsampler.upsampleSync(
+        try await upsampler.upsample(
             guide: guide,
             coarseDepthMeters: coarse,
             coarseWidth: coarseWidth,
@@ -1552,16 +1552,15 @@ struct Stage9BFix2Tests {
             .split(separator: "\n")
             .map(String.init)
             .filter { $0.contains("dims=2304x3456") }
+        // `optical:psf` (parent task) and `coc:luma-hist`/`coc:map`/`coc:tiles` (the concurrent
+        // `cocTask` child) can interleave in either order on the log file, so only the
+        // structurally guaranteed parent order is asserted as one strict run; the CoC child's
+        // own passes and everything after `optical:coc` stay strictly ordered.
         let orderedTokens = [
             "optical:enter",
             "optical:setup",
             "optical:coc-start",
-            "optical:psf",
-            "optical:coc",
-            "optical:pullpush",
-            "optical:bokeh",
-            "optical:composite",
-            "optical:done"
+            "optical:psf"
         ]
         var cursor = 0
         for token in orderedTokens {
@@ -1571,6 +1570,32 @@ struct Stage9BFix2Tests {
                 continue
             }
             cursor = found + 1
+        }
+        let psfIndex = renderLines.firstIndex(where: { $0.contains("optical:psf ") })
+        let cocIndex = renderLines.firstIndex(where: { $0.contains("optical:coc ") })
+        if let psfIndex, let cocIndex {
+            #expect(psfIndex < cocIndex, "optical:psf must be logged before optical:coc")
+        }
+        let postCoCTokens = [
+            "coc:luma-hist",
+            "coc:map",
+            "coc:tiles",
+            "optical:coc",
+            "optical:pullpush",
+            "coc:depth-hist",
+            "coc:layers",
+            "optical:bokeh",
+            "optical:composite",
+            "optical:done"
+        ]
+        var postCursor = 0
+        for token in postCoCTokens {
+            let found = renderLines[postCursor...].firstIndex(where: { $0.contains("\(token) ") })
+            guard let found else {
+                Issue.record("missing or out-of-order '\(token)' log line")
+                continue
+            }
+            postCursor = found + 1
         }
         // Primary P0 regression gate: the whole pre-CoC window (guided depth + PSF atlas + CoC
         // engine) must finish well under 5 s on the hot path, not stall for 10+ s before
@@ -1588,6 +1613,22 @@ struct Stage9BFix2Tests {
         #expect(!psfLines.isEmpty, "missing optical:psf log line")
         #expect(psfLines.allSatisfy { $0.contains("status=cached") || $0.contains("status=completed") })
         for token in ["optical:coc", "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"] {
+            let matching = renderLines.filter { $0.contains("\(token) ") }
+            #expect(!matching.isEmpty, "missing \(token) log line")
+            #expect(matching.allSatisfy { $0.contains("status=completed") }, "\(token) line lacks status=completed")
+        }
+        // Stage 9B-Fix-3C sub-stage fields: p70 + bins on luma-hist, tiles on coc:tiles,
+        // layers on coc:layers, and status=completed on every coc:* pass.
+        let lumaLine = try #require(renderLines.first(where: { $0.contains("coc:luma-hist ") }))
+        #expect(lumaLine.contains("p70="))
+        #expect(lumaLine.contains("bins=\(CoCAndTileEngine.histogramBins)"))
+        let tilesLine = try #require(renderLines.first(where: { $0.contains("coc:tiles ") }))
+        #expect(tilesLine.contains("tiles="))
+        let depthHistLine = try #require(renderLines.first(where: { $0.contains("coc:depth-hist ") }))
+        #expect(depthHistLine.contains("bins=\(OcclusionLayerMath.statsBins)"))
+        let layersLine = try #require(renderLines.first(where: { $0.contains("coc:layers ") }))
+        #expect(layersLine.contains("layers="))
+        for token in ["coc:luma-hist", "coc:map", "coc:tiles", "coc:depth-hist", "coc:layers"] {
             let matching = renderLines.filter { $0.contains("\(token) ") }
             #expect(!matching.isEmpty, "missing \(token) log line")
             #expect(matching.allSatisfy { $0.contains("status=completed") }, "\(token) line lacks status=completed")
@@ -1682,6 +1723,276 @@ struct Stage9BFix2Tests {
         state.setCaptureResolution(.mp12)
         #expect(!state.isUsingAuto48MPReadout)
         #expect(state.effectiveCaptureResolution == .mp12)
+    }
+
+    // MARK: - 9. Stage 9B-Fix-3C timeout delivery, degenerate inputs & coc:* sub-telemetry
+
+    @Test("awaitMetalCommandGate times out a stalled command-buffer wait and throws a typed timeout error")
+    func stalledMetalCommandGateTimesOut() async throws {
+        // 1) A gate whose Metal completion handler never fires must time out promptly even
+        //    though `start()` (the simulated `commandBuffer.commit()`) never completes it.
+        let stalled = MetalCommandBufferGate()
+        let clock = ContinuousClock()
+        let started = clock.now
+        let outcome = await awaitMetalCommandGate(stalled, timeoutSeconds: 0.08) {
+            // Simulates a commit that never delivers a completion handler (stalled GPU).
+        }
+        let elapsedMs = OpticalPipeline.milliseconds(from: started, to: clock.now)
+        guard case .timedOut = outcome else {
+            Issue.record("expected .timedOut from a stalled gate, got \(outcome)")
+            return
+        }
+        #expect(elapsedMs >= 50 && elapsedMs < 2000, "timeout fired after \(elapsedMs) ms")
+
+        // 2) The timed-out outcome maps to the typed MetalCommandBufferFailure whose text is
+        //    logged as `optical:error` (timeout value + live status included).
+        do {
+            _ = try resolveMetalCommandBufferOutcome(
+                .timedOut,
+                liveStatusLabel: "committed",
+                liveErrorDescription: nil,
+                timeoutSeconds: 20.0,
+                label: "coc"
+            )
+            Issue.record("timed-out outcome did not throw")
+        } catch let failure as MetalCommandBufferFailure {
+            #expect(failure.localizedDescription.contains("coc timed out after 20000ms"))
+            #expect(failure.localizedDescription.contains("status=committed"))
+        }
+
+        // 3) The first winning completion is never overwritten by the detached timer.
+        let completed = MetalCommandBufferGate()
+        let won = await awaitMetalCommandGate(completed, timeoutSeconds: 0.3) {
+            completed.resume(.finished(statusLabel: "completed", errorDescription: nil, gpuMilliseconds: 1.25))
+        }
+        let stats = try resolveMetalCommandBufferOutcome(
+            won,
+            liveStatusLabel: "completed",
+            liveErrorDescription: nil,
+            timeoutSeconds: 0.3,
+            label: "coc"
+        )
+        #expect(stats.statusLabel == "completed")
+        #expect(abs(stats.gpuMilliseconds - 1.25) < 1e-9)
+
+        // 4) A cancelled waiting task still receives the timeout: the detached timer does not
+        //    inherit task cancellation, so the 20 s bound is never skipped on preview cancels.
+        let cancelledGate = MetalCommandBufferGate()
+        let waiter = Task {
+            await awaitMetalCommandGate(cancelledGate, timeoutSeconds: 0.08) {}
+        }
+        waiter.cancel()
+        let cancelledOutcome = await waiter.value
+        guard case .timedOut = cancelledOutcome else {
+            Issue.record("cancelled waiter did not receive .timedOut")
+            return
+        }
+    }
+
+    @Test("Timeout still fires from an actor-isolated stalled caller (detached timer is not blocked on the caller actor)")
+    func stalledActorTimeoutDelivery() async {
+        // Mirrors CoCAndTileEngine.process: the shared helper is `nonisolated(nonsending)`
+        // (caller-isolated), so the timeout timer must not depend on the caller actor's executor.
+        let clock = ContinuousClock()
+        let started = clock.now
+        let outcome = await StalledCommandBufferActor().waitForStalledBuffer()
+        let elapsedMs = OpticalPipeline.milliseconds(from: started, to: clock.now)
+        guard case .timedOut = outcome else {
+            Issue.record("actor-isolated wait did not time out, got \(outcome)")
+            return
+        }
+        #expect(elapsedMs >= 50 && elapsedMs < 2000, "actor timeout fired after \(elapsedMs) ms")
+    }
+
+    @Test("CoCAndTileEngine survives flat, zero-variance and NaN/Inf depth & luma inputs with finite bounded output")
+    func coCEngineDegenerateInputsStayFiniteAndBounded() async throws {
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let engine = try CoCAndTileEngine()
+        let width = 96
+        let height = 64
+        let flatRGB = [Float](repeating: 0.03, count: width * height * 3)
+
+        // 1) Flat zero-variance depth (constant 4 m) + flat dark frame, auto focus.
+        let flatDepth = [Float](repeating: 4.0, count: width * height)
+        let flat = try await engine.process(
+            rgbLinear: flatRGB,
+            depthMeters: flatDepth,
+            width: width,
+            height: height,
+            request: CoCRequest(lens: lens, aperture: 1.7, tileSize: 16)
+        )
+        #expect(flat.guideScale.isFinite && flat.guideScale > 0)
+        #expect(flat.focusDistanceMeters.isFinite && abs(flat.focusDistanceMeters - 4.0) < 1e-4)
+        #expect(flat.maxCoCPx.isFinite && flat.maxCoCPx > 0)
+        let flatCoc = try #require(CoCAndTileEngine.readR32Float(from: flat.cocPxTexture))
+        let flatInverse = try #require(CoCAndTileEngine.readR32Float(from: flat.inverseDepthRefinedTexture))
+        #expect(flatCoc.count == width * height)
+        #expect(flatInverse.count == width * height)
+        #expect(flatCoc.allSatisfy { $0.isFinite && abs($0) <= Float(flat.maxCoCPx) + 1e-3 })
+        #expect(flatInverse.allSatisfy { $0.isFinite && $0 > 0 })
+        #expect(flat.dilatedTileBounds.allSatisfy { record in
+            record.bounds.x.isFinite && record.bounds.y.isFinite && record.bounds.z.isFinite && record.bounds.w.isFinite
+        })
+
+        // 2) NaN / +Inf / -Inf / 0 / negative / huge / tiny depth poison with a manual focus
+        //    plane: every output must still be finite and bounded (no NaN leak into CoC/bounds).
+        var poisonedDepth = flatDepth
+        let poisons: [Float] = [.nan, .infinity, -.infinity, 0, -2.0, 1e30, 1e-30]
+        for (index, poison) in poisons.enumerated() {
+            poisonedDepth[index * 7] = poison
+            poisonedDepth[width * height - 1 - index * 5] = poison
+        }
+        let poisoned = try await engine.process(
+            rgbLinear: flatRGB,
+            depthMeters: poisonedDepth,
+            width: width,
+            height: height,
+            request: CoCRequest(lens: lens, aperture: 1.7, manualFocusDistanceMeters: 1.0, tileSize: 16)
+        )
+        let poisonedCoc = try #require(CoCAndTileEngine.readR32Float(from: poisoned.cocPxTexture))
+        #expect(poisonedCoc.allSatisfy { $0.isFinite && abs($0) <= Float(poisoned.maxCoCPx) + 1e-3 })
+        #expect(poisoned.dilatedTileBounds.allSatisfy { record in
+            record.bounds.x.isFinite && record.bounds.y.isFinite && record.bounds.z.isFinite && record.bounds.w.isFinite
+        })
+
+        // 3) All-invalid depth with auto focus fails fast with the typed error (never hangs).
+        let invalidDepth = [Float](repeating: .nan, count: width * height)
+        do {
+            _ = try await engine.process(
+                rgbLinear: flatRGB,
+                depthMeters: invalidDepth,
+                width: width,
+                height: height,
+                request: CoCRequest(lens: lens, aperture: 1.7, tileSize: 16)
+            )
+            Issue.record("all-invalid depth did not throw")
+        } catch let error as CoCAndTileError {
+            #expect(error == .noValidDepthAtTap)
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+
+        // 4) A non-finite diagnostic CoC override is ignored instead of feeding NaN into uniforms.
+        let override = try await engine.process(
+            rgbLinear: flatRGB,
+            depthMeters: flatDepth,
+            width: width,
+            height: height,
+            request: CoCRequest(lens: lens, aperture: 1.7, maxCoCPx: .nan, tileSize: 16)
+        )
+        #expect(override.maxCoCPx.isFinite && override.maxCoCPx > 0)
+        let overrideCoc = try #require(CoCAndTileEngine.readR32Float(from: override.cocPxTexture))
+        #expect(overrideCoc.allSatisfy { $0.isFinite })
+    }
+
+    @Test("Degenerate histogram inputs keep guideScaleFromHistogram and stratifiedLayerCenters finite and bounded")
+    func degenerateHistogramMathStaysFiniteAndBounded() throws {
+        // P70 guide scale: empty / all-zero / non-finite percentile / non-finite maxValue / huge totals.
+        #expect(CoCAndTileEngine.guideScaleFromHistogram([], percentile: 0.70, maxValue: 16.0) == 1.0)
+        #expect(CoCAndTileEngine.guideScaleFromHistogram([0, 0, 0], percentile: 0.70, maxValue: 16.0) == 1.0)
+        #expect(CoCAndTileEngine.guideScaleFromHistogram([5, 1, 1], percentile: 0.70, maxValue: .nan) == 1.0)
+        #expect(CoCAndTileEngine.guideScaleFromHistogram([5, 1, 1], percentile: 0.70, maxValue: .infinity) == 1.0)
+        let flatScale = CoCAndTileEngine.guideScaleFromHistogram([10_000, 0, 0, 0], percentile: .nan, maxValue: 16.0)
+        #expect(flatScale.isFinite && flatScale > 0 && flatScale <= 16.0)
+        let saturated = [UInt32](repeating: UInt32.max, count: 2048)
+        let saturatedScale = CoCAndTileEngine.guideScaleFromHistogram(saturated, percentile: 0.70, maxValue: 16.0)
+        #expect(saturatedScale.isFinite && saturatedScale > 0 && saturatedScale <= 16.0)
+        let singleBinScale = CoCAndTileEngine.guideScaleFromHistogram([0, 0, 0, 7], percentile: 0.70, maxValue: 16.0)
+        #expect(singleBinScale.isFinite && singleBinScale > 1e-3 && singleBinScale <= 16.0)
+
+        // Stratified layer centers: empty / zero-mass / mismatched edges / single-bin mass /
+        // NaN + Inf edges / absurd count must all stay finite, positive, sorted and bounded.
+        let bins = 8
+        let edges = OcclusionLayerMath.geometricEdges(sMin: 1.0, sMax: 64.0, bins: bins)
+        #expect(OpticalPipeline.stratifiedLayerCenters(weightedHistogram: [], edges: edges, count: 3).isEmpty)
+        #expect(OpticalPipeline.stratifiedLayerCenters(weightedHistogram: [UInt32](repeating: 0, count: bins), edges: edges, count: 3).isEmpty)
+        #expect(OpticalPipeline.stratifiedLayerCenters(weightedHistogram: [1, 2, 3], edges: edges, count: 3).isEmpty)
+        #expect(OpticalPipeline.stratifiedLayerCenters(weightedHistogram: [1, 2, 3], edges: edges, count: 1).isEmpty)
+        let singleBin = OpticalPipeline.stratifiedLayerCenters(
+            weightedHistogram: [0, 0, 0, 100, 0, 0, 0, 0],
+            edges: edges,
+            count: 3
+        )
+        #expect(singleBin.count <= 1)
+        #expect(singleBin.allSatisfy { $0.isFinite && $0 > 0 })
+        let ramp = [UInt32](repeating: 1000, count: bins)
+        let rampCenters = OpticalPipeline.stratifiedLayerCenters(weightedHistogram: ramp, edges: edges, count: 3)
+        #expect(rampCenters.count >= 2 && rampCenters.count <= 3)
+        #expect(rampCenters == rampCenters.sorted())
+        #expect(rampCenters.allSatisfy { $0.isFinite && $0 >= 1.0 && $0 <= 64.0 })
+        let hugeCount = OpticalPipeline.stratifiedLayerCenters(weightedHistogram: ramp, edges: edges, count: 100_000)
+        #expect(hugeCount.count <= bins)
+        #expect(hugeCount.allSatisfy { $0.isFinite && $0 > 0 })
+        let poisonedEdges: [Double] = [.nan, .infinity, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, Double.nan]
+        let poisoned = OpticalPipeline.stratifiedLayerCenters(weightedHistogram: ramp, edges: poisonedEdges, count: 3)
+        #expect(poisoned.count <= 3)
+        #expect(poisoned.allSatisfy { $0.isFinite && $0 > 0 })
+    }
+
+    @Test("coc:* sub-stage breadcrumbs stay silent for interactivePreview renders")
+    func cocSubTelemetryScope() async throws {
+        let metal = try Self.makeMetal()
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let pipeline = try OpticalPipeline()
+        let width = 112
+        let height = 80
+        let input = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let bits = Self.makeHalfFloatBand(width: width, height: height) { _, _ in (0.3, 0.28, 0.26) }
+        bits.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                input.replace(
+                    region: MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0), size: MTLSize(width: width, height: height, depth: 1)),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * 4 * MemoryLayout<UInt16>.stride
+                )
+            }
+        }
+        let depth = MetricDepthMap(
+            width: 56,
+            height: 40,
+            inverseDepth: [Float](repeating: 0.25, count: 56 * 40),
+            focalLengthPx: 80,
+            source: .heuristicFallback
+        )
+        _ = try await pipeline.render(
+            request: OpticalRenderRequest(
+                linearTexture: input,
+                lens: lens,
+                aperture: 1.7,
+                manualFocusDistanceMeters: 1.0,
+                qualityTier: .interactivePreview,
+                applyGlare: false,
+                applyDistortion: false,
+                produceDisplayOutput: false,
+                depthMap: depth,
+                guidedDepthUpsampleStrength: 0.0,
+                captureRefinedDepth: false,
+                unloadDepthModelAfterGuided: false
+            )
+        )
+        let previewLines = AppSessionLogger.shared.logText(scope: .current)
+            .split(separator: "\n")
+            .map(String.init)
+            .filter { $0.contains("dims=112x80") }
+        #expect(!previewLines.isEmpty)
+        #expect(
+            !previewLines.contains(where: { $0.contains("coc:") }),
+            "interactivePreview renders must not emit coc:* sub-stage breadcrumbs"
+        )
+    }
+}
+
+/// Actor-isolated stalled command-buffer waiter (Stage 9B-Fix-3C timeout-delivery regression).
+private actor StalledCommandBufferActor {
+    func waitForStalledBuffer() async -> MetalCommandBufferGate.Outcome {
+        let gate = MetalCommandBufferGate()
+        return await awaitMetalCommandGate(gate, timeoutSeconds: 0.08) {}
     }
 }
 
