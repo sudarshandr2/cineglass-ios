@@ -73,6 +73,11 @@ final class DarkroomState {
     private(set) var sourcePreviewImage: UIImage?
     /// Latest rendered preview (Optical 23 + Film V2 at the interactive tier).
     private(set) var renderedImage: UIImage?
+    /// Stage 9C: upright pre-framed quick preview shown while an in-flight background capture
+    /// job finishes its first render (opened immediately after the shutter).
+    private(set) var pendingCapturePreviewImage: UIImage?
+    /// `true` while the pending preview is waiting for its completed session to be persisted.
+    private(set) var isAwaitingCaptureSession = false
     private(set) var imageAspectRatio: CGFloat = 3.0 / 2.0
     private(set) var depthMap: MetricDepthMap?
     private(set) var depthSourceLabel = "Preparing…"
@@ -150,6 +155,7 @@ final class DarkroomState {
     // MARK: - Internal state
 
     @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSessionPollTask: Task<Void, Never>?
     @ObservationIgnored private var exportPhaseTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var depthRuntimeTask: Task<Void, Never>?
@@ -219,14 +225,14 @@ final class DarkroomState {
             ?? filmStocks.first { $0.id == selectedFilmStockId }
     }
 
-    var hasActiveSession: Bool { activeSessionId != nil }
+    var hasActiveSession: Bool { activeSessionId != nil || pendingCapturePreviewImage != nil }
 
     var apertureRange: ClosedRange<Double> {
         CameraControlState.apertureRange(for: selectedLens)
     }
 
     var canExport: Bool {
-        hasActiveSession && !isExporting && !isOpeningSession && coordinator != nil
+        activeSessionId != nil && !isExporting && !isOpeningSession && coordinator != nil
     }
 
     var displayedRenderedImage: UIImage? { renderedImage ?? sourcePreviewImage }
@@ -275,7 +281,12 @@ final class DarkroomState {
 
     /// Loads the library + recipes, starts the model installer observer, and opens
     /// `initialSessionId` when provided (e.g. the capture that was just saved).
-    func start(initialSessionId: UUID? = nil) async {
+    func start(
+        initialSessionId: UUID? = nil,
+        initialPreviewJPEGData: Data? = nil,
+        pendingCaptureSequence: Int? = nil,
+        resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
+    ) async {
         if !hasStarted {
             hasStarted = true
             await modelInstaller.start()
@@ -292,7 +303,77 @@ final class DarkroomState {
             await refreshLibrary()
         }
         if let initialSessionId, sessions.contains(where: { $0.id == initialSessionId }) {
+            pendingSessionPollTask?.cancel()
+            pendingSessionPollTask = nil
+            pendingCapturePreviewImage = nil
+            isAwaitingCaptureSession = false
             await openSession(id: initialSessionId)
+            return
+        }
+        // Stage 9C: tapped immediately after the shutter while the capture job is still
+        // rendering — show the already upright, pre-framed quick preview (same FramingGeometry
+        // as the viewfinder / capture) instead of flashing a library empty state, then hand off
+        // to that EXACT capture's completed session via its synchronous sequence token.
+        if let initialPreviewJPEGData, let image = UIImage(data: initialPreviewJPEGData) {
+            pendingCapturePreviewImage = image
+            isAwaitingCaptureSession = true
+            sourcePreviewImage = image
+            renderedImage = image
+            if image.size.height > 0 {
+                imageAspectRatio = image.size.width / image.size.height
+            }
+            beginPendingCaptureSessionHandoff(
+                sequence: pendingCaptureSequence,
+                resolve: resolvePendingSession
+            )
+        }
+    }
+
+    private func beginPendingCaptureSessionHandoff(
+        sequence: Int?,
+        resolve: (@MainActor (Int) async -> UUID?)?
+    ) {
+        pendingSessionPollTask?.cancel()
+        pendingSessionPollTask = Task { [weak self] in
+            let resolvedSessionId: UUID?
+            if let sequence, let resolve {
+                resolvedSessionId = await resolve(sequence)
+            } else {
+                // No capture token (e.g. direct launch without AppState): never hang on the
+                // pending preview — give the caller a short grace period, then clear it.
+                try? await Task.sleep(for: .milliseconds(750))
+                resolvedSessionId = nil
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSessionPollTask = nil
+            if let resolvedSessionId {
+                await self.openSession(id: resolvedSessionId)
+                if self.activeSessionId != resolvedSessionId {
+                    self.clearPendingCapturePreview()
+                }
+            } else {
+                if self.errorMessage == nil {
+                    self.errorMessage = "Capture render did not finish — check the viewfinder for details, then reopen Darkroom."
+                }
+                self.clearPendingCapturePreview()
+            }
+        }
+    }
+
+    /// Cancels the handoff wait when the Darkroom cover is dismissed (e.g. top-bar Close).
+    func cancelPendingHandoff() {
+        pendingSessionPollTask?.cancel()
+        pendingSessionPollTask = nil
+    }
+
+    /// Clears the transient quick-preview state on failure / timeout so the Darkroom never stays
+    /// stuck on "Rendering preview." — falls back to the library (with any error banner).
+    private func clearPendingCapturePreview() {
+        pendingCapturePreviewImage = nil
+        isAwaitingCaptureSession = false
+        if activeSessionId == nil {
+            renderedImage = nil
+            sourcePreviewImage = nil
         }
     }
 
@@ -344,6 +425,8 @@ final class DarkroomState {
     /// Leaves the open session and returns to the session browser.
     func closeSession() {
         previewTask?.cancel()
+        pendingSessionPollTask?.cancel()
+        pendingSessionPollTask = nil
         previewGeneration += 1
         openGeneration += 1
         activeSessionId = nil
@@ -354,6 +437,8 @@ final class DarkroomState {
         previewSource = nil
         sourcePreviewImage = nil
         renderedImage = nil
+        pendingCapturePreviewImage = nil
+        isAwaitingCaptureSession = false
         depthMap = nil
         depthSourceLabel = "Preparing…"
         recordedDepthTelemetry = nil
@@ -379,6 +464,10 @@ final class DarkroomState {
 
     private func applyLoadedSession(_ loaded: LoadedDarkroomSession) {
         let record = loaded.record
+        pendingSessionPollTask?.cancel()
+        pendingSessionPollTask = nil
+        pendingCapturePreviewImage = nil
+        isAwaitingCaptureSession = false
         activeSessionId = record.id
         activeRecord = record
         activeSourceData = loaded.sourceData
@@ -414,16 +503,33 @@ final class DarkroomState {
         renderedImage = loaded.previewJPEGData.flatMap { UIImage(data: $0) }
         previewRenderMilliseconds = nil
         previewSource = nil
-        if record.pixelWidth > 0, record.pixelHeight > 0 {
-            imageAspectRatio = CGFloat(record.pixelWidth) / CGFloat(record.pixelHeight)
-        } else if let size = renderedImage?.size, size.height > 0 {
+        // Stage 9C: the persisted session preview is already upright and pre-cropped to the
+        // exact FramingGeometry output, so its own aspect drives the first Darkroom frame (no
+        // uncropped / landscape frame flash before the interactive render lands).
+        if let size = renderedImage?.size, size.height > 0 {
             imageAspectRatio = size.width / size.height
+        } else if record.pixelWidth > 0, record.pixelHeight > 0 {
+            imageAspectRatio = CGFloat(record.pixelWidth) / CGFloat(record.pixelHeight)
         }
         lastPersistedSignature = nil
         lastPersistedSessionId = record.id
     }
 
     private func loadDisplayImages(for loaded: LoadedDarkroomSession, generation: Int) async {
+        // Stage 9C: the persisted session preview is already upright and pre-cropped to the
+        // exact FramingGeometry shared by the viewfinder / capture pipeline. Prefer it for the
+        // opening canvas so Darkroom never flashes a sideways or uncropped frame.
+        if let preview = loaded.previewJPEGData, let image = UIImage(data: preview) {
+            guard generation == openGeneration else { return }
+            sourcePreviewImage = image
+            if renderedImage == nil {
+                renderedImage = image
+            }
+            if image.size.height > 0 {
+                imageAspectRatio = image.size.width / image.size.height
+            }
+            return
+        }
         let beforeData = loaded.companionData ?? loaded.sourceData
         if let beforeData {
             if let jpeg = await ThumbnailDecoder.shared.makeThumbnailJPEGData(
@@ -432,13 +538,7 @@ final class DarkroomState {
             ) {
                 guard generation == openGeneration else { return }
                 sourcePreviewImage = UIImage(data: jpeg)
-            } else if let preview = loaded.previewJPEGData {
-                guard generation == openGeneration else { return }
-                sourcePreviewImage = UIImage(data: preview)
             }
-        } else if let preview = loaded.previewJPEGData {
-            guard generation == openGeneration else { return }
-            sourcePreviewImage = UIImage(data: preview)
         }
         if renderedImage == nil {
             renderedImage = sourcePreviewImage

@@ -10,9 +10,9 @@ import UniformTypeIdentifiers
 /// 2. RAW + rendered `.alternatePhoto` pairing is gated on strictly matching dimensions and the
 ///    save strategy automatically falls back to an unpaired primary `.photo` plus the RAW DNG as
 ///    its own `.photo` asset (so a rendered photo is never lost to `PHPhotosError` 3300).
-/// 3. Auto-48MP readout for a cropped Main-sensor lens survives capture/resume reconciliation and
-///    explicit user resolution overrides remain untouched.
-@Suite("Stage 9B-Fix-2E PhotoKit save validation, unpaired fallback strategy & Auto-48MP resume preservation")
+/// 3. Strict 12MP default for a cropped Main-sensor lens survives capture/resume reconciliation
+///    and explicit 24/48MP selections persist across resume.
+@Suite("Stage 9B-Fix-2E PhotoKit save validation, unpaired fallback strategy & strict 12MP default resume preservation")
 struct Stage9BFix2ETests {
     private static let jpegMagic = Data([
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01
@@ -224,44 +224,47 @@ struct Stage9BFix2ETests {
         #expect(detail.contains("CineGlassTestUnderlying"))
     }
 
-    @Test("Auto-48MP readout for a cropped Main-sensor lens survives capture/resume reconciliation and respects explicit overrides")
+    @Test("Strict 12MP default survives resume reconciliation on the cropped Q 28 Main lens; explicit 24/48MP selections persist")
     @MainActor
-    func auto48PreservedAcrossResume() async throws {
+    func strict12MPDefaultAcrossResume() async throws {
         let state = AppState()
 
-        // Reference Main 24mm lens + Q 28 (28mm → 1.167× crop): requested stays 12MP while the
-        // effective capture resolution auto-selects the 48MP readout.
+        // Reference Main 24mm lens + Q 28 (28mm → 1.167× crop): strict 12MP default, no implicit
+        // 48MP upgrade.
         #expect(state.captureMode == .nativeFilm)
         #expect(state.selectedResolution == .mp12)
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.effectiveCaptureResolution == .mp12)
+        #expect(state.availableResolutionsForCaptureMode.contains(.mp48))
 
-        // Foreground resume reconciliation (called from `resumeCameraAfterBackground`) must not
-        // clear auto48 or overwrite the stored 12MP request with 48MP.
+        // Foreground resume reconciliation keeps the strict 12MP default (never auto-bumps).
         for _ in 0..<3 {
             await state.reapplyCaptureModeResolution()
             #expect(state.selectedResolution == .mp12)
-            #expect(state.effectiveCaptureResolution == .mp48)
-            #expect(state.isUsingAuto48MPReadout)
+            #expect(state.effectiveCaptureResolution == .mp12)
         }
 
-        // Explicit user 12MP override is preserved (auto48 stays off, effective stays 12MP).
+        // Explicit 24MP selection persists across resume reconciliation.
+        state.setCaptureResolution(.mp24)
+        #expect(state.selectedResolution == .mp24)
+        #expect(state.effectiveCaptureResolution == .mp24)
+        await state.reapplyCaptureModeResolution()
+        #expect(state.selectedResolution == .mp24)
+        #expect(state.effectiveCaptureResolution == .mp24)
+
+        // Explicit 48MP selection persists across resume reconciliation.
+        state.setCaptureResolution(.mp48)
+        #expect(state.selectedResolution == .mp48)
+        #expect(state.effectiveCaptureResolution == .mp48)
+        await state.reapplyCaptureModeResolution()
+        #expect(state.selectedResolution == .mp48)
+        #expect(state.effectiveCaptureResolution == .mp48)
+
+        // Returning to 12MP is respected.
         state.setCaptureResolution(.mp12)
-        #expect(!state.isUsingAuto48MPReadout)
+        #expect(state.selectedResolution == .mp12)
         #expect(state.effectiveCaptureResolution == .mp12)
         await state.reapplyCaptureModeResolution()
         #expect(state.selectedResolution == .mp12)
         #expect(state.effectiveCaptureResolution == .mp12)
-        #expect(!state.isUsingAuto48MPReadout)
-
-        // Explicit 48MP override remains 48MP and is never reclassified as an automatic readout.
-        state.setCaptureResolution(.mp48)
-        #expect(state.selectedResolution == .mp48)
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(!state.isUsingAuto48MPReadout)
-        await state.reapplyCaptureModeResolution()
-        #expect(state.selectedResolution == .mp48)
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(!state.isUsingAuto48MPReadout)
     }
 }

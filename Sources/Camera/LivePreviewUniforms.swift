@@ -86,19 +86,14 @@ struct LivePreviewUniforms: Sendable, Equatable {
         sensorHeight: Int
     ) -> CGPoint? {
         let sensor = normalizedSensorSize(sourceWidth: sensorWidth, sourceHeight: sensorHeight)
-        let sensorAspect = Double(sensor.width) / Double(sensor.height)
         let steps = ((configuration.rotationSteps % 4) + 4) % 4
-        let crop = AspectCropper.normalizedDisplayCrop(
-            workingLandscapeAspectRatio: configuration.workingAspectRatio,
-            rotationSteps: steps,
-            sensorLandscapeAspectRatio: sensorAspect,
-            cropZoomFactor: configuration.cropZoomFactor
+        let geometry = framingGeometry(
+            configuration: configuration,
+            sourceWidth: sensor.width,
+            sourceHeight: sensor.height
         )
-        let workingAspect = workingDisplayAspectRatio(
-            rotationSteps: steps,
-            sensorLandscapeAspectRatio: sensorAspect,
-            crop: crop
-        )
+        let crop = geometry.normalizedCropRect
+        let workingAspect = geometry.displayAspectRatio
         let fit = aspectFitNormalizedRect(
             workingDisplayAspect: workingAspect,
             drawableWidth: drawableWidth,
@@ -114,9 +109,25 @@ struct LivePreviewUniforms: Sendable, Equatable {
         )
     }
 
+    /// Canonical `FramingGeometry` for a live configuration + sensor/frame pixel size. The live
+    /// viewfinder, capture crop and Darkroom preview all derive their normalized rect from this.
+    static func framingGeometry(
+        configuration: LivePreviewConfiguration,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ) -> FramingGeometry {
+        let sensor = normalizedSensorSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+        return FramingGeometry(
+            sensorSize: FramingGeometry.PixelSize(width: sensor.width, height: sensor.height),
+            deviceOrientation: FramingGeometry.orientation(forRotationSteps: configuration.rotationSteps),
+            lensCropZoom: configuration.cropZoomFactor,
+            aspectRatio: configuration.workingAspectRatio
+        )
+    }
+
     /// Builds the ABI block for one drawable + live frame size. The working-aspect center crop is
-    /// derived from the actual rotated sensor dimensions (`sourceWidth × sourceHeight`), so a 4:3
-    /// sensor framed at 3:2 / 16:9 / 1:1 crops exactly like the exported HEIF/JPEG.
+    /// derived from the canonical `FramingGeometry` (same source of truth as capture / Darkroom),
+    /// so a 4:3 sensor framed at 3:2 / 16:9 / 1:1 crops exactly like the exported HEIF/JPEG.
     static func make(
         configuration: LivePreviewConfiguration,
         drawableWidth: Int,
@@ -126,12 +137,12 @@ struct LivePreviewUniforms: Sendable, Equatable {
         fullRange: Bool = true
     ) -> LivePreviewUniforms {
         let sensor = normalizedSensorSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
-        let crop = AspectCropper.normalizedDisplayCrop(
-            workingLandscapeAspectRatio: configuration.workingAspectRatio,
-            rotationSteps: configuration.rotationSteps,
-            sensorLandscapeAspectRatio: Double(sensor.width) / Double(sensor.height),
-            cropZoomFactor: configuration.cropZoomFactor
+        let geometry = framingGeometry(
+            configuration: configuration,
+            sourceWidth: sensor.width,
+            sourceHeight: sensor.height
         )
+        let crop = geometry.normalizedCropRect
         let flags: UInt32 = (fullRange ? 1 : 0) | (configuration.usesFilmLUT ? 2 : 0)
         let grainBits = configuration.grainStrength.bitPattern
         return LivePreviewUniforms(

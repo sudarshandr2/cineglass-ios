@@ -24,6 +24,13 @@ import UIKit
 struct CameraRootView: View {
     @State private var appState = AppState()
     @State private var installer = ModelInstallerModel.shared
+    @State private var permissionGate = CameraPermissionGate()
+    @State private var hasStartedCamera = false
+    @State private var darkroomLaunch = AppState.DarkroomLaunch(
+        sessionId: nil,
+        previewJPEGData: nil,
+        pendingCaptureSequence: nil
+    )
     @State private var isDarkroomPresented = false
     @State private var isFilmStudioPresented = false
     @State private var showsModelInstaller = false
@@ -32,6 +39,79 @@ struct CameraRootView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        Group {
+            if permissionGate.isReady {
+                viewfinderRoot
+            } else {
+                PermissionGateView(
+                    gate: permissionGate,
+                    onRetry: {
+                        Task {
+                            await permissionGate.refreshAfterSettings()
+                            if permissionGate.isReady {
+                                await startCameraIfNeeded()
+                            }
+                        }
+                    }
+                )
+            }
+        }
+        .background(ThemeTokens.obsidian.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .task {
+            // Stage 9C: Camera first, then Photos Read/Write, before the live viewfinder starts.
+            await permissionGate.prepareOnLaunch()
+            if permissionGate.isReady {
+                await startCameraIfNeeded()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            HapticsEngine.shared.handleScenePhase(isActive: newPhase == .active)
+            if newPhase == .background {
+                appState.enterBackground()
+            } else if newPhase == .active {
+                Task {
+                    if !permissionGate.isReady {
+                        await permissionGate.refreshAfterSettings()
+                    }
+                    if permissionGate.isReady {
+                        await startCameraIfNeeded()
+                    }
+                    appState.enterForeground()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            appState.handleMemoryWarning()
+        }
+        .fullScreenCover(isPresented: $isDarkroomPresented) {
+            DarkroomEditorView(
+                initialSessionId: darkroomLaunch.sessionId,
+                initialPreviewJPEGData: darkroomLaunch.previewJPEGData,
+                pendingCaptureSequence: darkroomLaunch.pendingCaptureSequence,
+                resolvePendingSession: { sequence in
+                    await appState.waitForCaptureSession(sequence: sequence)
+                }
+            )
+        }
+        .fullScreenCover(isPresented: $isFilmStudioPresented) {
+            FilmStudioSheet(appState: appState)
+        }
+        .sheet(isPresented: $showsModelInstaller) {
+            ModelDownloadSheet(installer: installer)
+        }
+    }
+
+    /// Starts the camera once the upfront permission gate has resolved.
+    private func startCameraIfNeeded() async {
+        guard !hasStartedCamera else { return }
+        hasStartedCamera = true
+        await appState.start()
+        HapticsEngine.shared.prepare()
+        await installer.start()
+    }
+
+    private var viewfinderRoot: some View {
         GeometryReader { proxy in
             let insets = Self.resolvedSafeInsets(proxy: proxy, fallback: fallbackSafeInsets)
             let layout = ViewfinderLayoutMetrics(
@@ -61,6 +141,7 @@ struct CameraRootView: View {
                     },
                     onOpenDarkroom: {
                         appState.dismissFilmStrip()
+                        darkroomLaunch = appState.makeDarkroomLaunch()
                         isDarkroomPresented = true
                     },
                     onOpenFilmStudio: {
@@ -87,33 +168,6 @@ struct CameraRootView: View {
         // Full-screen geometry: the Matte Obsidian canvas + layout metrics both receive the
         // physical screen size and apply the window safe-area insets exactly once.
         .ignoresSafeArea()
-        .background(ThemeTokens.obsidian.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .task {
-            await appState.start()
-            HapticsEngine.shared.prepare()
-            await installer.start()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            HapticsEngine.shared.handleScenePhase(isActive: newPhase == .active)
-            if newPhase == .background {
-                appState.enterBackground()
-            } else if newPhase == .active {
-                appState.enterForeground()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            appState.handleMemoryWarning()
-        }
-        .fullScreenCover(isPresented: $isDarkroomPresented) {
-            DarkroomEditorView(initialSessionId: appState.lastCaptureSessionId)
-        }
-        .fullScreenCover(isPresented: $isFilmStudioPresented) {
-            FilmStudioSheet(appState: appState)
-        }
-        .sheet(isPresented: $showsModelInstaller) {
-            ModelDownloadSheet(installer: installer)
-        }
     }
 
     // MARK: - Viewfinder canvas
@@ -258,6 +312,10 @@ struct CameraRootView: View {
                     },
                     onRotationAngleResolved: { angle in
                         appState.previewResolvedRotationAngle(angle)
+                    },
+                    previewSessionGeneration: appState.previewSessionGeneration,
+                    onFirstFramePresented: {
+                        appState.notifyFirstViewfinderFramePresented()
                     }
                 )
                 .frame(width: size.width, height: size.height)

@@ -19,6 +19,11 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
     let onTapToFocusAtPoint: @MainActor (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void
     let onPinchFocalLength: @MainActor (Double) -> Void
     var onRotationAngleResolved: (@MainActor (CGFloat) -> Void)? = nil
+    /// Increments on every successful camera session start / foreground resume so the renderer
+    /// re-arms its first-drawable-presented deferred-start callback.
+    var previewSessionGeneration: Int = 0
+    /// Fires once per session start after the first Metal drawable presents.
+    var onFirstFramePresented: (@MainActor () -> Void)? = nil
 
     /// `true` when Metal is available (every iPhone; also the iOS Simulator host GPU).
     static var isSupported: Bool {
@@ -81,6 +86,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         private var didReportRotation = false
         private var lutKey: LiveFilmLUTKey?
         private var lutTask: Task<Void, Never>?
+        private var lastPresentedGeneration: Int = -1
 
         init(parent: LiveMetalViewfinderView) {
             self.parent = parent
@@ -92,6 +98,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 renderer = try? LivePreviewRenderer()
             }
             renderer?.update(configuration: parent.configuration)
+            syncPresentedCallback()
             refreshFilmLUT(for: parent.configuration)
             view.delegate = self
             frameTask?.cancel()
@@ -109,11 +116,25 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             self.parent = parent
             self.view = view
             renderer?.update(configuration: parent.configuration)
+            syncPresentedCallback()
             refreshFilmLUT(for: parent.configuration)
             if view.delegate == nil {
                 view.delegate = self
             }
             resolveRotationIfNeeded(for: view)
+        }
+
+        /// Wires the renderer's first-drawable-presented callback and re-arms it whenever a new
+        /// camera session start / foreground resume bumps `previewSessionGeneration`.
+        private func syncPresentedCallback() {
+            guard let renderer else { return }
+            renderer.onFirstFramePresented = { [weak self] in
+                self?.parent.onFirstFramePresented?()
+            }
+            if parent.previewSessionGeneration != lastPresentedGeneration {
+                lastPresentedGeneration = parent.previewSessionGeneration
+                renderer.resetPresentedGate()
+            }
         }
 
         func stop() {

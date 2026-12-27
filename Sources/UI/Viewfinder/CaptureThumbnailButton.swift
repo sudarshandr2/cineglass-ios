@@ -10,10 +10,16 @@ struct CaptureThumbnailButton: View {
     /// multi-megabyte HEIF `Data` on unrelated view updates.
     let thumbnailToken: Date?
     let summaryText: String?
+    /// Stage 9C background capture queue: unfinished capture jobs (0 = idle) shown as a subtle
+    /// pending-count badge on the thumbnail.
+    var pendingCount: Int = 0
+    /// Current background job progress in `0...1` drawn as a thin Tungsten Amber ring.
+    var progress: Double = 0
     var diameter: CGFloat = ThemeTokens.Layout.glassButton
     let action: () -> Void
 
     @State private var thumbnailImage: UIImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var cornerRadius: CGFloat { ThemeTokens.Radius.thumbnail }
 
@@ -36,6 +42,32 @@ struct CaptureThumbnailButton: View {
                 }
             }
             .frame(width: diameter, height: diameter)
+            .overlay {
+                if pendingCount > 0 {
+                    // Subtle progress ring + count badge (Stage 9C background capture queue).
+                    Circle()
+                        .trim(from: 0, to: max(0.04, min(progress, 1)))
+                        .stroke(ThemeTokens.tungstenAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(-2)
+                        .animation(reduceMotion ? nil : Animation.easeOut(duration: 0.2), value: progress)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    Text("\(pendingCount)")
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                        .foregroundStyle(ThemeTokens.obsidian)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(ThemeTokens.tungstenAmber, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(ThemeTokens.obsidian.opacity(0.65), lineWidth: 1)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .offset(x: 4, y: -4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .cineGlassSurface(outline: .rounded(cornerRadius: cornerRadius), tone: .control)
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
@@ -48,7 +80,14 @@ struct CaptureThumbnailButton: View {
                 ? "Open Darkroom, no captures yet"
                 : "Last capture, open Darkroom editor"
         )
-        .accessibilityValue(summaryText ?? "")
+        .accessibilityValue(accessibilityValueText)
+    }
+
+    private var accessibilityValueText: String {
+        let base = summaryText ?? ""
+        guard pendingCount > 0 else { return base }
+        let percent = Int((max(0, min(progress, 1)) * 100).rounded())
+        return base.isEmpty ? "\(pendingCount) rendering · \(percent)%" : "\(base) · \(pendingCount) rendering · \(percent)%"
     }
 
     private func loadThumbnail() async {

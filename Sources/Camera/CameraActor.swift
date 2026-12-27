@@ -2,31 +2,33 @@ import AVFoundation
 import CoreGraphics
 import CoreMedia
 import Foundation
+import QuartzCore
 
 /// Dedicated non-`MainActor` serial actor that exclusively owns the AVFoundation capture stack.
 ///
-/// Stage 9A.2 — **Baseline-first startup on physical iPhones (iPhone 17 Pro Max / iOS 27)**:
+/// Stage 9C fast-launch camera core on physical iPhones:
 /// * **Explicit authorization first.** `AVCaptureDevice.authorizationStatus(for: .video)` /
-///   `requestAccess(for: .video)` is resolved BEFORE any `AVCaptureSession` mutation.
-/// * **Clean baseline, then verified start.** The default Main Wide camera
-///   (`.builtInWideAngleCamera`) + `AVCapturePhotoOutput` are attached on the safe `.photo`
-///   preset inside one `beginConfiguration()` / `defer commitConfiguration()` pair;
-///   `startRunning()` is verified with `session.isRunning == true` and published immediately so
-///   `"PREPARING OPTICS"` clears within a few hundred milliseconds.
-/// * **Rollback-safe upgrades after start.** `applyStartupUpgrades()` later switches to the
-///   highest-quality 48MP-class format inside `.inputPriority`, enables Apple ProRAW +
-///   exact-member `maxPhotoDimensions`, native depth delivery, and attaches the ~6 fps
-///   histogram video-data tap on the already-running session; any rejected combination rolls
-///   back to the running baseline without tearing down the live preview.
+///   `requestAccess(for: .video)` is resolved (and the app gates on Camera → Photos upfront)
+///   BEFORE any `AVCaptureSession` mutation.
+/// * **ONE off-main configuration pass.** `configureBaselineSession` attaches the default Main
+///   Wide camera, applies the best 4:3 photo format, `AVCapturePhotoOutput` + exact-member
+///   `maxPhotoDimensions`, responsive capture (when supported), depth delivery (when supported),
+///   the non-deferred `AVCaptureVideoDataOutput` live preview output and iOS 26 manual deferred
+///   photo start inside a single `beginConfiguration()` / `commitConfiguration()` pair before
+///   `startRunning()`. `applyStartupUpgrades()` is post-start bookkeeping only.
+/// * **Deferred start after first presented Metal frame.** `notifyFirstPreviewFrame()` logs
+///   `camera:first-frame` and calls `runDeferredStartWhenNeeded()` off-main; the delegate logs
+///   `camera:deferred-start-done` and pre-warms capture settings. A 650 ms fallback and early
+///   shutter taps (with a ≤400 ms wait) guarantee captures never hang on the deferred output.
 /// * **Dedicated camera session queue.** Every blocking `AVCaptureSession` mutation
 ///   (`beginConfiguration()`, `commitConfiguration()`, `startRunning()`, `stopRunning()`) runs on
 ///   `CameraSessionQueue` (`com.cineglass.camera.session`) bridged through checked continuations,
 ///   so Swift's cooperative pool and the MainActor are never starved while the camera starts or
 ///   stops.
 /// * **Automatic safe fallback.** If `startRunning()` still fails, the actor rolls back inside a
-///   guaranteed `beginConfiguration()` / `defer commitConfiguration()` pair to `sessionPreset =
-///   .photo` + the default Main Wide camera, detaches the video-data tap, disables ProRAW/depth,
-///   and retries once.
+///   guaranteed `beginConfiguration()` / `commitConfiguration()` pair to `sessionPreset =
+///   .photo` + the default Main Wide camera, detaches the video-data tap, disables deferred
+///   start/ProRAW/depth, and retries once.
 /// * **Guarded lifecycle.** `isStarting` rejects duplicate concurrent startups; background and
 ///   foreground stop/restart reuse the already-configured session.
 actor CameraActor {
@@ -68,25 +70,38 @@ actor CameraActor {
     private(set) var captureMode: CaptureProcessingMode = .nativeFilm
     private(set) var captureResolution: CaptureProcessingMode.Resolution?
 
+    // MARK: Stage 9C fast startup (deferred photo output start + responsive capture)
+
+    /// Cold-start stopwatch (set when `prepareAndStart()` begins) used by the
+    /// `camera:first-frame` / `camera:deferred-start-done` milestone logs.
+    private var startupBeganAt: CFTimeInterval = 0
+    private var didLogFirstPreviewFrame = false
+    /// `true` when the active session was configured with manual deferred start (iOS 26+):
+    /// the video-data preview output is kept non-deferred and the photo output starts only after
+    /// the first Metal viewfinder drawable presents (or a short fallback / early shutter tap).
+    private var deferredStartEnabled = false
+    private var deferredStartArmed = false
+    private var didTriggerDeferredStart = false
+    private var deferredStartCompleted = false
+    private var deferredStartFallbackTask: Task<Void, Never>?
+    private let deferredStartObserver = DeferredStartObserver()
+
     init() {
         let session = AVCaptureSession()
         self.sessionBox = QueueConfinedBox(session)
         self.preview = PreviewSessionBox(session: session)
+        deferredStartObserver.setDidRun { [weak self] in
+            Task { await self?.handleDeferredStartDidRun() }
+        }
     }
 
     // MARK: - Lifecycle
 
-    /// Requests camera authorization, attaches the default Main Wide camera
-    /// (`.builtInWideAngleCamera`) + `AVCapturePhotoOutput` on a clean `.photo` baseline session,
-    /// calls `startRunning()`, verifies `session.isRunning == true`, and returns immediately so
-    /// the viewfinder leaves `"PREPARING OPTICS"` within a few hundred milliseconds.
-    ///
-    /// Stage 9A.2: aggressive upgrades (48MP-class format, ProRAW / `maxPhotoDimensions`, native
-    /// depth delivery, and the low-resolution live-histogram video-data tap) are applied
-    /// afterwards by `applyStartupUpgrades()` on the already-running session, each inside its
-    /// own `beginConfiguration()` / `defer commitConfiguration()` block with rollback, so a
-    /// rejected format or a persisted `APPLE MAX` + `48MP` preference can never stall startup
-    /// or tear down the live preview.
+    /// Requests camera authorization, performs the single off-main launch configuration pass
+    /// (input, best 4:3 format, photo output, max dimensions, responsive capture, non-deferred
+    /// video-data preview output, iOS 26 deferred photo start), calls `startRunning()`, verifies
+    /// `session.isRunning == true`, and returns immediately so the viewfinder leaves
+    /// `"PREPARING OPTICS"` within a few hundred milliseconds.
     func prepareAndStart() async throws {
         if isRunning { return }
         guard !isStarting else {
@@ -94,6 +109,13 @@ actor CameraActor {
         }
         isStarting = true
         defer { isStarting = false }
+        startupBeganAt = CACurrentMediaTime()
+        didLogFirstPreviewFrame = false
+        if !deferredStartCompleted {
+            didTriggerDeferredStart = false
+        }
+        deferredStartFallbackTask?.cancel()
+        deferredStartFallbackTask = nil
 
         // Hardware presence is checked before authorization so the Simulator fails fast with
         // `.cameraUnavailable` instead of prompting for camera permission it cannot use.
@@ -117,68 +139,144 @@ actor CameraActor {
         } catch {
             // One clean recovery pass: re-attach the safe `.photo` + Main Wide baseline and retry.
             try await recoverAfterFailedStart(discovered: discovered)
+            armDeferredStartFallbackIfNeeded()
             return
         }
         isRunning = true
+        armDeferredStartFallbackIfNeeded()
     }
 
-    /// Applies the aggressive post-start upgrades on the already-running baseline session:
-    /// highest-quality (48MP-class) photo format inside `.inputPriority`, Apple ProRAW +
-    /// exact-member `maxPhotoDimensions`, native depth delivery, and the low-resolution live
-    /// histogram video-data tap. Every step is compatibility-checked and rolls back cleanly; a
-    /// rejected upgrade NEVER stops or tears down the live preview. Non-throwing by design.
+    /// Stage 9C fast startup: the complete session (device input, highest-quality 4:3 photo
+    /// format, photo output, exact-member `maxPhotoDimensions`, depth delivery, responsive
+    /// capture, non-deferred video-data preview output and the deferred photo-output start
+    /// configuration) is applied in the single off-main `beginConfiguration()` /
+    /// `commitConfiguration()` pass inside `configureBaselineSession`. Post-start bookkeeping is
+    /// therefore session-mutation free — no duplicate session reconfigurations at launch.
     func applyStartupUpgrades() async {
         guard isRunning, isConfigured, let activeDevice = device else { return }
+        let pipelineBox = QueueConfinedBox(pipeline)
+        // Post-commit bookkeeping only: the single launch configuration pass already applied
+        // input, format, photo output, maxPhotoDimensions, responsive capture, depth delivery
+        // (when supported), the non-deferred video output and deferred photo start.
+        _ = try? await sessionQueue.run {
+            _ = pipelineBox.value.refreshCapabilities()
+            return true
+        }
+        updateActiveDescriptorCapabilities()
+        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
+        await applyCurrentStateToHardware(on: activeDevice)
+    }
+
+    /// Schedules the short deferred-start fallback used when the first Metal drawable never
+    /// calls back (e.g. preview hidden/inactive) so photo output initialization cannot stall.
+    private func armDeferredStartFallbackIfNeeded() {
+        guard deferredStartEnabled, !deferredStartCompleted, isRunning else {
+            deferredStartArmed = false
+            return
+        }
+        deferredStartArmed = true
+        deferredStartFallbackTask?.cancel()
+        let fallbackMilliseconds = 650
+        deferredStartFallbackTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(fallbackMilliseconds))
+            guard !Task.isCancelled else { return }
+            await self?.triggerDeferredStart(reason: "fallback")
+        }
+    }
+
+    /// Called once per session start when the first Metal viewfinder drawable has presented:
+    /// logs `camera:first-frame` and (iOS 26+) runs `runDeferredStartWhenNeeded()` off-main.
+    func notifyFirstPreviewFrame() async {
+        guard isRunning, !didLogFirstPreviewFrame else { return }
+        didLogFirstPreviewFrame = true
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:first-frame elapsedMs=\(startupElapsedMilliseconds())",
+            flushImmediately: true
+        )
+        await triggerDeferredStart(reason: "first-frame")
+    }
+
+    /// Triggers manual deferred start once per session start (`first-frame`, early shutter tap or
+    /// the short fallback). Runs on the dedicated camera session queue.
+    private func triggerDeferredStart(reason: String) async {
+        guard deferredStartArmed, !didTriggerDeferredStart, !deferredStartCompleted, isRunning else { return }
+        didTriggerDeferredStart = true
+        deferredStartFallbackTask?.cancel()
+        deferredStartFallbackTask = nil
+        let sessionBox = self.sessionBox
+        _ = try? await sessionQueue.run {
+            if #available(iOS 26.0, *) {
+                sessionBox.value.runDeferredStartWhenNeeded()
+                return true
+            }
+            return false
+        }
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:deferred-start-requested reason=\(reason) elapsedMs=\(startupElapsedMilliseconds())"
+        )
+    }
+
+    private func handleDeferredStartDidRun() async {
+        guard isRunning, !deferredStartCompleted else { return }
+        deferredStartCompleted = true
+        deferredStartArmed = false
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:deferred-start-done elapsedMs=\(startupElapsedMilliseconds())",
+            flushImmediately: true
+        )
+        await warmPreparedPhotoSettings()
+    }
+
+    private func startupElapsedMilliseconds() -> Int {
+        guard startupBeganAt > 0 else { return 0 }
+        return Int(((CACurrentMediaTime() - startupBeganAt) * 1000).rounded())
+    }
+
+    /// Pre-warms the next capture settings on the photo output after deferred start completes
+    /// so an immediate shutter tap responds without settings construction overhead.
+    private func warmPreparedPhotoSettings() async {
+        guard isConfigured, isRunning, let descriptor = activePhysicalLens(), let activeDevice = device else {
+            return
+        }
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
-        let frameBroker = self.frameBroker
-        let rotation = videoRotationAngle
         let deviceBox = QueueConfinedBox(activeDevice)
-
+        let descriptorBox = QueueConfinedBox(descriptor)
+        let mode = captureMode
+        let resolution = captureResolution ?? .mp12
+        let flash = flashMode
         _ = try? await sessionQueue.run {
             let session = sessionBox.value
             let pipeline = pipelineBox.value
             let target = deviceBox.value
-
-            // 1. Highest-quality photo format + `.inputPriority` inside one guaranteed config block.
-            _ = Self.upgradeActiveFormat(on: target, session: session)
-
-            // 2. ProRAW + exact-member maxPhotoDimensions only after the format has been
-            //    committed (supportedMaxPhotoDimensions of the active format is authoritative).
-            //    Even when no max dimensions are advertised, restore Apple ProRAW support so a
-            //    foreground resume can never lose the 48MP readout capability on cropped lenses.
-            if let clamped = Self.clampedPhotoDimensions(of: target) {
-                session.beginConfiguration()
-                defer { session.commitConfiguration() }
-                pipeline.prepareForActiveFormat(
-                    maxPhotoDimensions: clamped,
-                    activeFormatSupported: Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
-                )
-            } else if pipeline.isAppleProRAWSupportedByOutput {
-                session.beginConfiguration()
-                defer { session.commitConfiguration() }
-                _ = pipeline.setAppleProRAWEnabled(true)
-            }
-            pipeline.updateVideoRotationAngle(rotation)
-
-            // 3. Probe RAW / depth capabilities and enable native depth delivery when supported.
-            let caps = pipeline.refreshCapabilities()
-            if caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled {
-                session.beginConfiguration()
-                defer { session.commitConfiguration() }
-                pipeline.setOutputDepthDeliveryEnabled(true)
-                _ = pipeline.refreshCapabilities()
-            }
+            guard session.isRunning,
+                  let connection = pipeline.photoOutput.connection(with: .video),
+                  connection.isActive else { return false }
             _ = pipeline.refreshCapabilities()
-
-            // 4. Attach the single unified video-data output (~6 fps histogram + 60 fps frames).
-            frameBroker.configure(with: session)
+            let supported = Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
+            let context = CaptureOutputContext(
+                isSessionRunning: session.isRunning,
+                isVideoConnectionActive: connection.isActive,
+                activeFormatMaxPhotoDimensions: supported,
+                videoZoomFactor: Double(target.videoZoomFactor)
+            )
+            let request = CapturePipelineRequest(
+                mode: mode,
+                resolution: resolution,
+                flashMode: flash,
+                lensSupportsDepthData: descriptorBox.value.capabilities.supportsDepthData
+            )
+            guard let settings = try? pipeline.makeSettings(
+                for: request,
+                lens: descriptorBox.value,
+                context: context
+            ) else { return false }
+            pipeline.preparePhotoSettings(settings)
+            return true
         }
-
-        _ = pipeline.refreshCapabilities()
-        updateActiveDescriptorCapabilities()
-        geometry = makePhysicalGeometry(for: activePhysicalLens(), device: activeDevice)
-        await applyCurrentStateToHardware(on: activeDevice)
     }
 
     /// Automatic safe fallback: `.photo` preset + default Main Wide (`.builtInWideAngleCamera`).
@@ -212,6 +310,13 @@ actor CameraActor {
 
     /// Stops the capture session on the camera session queue (keeps the configured session for reuse).
     func stop() async {
+        deferredStartFallbackTask?.cancel()
+        deferredStartFallbackTask = nil
+        deferredStartArmed = false
+        if !deferredStartCompleted {
+            didTriggerDeferredStart = false
+        }
+        didLogFirstPreviewFrame = false
         frameBroker.finishStreams()
         let sessionBox = self.sessionBox
         let wasActive = isRunning || session.isRunning
@@ -272,24 +377,17 @@ actor CameraActor {
     }
 
     /// Stores the capture mode / requested resolution for the next capture and returns the
-    /// resolution that will actually be requested on the active physical lens.
+    /// resolution that will actually be requested on the active physical lens. Stage 9C strict
+    /// 12MP default: no implicit 48MP upgrades ever run; 24MP/48MP only when requested.
     @discardableResult
     func setCaptureMode(
         _ mode: CaptureProcessingMode,
-        resolution: CaptureProcessingMode.Resolution? = nil,
-        allowsAuto48MPReadout: Bool = true
+        resolution: CaptureProcessingMode.Resolution? = nil
     ) async -> CaptureProcessingMode.Resolution? {
         captureMode = mode
-        let descriptor = activePhysicalLens()
-        let cropZoomFactor = AspectCropper.cropZoomFactor(
-            targetFocalLengthMm: controlState.targetFocalLength35mm,
-            physicalBaseFocalMm: descriptor?.nativeFocalLength35mm ?? 24.0
-        )
         let resolved = resolvedCaptureResolution(
             requested: resolution,
-            mode: mode,
-            cropZoomFactor: cropZoomFactor,
-            allowsAuto48MPReadout: allowsAuto48MPReadout
+            mode: mode
         )
         captureResolution = resolved
         if isConfigured, !isCaptureInFlight {
@@ -302,8 +400,32 @@ actor CameraActor {
                     zoomFactor: Double(device?.videoZoomFactor ?? 1.0)
                 )
             )
+            if mode == .appleMaxProcessed {
+                await ensureDepthDeliveryIfSupported()
+            }
         }
         return resolved
+    }
+
+    /// Enables native `AVDepthData` delivery once when the active format supports it (used when
+    /// switching to Apple Max processed captures without adding work to the launch path).
+    private func ensureDepthDeliveryIfSupported() async {
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        _ = try? await sessionQueue.run {
+            let pipeline = pipelineBox.value
+            let caps = pipeline.refreshCapabilities()
+            guard caps.isDepthDataDeliverySupported, !pipeline.isOutputDepthDeliveryEnabled else {
+                return true
+            }
+            let session = sessionBox.value
+            session.beginConfiguration()
+            pipeline.setOutputDepthDeliveryEnabled(true)
+            session.commitConfiguration()
+            _ = pipeline.refreshCapabilities()
+            return true
+        }
+        updateActiveDescriptorCapabilities()
     }
 
     /// `true` when the requested mode / resolution (or the current hardware zoom) needs Apple
@@ -601,8 +723,7 @@ actor CameraActor {
     func capturePhoto(
         state: CameraControlState,
         mode: CaptureProcessingMode,
-        resolution: CaptureProcessingMode.Resolution? = nil,
-        allowsAuto48MPReadout: Bool = true
+        resolution: CaptureProcessingMode.Resolution? = nil
     ) async throws -> CapturedFramePayload {
         guard let device, let descriptor = activePhysicalLens(), isConfigured, isRunning else {
             throw CameraError.cameraUnavailable
@@ -611,15 +732,20 @@ actor CameraActor {
         captureMode = mode
         isCaptureInFlight = true
         defer { isCaptureInFlight = false }
-        let cropZoomFactor = AspectCropper.cropZoomFactor(
-            targetFocalLengthMm: state.targetFocalLength35mm,
-            physicalBaseFocalMm: descriptor.nativeFocalLength35mm
-        )
+        // Early shutter tap before the first Metal drawable presented: run the deferred photo
+        // output start immediately and wait briefly (≤ 400 ms) for the output to initialize so
+        // the RAW pixel formats / settings are fully available; responsive capture buffers the
+        // shot if the tap arrives before deferred start finishes.
+        if deferredStartEnabled, !deferredStartCompleted {
+            await triggerDeferredStart(reason: "capture-tap")
+            let deadline = ContinuousClock.now + .milliseconds(400)
+            while !deferredStartCompleted, ContinuousClock.now < deadline, isRunning {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
         let resolvedResolution = resolvedCaptureResolution(
             requested: resolution,
-            mode: mode,
-            cropZoomFactor: cropZoomFactor,
-            allowsAuto48MPReadout: allowsAuto48MPReadout
+            mode: mode
         )
         captureResolution = resolvedResolution
         let activeDescriptor = activePhysicalLens() ?? descriptor
@@ -679,14 +805,7 @@ actor CameraActor {
             mode: mode,
             resolution: resolvedResolution,
             flashMode: flashMode,
-            lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData,
-            isMainSensor: Auto48MPReadoutPolicy.isMainSensor(
-                kind: activeDescriptor.kind,
-                nativeFocalLength35mm: activeDescriptor.nativeFocalLength35mm
-            ),
-            nativeFocalLength35mm: activeDescriptor.nativeFocalLength35mm,
-            cropZoomFactor: cropZoomFactor,
-            allowsAuto48MPReadout: allowsAuto48MPReadout
+            lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData
         )
         return try await captureValidated(
             request: request,
@@ -827,20 +946,22 @@ actor CameraActor {
 
     private struct ConfiguredSessionResult: Sendable {
         let input: QueueConfinedBox<AVCaptureDeviceInput>
+        let deferredStartConfigured: Bool
     }
 
-    /// Clean, minimal baseline session on the camera session queue: `AVCaptureDeviceInput` for
-    /// the default Main Wide camera + `AVCapturePhotoOutput` on the safe `.photo` preset, all
-    /// inside ONE guaranteed `beginConfiguration()` / `defer commitConfiguration()` pair.
-    ///
-    /// No ProRAW, no high-res format override and no video-data tap yet: those upgrades happen
-    /// after `startRunning()` has been verified so `"PREPARING OPTICS"` clears immediately.
+    /// Stage 9C fast-launch session: the device input, highest-quality 4:3 photo format,
+    /// `AVCapturePhotoOutput`, exact-member `maxPhotoDimensions`, responsive capture, the
+    /// non-deferred `AVCaptureVideoDataOutput` preview output and (iOS 26+) manual deferred start
+    /// for the photo output are all applied in **ONE** off-main `beginConfiguration()` /
+    /// `commitConfiguration()` pass before `startRunning()`.
     private func configureBaselineSession(
         baselineDevice: AVCaptureDevice,
         discovered: [AVCaptureDevice]
     ) async throws {
         let sessionBox = self.sessionBox
         let pipelineBox = QueueConfinedBox(pipeline)
+        let frameBroker = self.frameBroker
+        let observer = deferredStartObserver
         let rotation = videoRotationAngle
         let baselineBox = QueueConfinedBox(baselineDevice)
 
@@ -860,25 +981,63 @@ actor CameraActor {
                 }
 
                 session.beginConfiguration()
-                defer { session.commitConfiguration() }
-                if session.canSetSessionPreset(.photo) {
-                    session.sessionPreset = .photo
-                }
-                guard session.canAddInput(input) else {
-                    throw CameraError.configurationFailed("The capture session rejected the Main Wide camera input.")
-                }
-                session.addInput(input)
+                var deferredStartConfigured = false
+                var configFailure: CameraError?
                 do {
-                    try pipeline.attach(to: session)
+                    if session.canSetSessionPreset(.inputPriority) {
+                        session.sessionPreset = .inputPriority
+                    } else if session.canSetSessionPreset(.photo) {
+                        session.sessionPreset = .photo
+                    }
+                    guard session.canAddInput(input) else {
+                        throw CameraError.configurationFailed("The capture session rejected the Main Wide camera input.")
+                    }
+                    session.addInput(input)
+                    Self.applyBestPhotoFormat(on: target)
+                    do {
+                        try pipeline.attach(to: session)
+                    } catch {
+                        session.removeInput(input)
+                        throw (error as? CameraError)
+                            ?? CameraError.configurationFailed(error.localizedDescription)
+                    }
+                    if let clamped = Self.clampedPhotoDimensions(of: target) {
+                        _ = pipeline.syncMaxPhotoDimensions(
+                            clamped,
+                            activeFormatSupported: Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
+                        )
+                    }
+                    pipeline.updateVideoRotationAngle(rotation)
+                    pipeline.enableResponsiveCaptureIfSupported()
+                    if pipeline.photoOutput.isDepthDataDeliverySupported {
+                        pipeline.setOutputDepthDeliveryEnabled(true)
+                    }
+                    // Non-deferred live preview output: Metal frames start immediately.
+                    frameBroker.configure(with: session)
+                    if #available(iOS 26.0, *) {
+                        if session.isManualDeferredStartSupported {
+                            session.automaticallyRunsDeferredStart = false
+                            if pipeline.photoOutput.isDeferredStartSupported {
+                                pipeline.photoOutput.isDeferredStartEnabled = true
+                                deferredStartConfigured = true
+                            }
+                            session.setDeferredStartDelegate(
+                                observer.makeSessionDelegate(),
+                                deferredStartDelegateCallbackQueue: CameraSessionQueue.shared.callbackQueue
+                            )
+                        }
+                    }
+                } catch let error as CameraError {
+                    configFailure = error
                 } catch {
-                    // Roll back the input inside the same configuration block before the
-                    // deferred commit, so a retry starts from a clean session.
-                    session.removeInput(input)
-                    throw (error as? CameraError)
-                        ?? CameraError.configurationFailed(error.localizedDescription)
+                    configFailure = CameraError.configurationFailed(error.localizedDescription)
                 }
-                pipeline.updateVideoRotationAngle(rotation)
-                return ConfiguredSessionResult(input: QueueConfinedBox(input))
+                session.commitConfiguration()
+                if let configFailure { throw configFailure }
+                return ConfiguredSessionResult(
+                    input: QueueConfinedBox(input),
+                    deferredStartConfigured: deferredStartConfigured
+                )
             }
         } catch let error as CameraError {
             throw error
@@ -890,6 +1049,10 @@ actor CameraActor {
         deviceInput = result.input.value
         activePhysicalLensID = baselineDevice.uniqueID
         didUseSafeFallback = false
+        deferredStartEnabled = result.deferredStartConfigured
+        deferredStartArmed = false
+        didTriggerDeferredStart = false
+        deferredStartCompleted = !result.deferredStartConfigured
         buildCatalog(discovered: discovered, activeDevice: baselineDevice)
         isConfigured = true
     }
@@ -952,7 +1115,20 @@ actor CameraActor {
                 }
                 session.addInput(input)
                 pipeline.updateVideoRotationAngle(rotation)
-                return ConfiguredSessionResult(input: QueueConfinedBox(input))
+                if #available(iOS 26.0, *) {
+                    // Safe recovery is a fresh configuration: leave deferred start off and let
+                    // the session manage output startup automatically so captures never wait on
+                    // a deferred output with no pending trigger.
+                    if session.isManualDeferredStartSupported {
+                        session.automaticallyRunsDeferredStart = true
+                    }
+                    if pipeline.photoOutput.isDeferredStartSupported {
+                        pipeline.photoOutput.isDeferredStartEnabled = false
+                    }
+                    session.setDeferredStartDelegate(nil, deferredStartDelegateCallbackQueue: nil)
+                }
+                frameBroker.configure(with: session)
+                return ConfiguredSessionResult(input: QueueConfinedBox(input), deferredStartConfigured: false)
             }
         } catch let error as CameraError {
             throw error
@@ -964,6 +1140,10 @@ actor CameraActor {
         deviceInput = result.input.value
         activePhysicalLensID = fallbackDevice.uniqueID
         didUseSafeFallback = true
+        deferredStartEnabled = false
+        deferredStartArmed = false
+        didTriggerDeferredStart = false
+        deferredStartCompleted = true
         buildCatalog(discovered: discovered, activeDevice: fallbackDevice)
         isConfigured = true
     }
@@ -1035,39 +1215,6 @@ actor CameraActor {
     private static func formatPixelCount(_ format: AVCaptureDevice.Format) -> Int {
         let dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
         return max(Int(dimension.width), 0) * max(Int(dimension.height), 0)
-    }
-
-    /// Upgrades the active device to the highest-quality format inside a `.inputPriority`
-    /// configuration block on an already-running session. On any rejection it restores the
-    /// previous format + preset and returns `false`; the live preview stays untouched.
-    private static func upgradeActiveFormat(
-        on target: AVCaptureDevice,
-        session: AVCaptureSession
-    ) -> Bool {
-        guard let best = bestPhotoFormat(for: target) else { return false }
-        let previousFormat = target.activeFormat
-        let previousPreset = session.sessionPreset
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        if session.canSetSessionPreset(.inputPriority) {
-            session.sessionPreset = .inputPriority
-        }
-        do {
-            try target.lockForConfiguration()
-            target.activeFormat = best
-            target.unlockForConfiguration()
-            return true
-        } catch {
-            // Roll back cleanly: keep the running baseline format and preset.
-            if (try? target.lockForConfiguration()) != nil {
-                target.activeFormat = previousFormat
-                target.unlockForConfiguration()
-            }
-            if session.canSetSessionPreset(previousPreset) {
-                session.sessionPreset = previousPreset
-            }
-            return false
-        }
     }
 
     /// Chooses the highest photo-quality format (48MP-capable on modern Pro iPhones) from the
@@ -1279,41 +1426,51 @@ actor CameraActor {
 
     private func resolvedCaptureResolution(
         requested: CaptureProcessingMode.Resolution?,
-        mode: CaptureProcessingMode,
-        cropZoomFactor: Double,
-        allowsAuto48MPReadout: Bool
+        mode: CaptureProcessingMode
     ) -> CaptureProcessingMode.Resolution? {
         guard let descriptor = activePhysicalLens() else { return requested }
         let supportsBayer = descriptor.capabilities.supportsBayerRAW
             || pipeline.capabilities.supportsBayerRAW
         let supportsProRAW = descriptor.capabilities.supportsAppleProRAW
             || pipeline.capabilities.supportsAppleProRAW
-        let resolved = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: mode,
-            requested: requested,
+        let available = mode.availableResolutions(
             supported: descriptor.photoResolutions,
             supportsBayerRAW: supportsBayer,
-            supportsAppleProRAW: supportsProRAW,
-            isMainSensor: Auto48MPReadoutPolicy.isMainSensor(
-                kind: descriptor.kind,
-                nativeFocalLength35mm: descriptor.nativeFocalLength35mm
-            ),
-            nativeFocalLength35mm: descriptor.nativeFocalLength35mm,
-            cropZoomFactor: cropZoomFactor,
-            userSelectedResolutionExplicitly: !allowsAuto48MPReadout
-        ) ?? requested
+            supportsAppleProRAW: supportsProRAW
+        )
+        let requestedOrDefault = requested ?? mode.defaultResolution(
+            supported: descriptor.photoResolutions,
+            supportsBayerRAW: supportsBayer,
+            supportsAppleProRAW: supportsProRAW
+        )
+        let resolved: CaptureProcessingMode.Resolution?
+        if let requestedOrDefault, available.contains(requestedOrDefault) {
+            resolved = requestedOrDefault
+        } else if let requestedOrDefault,
+                  let fallback = mode.fallbackResolution(
+                      for: requestedOrDefault,
+                      supported: descriptor.photoResolutions,
+                      supportsBayerRAW: supportsBayer,
+                      supportsAppleProRAW: supportsProRAW
+                  ) {
+            resolved = fallback
+        } else {
+            resolved = available.first ?? requested
+        }
         captureResolution = resolved
         return resolved
     }
 
     private func updateActiveDescriptorCapabilities() {
+        // Note: `pipeline.isAppleProRAWSupportedByOutput` reflects hardware capability even while
+        // Apple ProRAW is disabled for the default 12MP Bayer RAW path.
         guard let activePhysicalLensID,
               let index = catalog.firstIndex(where: { $0.id == activePhysicalLensID }) else { return }
         let caps = pipeline.capabilities
         let existing = catalog[index]
-        // Stage 9B-Fix-3B: keep a high-water view of the photo output's advertised frame classes
-        // and RAW / depth capabilities. A post-restart or post-reconfiguration probe that only
-        // reports 12MP / ProRAW-off can never erase the 48MP-class Auto-48MP support.
+        // Keep a high-water view of the photo output's advertised frame classes and RAW / depth
+        // capabilities (ProRAW support is read from the photo output so a default Bayer/12MP
+        // state does not hide the explicit 24/48MP ProRAW options).
         var observed: [PhotoDimensions] = []
         if caps.maxPhotoWidth > 0, caps.maxPhotoHeight > 0 {
             observed.append(PhotoDimensions(width: caps.maxPhotoWidth, height: caps.maxPhotoHeight))
@@ -1332,7 +1489,9 @@ actor CameraActor {
             photoResolutions: mergedResolutions.isEmpty ? existing.photoResolutions : mergedResolutions,
             capabilities: existing.capabilities.withPhotoOutputSupport(
                 bayerRAW: caps.supportsBayerRAW || existing.capabilities.supportsBayerRAW,
-                appleProRAW: caps.supportsAppleProRAW || existing.capabilities.supportsAppleProRAW,
+                appleProRAW: caps.supportsAppleProRAW
+                    || pipeline.isAppleProRAWSupportedByOutput
+                    || existing.capabilities.supportsAppleProRAW,
                 depthData: caps.isDepthDataDeliverySupported || existing.capabilities.supportsDepthData
             )
         )

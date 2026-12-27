@@ -206,7 +206,8 @@ struct HardwareLensCatalogTests {
         #expect(CaptureProcessingMode.appleProRAW.rawKind(for: .mp48, supportsBayerRAW: false, supportsAppleProRAW: true) == .appleProRAW)
         #expect(CaptureProcessingMode.appleProRAW.rawKind(for: .mp48, supportsBayerRAW: true, supportsAppleProRAW: false) == .none)
         #expect(CaptureProcessingMode.appleProRAW.targetDimensions(for: .mp48, supported: supported) == PhotoDimensions(width: 8064, height: 6048))
-        #expect(CaptureProcessingMode.appleProRAW.defaultResolution(supported: supported, supportsBayerRAW: true, supportsAppleProRAW: true) == .mp48)
+        // Stage 9C strict 12MP default across every mode (24/48MP only on explicit selection).
+        #expect(CaptureProcessingMode.appleProRAW.defaultResolution(supported: supported, supportsBayerRAW: true, supportsAppleProRAW: true) == .mp12)
         #expect(CaptureProcessingMode.appleProRAW.qualityPriority == .quality)
         #expect(CaptureProcessingMode.appleProRAW.savesUntouchedRAWToPhotos)
         #expect(!CaptureProcessingMode.appleProRAW.rendersThroughCineGlass)
@@ -218,7 +219,7 @@ struct HardwareLensCatalogTests {
         #expect(appleAll == [.mp12, .mp24, .mp48])
         #expect(CaptureProcessingMode.appleMaxProcessed.rawKind(for: .mp48, supportsBayerRAW: true, supportsAppleProRAW: true) == .none)
         #expect(CaptureProcessingMode.appleMaxProcessed.targetDimensions(for: .mp24, supported: supported)?.width == 5712)
-        #expect(CaptureProcessingMode.appleMaxProcessed.defaultResolution(supported: supported, supportsBayerRAW: false, supportsAppleProRAW: false) == .mp48)
+        #expect(CaptureProcessingMode.appleMaxProcessed.defaultResolution(supported: supported, supportsBayerRAW: false, supportsAppleProRAW: false) == .mp12)
         #expect(!CaptureProcessingMode.appleMaxProcessed.savesUntouchedRAWToPhotos)
         #expect(CaptureProcessingMode.appleMaxProcessed.qualityPriority == .quality)
 

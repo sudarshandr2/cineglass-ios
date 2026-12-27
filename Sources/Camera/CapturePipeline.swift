@@ -11,32 +11,17 @@ struct CapturePipelineRequest: Sendable, Equatable {
     let flashMode: CameraFlashMode
     /// `true` when the active physical lens supports AVDepthData on the current format.
     let lensSupportsDepthData: Bool
-    /// `true` when the active physical lens is the 24 mm-class Main sensor.
-    let isMainSensor: Bool
-    let nativeFocalLength35mm: Double
-    /// Centered digital focal crop `max(1, targetFocal / physicalBase)` applied to the capture.
-    let cropZoomFactor: Double
-    /// `false` when the user explicitly picked a resolution class (auto-48MP is then skipped).
-    let allowsAuto48MPReadout: Bool
 
     init(
         mode: CaptureProcessingMode,
         resolution: CaptureProcessingMode.Resolution?,
         flashMode: CameraFlashMode,
-        lensSupportsDepthData: Bool,
-        isMainSensor: Bool = false,
-        nativeFocalLength35mm: Double = 24.0,
-        cropZoomFactor: Double = 1.0,
-        allowsAuto48MPReadout: Bool = true
+        lensSupportsDepthData: Bool
     ) {
         self.mode = mode
         self.resolution = resolution
         self.flashMode = flashMode
         self.lensSupportsDepthData = lensSupportsDepthData
-        self.isMainSensor = isMainSensor
-        self.nativeFocalLength35mm = nativeFocalLength35mm
-        self.cropZoomFactor = cropZoomFactor
-        self.allowsAuto48MPReadout = allowsAuto48MPReadout
     }
 }
 
@@ -228,6 +213,20 @@ final class CapturePipeline {
         }
     }
 
+    /// Stage 9C: enables responsive capture when the active photo output configuration supports
+    /// it (buffers an early capture while a deferred photo output finishes initializing). Call
+    /// inside the session configuration block.
+    func enableResponsiveCaptureIfSupported() {
+        if photoOutput.isResponsiveCaptureSupported, !photoOutput.isResponsiveCaptureEnabled {
+            photoOutput.isResponsiveCaptureEnabled = true
+        }
+    }
+
+    /// Stage 9C: pre-warms one validated capture settings object after deferred start completes.
+    func preparePhotoSettings(_ settings: AVCapturePhotoSettings) {
+        photoOutput.setPreparedPhotoSettingsArray([settings], completionHandler: nil)
+    }
+
     /// Re-reads RAW formats, depth support, codec, and max photo dimensions for the current device
     /// input and active format. Call after the session commits an input / format / depth change.
     @discardableResult
@@ -303,19 +302,15 @@ final class CapturePipeline {
         let supportsBayer = caps.supportsBayerRAW
         let supportsProRAW = caps.supportsAppleProRAW
 
-        // Resolution: live auto-48MP optical-crop readout on the 24 mm Main sensor when cropped
-        // (> 1.15×), respecting explicit user overrides and falling back cleanly when the active
-        // format does not advertise a 48 MP class (low-light / non-48MP format, Process Zero).
-        let resolution: CaptureProcessingMode.Resolution? = Auto48MPReadoutPolicy.resolvedResolution(
+        // Stage 9C strict resolution: honour the explicitly selected class (12MP default) and
+        // fall back cleanly to the closest class the live active format supports. No implicit
+        // 48MP upgrade ever runs.
+        let resolution: CaptureProcessingMode.Resolution? = Self.resolvedCaptureResolution(
             mode: mode,
             requested: request.resolution,
             supported: supported,
             supportsBayerRAW: supportsBayer,
-            supportsAppleProRAW: supportsProRAW,
-            isMainSensor: request.isMainSensor,
-            nativeFocalLength35mm: request.nativeFocalLength35mm,
-            cropZoomFactor: request.cropZoomFactor,
-            userSelectedResolutionExplicitly: !request.allowsAuto48MPReadout
+            supportsAppleProRAW: supportsProRAW
         )
 
         let rawKind: CaptureProcessingMode.RawKind
@@ -411,6 +406,41 @@ final class CapturePipeline {
 
         updateVideoRotationAngle(videoRotationAngle)
         return settings
+    }
+
+    /// Resolves a requested resolution class against the live active format's supported frame
+    /// classes. Never upgrades to a higher class: an unsupported request falls back via the
+    /// mode's fallback rule (lowest supported/default on a 12MP-only format).
+    private static func resolvedCaptureResolution(
+        mode: CaptureProcessingMode,
+        requested: CaptureProcessingMode.Resolution?,
+        supported: [PhotoDimensions],
+        supportsBayerRAW: Bool,
+        supportsAppleProRAW: Bool
+    ) -> CaptureProcessingMode.Resolution? {
+        let available = mode.availableResolutions(
+            supported: supported,
+            supportsBayerRAW: supportsBayerRAW,
+            supportsAppleProRAW: supportsAppleProRAW
+        )
+        let requestedOrDefault = requested ?? mode.defaultResolution(
+            supported: supported,
+            supportsBayerRAW: supportsBayerRAW,
+            supportsAppleProRAW: supportsAppleProRAW
+        )
+        if let requestedOrDefault, available.contains(requestedOrDefault) {
+            return requestedOrDefault
+        }
+        if let requestedOrDefault,
+           let fallback = mode.fallbackResolution(
+               for: requestedOrDefault,
+               supported: supported,
+               supportsBayerRAW: supportsBayerRAW,
+               supportsAppleProRAW: supportsAppleProRAW
+           ) {
+            return fallback
+        }
+        return available.first
     }
 
     /// Preferred compressed codec from the photo output's live `availablePhotoCodecTypes`.

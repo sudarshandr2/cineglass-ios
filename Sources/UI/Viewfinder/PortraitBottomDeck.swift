@@ -41,6 +41,8 @@ struct PortraitBottomDeck: View {
                 thumbnailData: appState.lastThumbnailData,
                 thumbnailToken: appState.lastCapture?.timestamp,
                 summaryText: appState.lastCapture?.summaryText,
+                pendingCount: appState.captureQueuePendingCount,
+                progress: appState.captureQueueProgress,
                 diameter: layout.thumbnailButton.width,
                 action: onOpenDarkroom
             )

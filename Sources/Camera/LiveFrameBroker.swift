@@ -72,6 +72,13 @@ final class LiveFrameBroker: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         guard !alreadyAttached, session.canAddOutput(output) else { return }
 
         output.alwaysDiscardsLateVideoFrames = true
+        // Stage 9C: the live preview output is launch-critical and must stay non-deferred so
+        // Metal viewfinder frames begin immediately while the photo output initializes later.
+        if #available(iOS 26.0, *) {
+            if output.isDeferredStartSupported {
+                output.isDeferredStartEnabled = false
+            }
+        }
         let preferredFormats: [OSType] = [
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange

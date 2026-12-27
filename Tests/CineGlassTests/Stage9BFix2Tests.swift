@@ -7,11 +7,11 @@ import UIKit
 /// Stage 9B-Fix-2 verification suite:
 /// 1. Real-Metal RGB-guided depth upsampling tightens a coarse depth edge onto a sharp RGB
 ///    boundary (transition ≤ 2 px) without shifting flat-region metric depth (< 0.01 m).
-/// 2. `MemoryBudgetMonitor` 6000 px (24 MP) export cap on ≥ 10 GB devices + Auto-48MP crop math
+/// 2. `MemoryBudgetMonitor` 6000 px (24 MP) export cap on ≥ 10 GB devices + 48MP crop math & strict 12MP defaults
 ///    for Q3 43 → ~4500×3000 from 8064×6048 (instead of ~2250×1500 from a 12 MP readout).
 /// 3. Depth Pro 2 catalog (S/B/L/H+, 5 resolution presets, shared `depthpro2-fov` head).
 /// 4. Darkroom Depth Map View colormap / focus-band math and the guided-upsample hook defaults.
-@Suite("Stage 9B-Fix-2 guided depth upsample, 24 MP export cap, Auto-48MP & Depth Pro 2 catalog")
+@Suite("Stage 9B-Fix-2 guided depth upsample, 24 MP export cap, strict 12MP default & Depth Pro 2 catalog")
 struct Stage9BFix2Tests {
     // MARK: - Helpers
 
@@ -157,7 +157,7 @@ struct Stage9BFix2Tests {
         #expect(baselineTransition >= 3, "bilinear blend must span the coarse cell boundary")
     }
 
-    // MARK: - 2. 24 MP export cap + Auto-48MP crop math
+    // MARK: - 2. 24 MP export cap + 48MP crop math + strict 12MP default
 
     @Test("MemoryBudgetMonitor caps full export at 6000 px on >=10 GB, 3072 px on 8 GB and 2048 px on <=6 GB")
     func fullExportCapPolicy() {
@@ -175,11 +175,12 @@ struct Stage9BFix2Tests {
         #expect(MemoryBudgetMonitor.fullExportHighMemoryLongEdge == 6000)
     }
 
-    @Test("Auto-48MP crop math yields ~4500x3000 for Q3 43 from 8064x6048 instead of ~2250x1500")
-    func auto48MPCropAndPolicy() throws {
+    @Test("48MP crop math yields ~4500x3000 for Q3 43 from 8064x6048 and default resolution stays strict 12MP")
+    func highResolutionCropAndStrictDefault() throws {
+        let cropThreshold = 1.15
         let q3Zoom = AspectCropper.cropZoomFactor(targetFocalLengthMm: 43, physicalBaseFocalMm: 24)
         #expect(abs(q3Zoom - 43.0 / 24.0) < 1e-9)
-        #expect(q3Zoom > Auto48MPReadoutPolicy.cropZoomThreshold)
+        #expect(q3Zoom > cropThreshold)
 
         let landscape48 = AspectCropper.captureCropGeometry(
             sourceWidth: 8064,
@@ -230,118 +231,43 @@ struct Stage9BFix2Tests {
         #expect(portrait12.outputWidth == 1500)
         #expect(portrait12.outputHeight == 2250)
 
-        // Policy: Native Film cropped on the 24 mm Main sensor auto-selects 48 MP ProRAW readout.
+        // Stage 9C strict 12MP default: every mode defaults to 12MP even with 12/24/48MP classes
+        // available, and no cropped Main-sensor focal length upgrades implicitly.
         let fullResolutions = [
             PhotoDimensions(width: 4032, height: 3024),
             PhotoDimensions(width: 5712, height: 4284),
             PhotoDimensions(width: 8064, height: 6048)
         ]
-        let autoResolved = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: .nativeFilm,
-            requested: .mp12,
-            supported: fullResolutions,
-            supportsBayerRAW: true,
-            supportsAppleProRAW: true,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: q3Zoom,
-            userSelectedResolutionExplicitly: false
-        )
-        #expect(autoResolved == .mp48)
+        for mode in CaptureProcessingMode.allCases {
+            #expect(
+                mode.defaultResolution(
+                    supported: fullResolutions,
+                    supportsBayerRAW: true,
+                    supportsAppleProRAW: true
+                ) == .mp12,
+                "\(mode.rawValue) must default to strict 12MP"
+            )
+        }
         for focal in [28.0, 35.0, 43.0, 50.0, 51.0] {
             let zoom = AspectCropper.cropZoomFactor(targetFocalLengthMm: focal, physicalBaseFocalMm: 24)
-            #expect(Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-                mode: .nativeFilm,
-                isMainSensor: true,
-                nativeFocalLength35mm: 24,
-                cropZoomFactor: zoom,
-                available: [.mp12, .mp24, .mp48],
-                userSelectedResolutionExplicitly: false
-            ), "expected auto-48MP at \(focal)mm")
+            #expect(abs(zoom - focal / 24.0) < 1e-9, "unexpected crop zoom at \(focal)mm")
         }
-
-        // No crop (24 mm) / below threshold zoom does not trigger auto-48MP.
-        #expect(!Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-            mode: .nativeFilm,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: 1.0,
-            available: [.mp12, .mp24, .mp48],
-            userSelectedResolutionExplicitly: false
-        ))
-        #expect(!Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-            mode: .nativeFilm,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: 1.12,
-            available: [.mp12, .mp24, .mp48],
-            userSelectedResolutionExplicitly: false
-        ))
-
-        // Explicit user resolution override is respected.
-        let explicit12 = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: .nativeFilm,
-            requested: .mp12,
-            supported: fullResolutions,
-            supportsBayerRAW: true,
-            supportsAppleProRAW: true,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: q3Zoom,
-            userSelectedResolutionExplicitly: true
-        )
-        #expect(explicit12 == .mp12)
-
-        // Telephoto / Ultra Wide sensors never trigger the Main-sensor 48MP override.
-        #expect(!Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-            mode: .nativeFilm,
-            isMainSensor: false,
-            nativeFocalLength35mm: 100,
-            cropZoomFactor: 2.0,
-            available: [.mp12, .mp24, .mp48],
-            userSelectedResolutionExplicitly: false
-        ))
-
-        // Process Zero stays 12 MP Bayer RAW even when cropped on the Main sensor.
-        let processZero = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: .processZero,
-            requested: .mp12,
-            supported: fullResolutions,
-            supportsBayerRAW: true,
-            supportsAppleProRAW: true,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: q3Zoom,
-            userSelectedResolutionExplicitly: false
-        )
-        #expect(processZero == .mp12)
-
-        // Low-light / non-48MP active format: graceful fallback to 12 MP without throwing.
+        // Explicit 24MP / 48MP selection remains addressable via targetDimensions; a 12MP-only
+        // lens falls back cleanly to 12MP.
         let twelveOnly = [PhotoDimensions(width: 4032, height: 3024)]
-        let lowLight = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: .nativeFilm,
-            requested: .mp12,
+        #expect(CaptureProcessingMode.nativeFilm.targetDimensions(for: .mp24, supported: fullResolutions)?.width == 5712)
+        #expect(CaptureProcessingMode.nativeFilm.targetDimensions(for: .mp48, supported: fullResolutions)?.height == 6048)
+        #expect(CaptureProcessingMode.appleProRAW.fallbackResolution(
+            for: .mp48,
             supported: twelveOnly,
             supportsBayerRAW: true,
-            supportsAppleProRAW: true,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: q3Zoom,
-            userSelectedResolutionExplicitly: false
-        )
-        #expect(lowLight == .mp12)
-        let lowLightProRAW = Auto48MPReadoutPolicy.resolvedResolution(
-            mode: .appleProRAW,
-            requested: .mp48,
+            supportsAppleProRAW: true
+        ) == .mp12)
+        #expect(CaptureProcessingMode.nativeFilm.defaultResolution(
             supported: twelveOnly,
             supportsBayerRAW: true,
-            supportsAppleProRAW: true,
-            isMainSensor: true,
-            nativeFocalLength35mm: 24,
-            cropZoomFactor: q3Zoom,
-            userSelectedResolutionExplicitly: false
-        )
-        #expect(lowLightProRAW == .mp12)
+            supportsAppleProRAW: true
+        ) == .mp12)
     }
 
     // MARK: - 3. Depth Pro 2 catalog (referenced here for gate completeness)
@@ -441,7 +367,7 @@ struct Stage9BFix2Tests {
 
     // MARK: - 5. Stage 9B-Fix-2B hang root-cause regression tests
 
-    @Test("Guided depth upsampler is bounded to radius 1...16 and completes a 4500x3000 (Auto-48MP crop) pass")
+    @Test("Guided depth upsampler is bounded to radius 1...16 and completes a 4500x3000 (48MP crop) pass")
     func guidedDepthHighResolutionCompletes() async throws {
         // Stage 9B-Fix-3 Fast Guided Filter: working-guide box radius is bounded to 1...16
         // (≤ 33 taps/axis at ≤ 1024 px long edge) so every pass stays a short, bounded dispatch.
@@ -1414,7 +1340,7 @@ struct Stage9BFix2Tests {
         #expect(state.statusNoticeMessage != nil)
     }
 
-    // MARK: - 8. Stage 9B-Fix-3B pre-CoC stall regression & Auto-48MP flag preservation
+    // MARK: - 8. Stage 9B-Fix-3B pre-CoC stall regression & strict 12MP default preservation
 
     @Test("2304x3456 Q 28 f/1.7 heuristicFallback fullCinemaExport completes optical:coc well under 5s with granular telemetry")
     func preCoCStallRegressionCompletesQuickly() async throws {
@@ -1637,9 +1563,9 @@ struct Stage9BFix2Tests {
         }
     }
 
-    @Test("Auto-48MP stays true (48MP) across camera:started, capture:begin and camera:resumed for Main 28mm @ 1.17x")
+    @Test("Strict 12MP default holds across startup, capture and resume on a cropped Main lens (28mm @ 1.17x) until 24/48MP is explicitly selected")
     @MainActor
-    func auto48PreservedAcrossStartupCaptureAndResume() async throws {
+    func strict12MPDefaultAcrossStartupCaptureAndResume() async throws {
         let state = AppState()
         let highRes = [
             PhotoDimensions(width: 8064, height: 6048),
@@ -1676,23 +1602,22 @@ struct Stage9BFix2Tests {
             depthAvailable: true
         )
 
-        // camera:started — implicit Auto-48MP on a 1.1667x Main-sensor crop.
+        // camera:started — cropped Main lens stays strictly 12MP (no implicit 48MP upgrade).
         await state.reapplyCaptureModeResolution()
         #expect(state.captureMode == .nativeFilm)
         #expect(state.selectedResolution == .mp12)
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.effectiveCaptureResolution == .mp12)
         #expect(state.activePhysicalLensSummary.contains("Main"))
         #expect(state.activePhysicalLensSummary.contains("28mm"))
         #expect(state.activePhysicalLensSummary.contains("1.17×"))
-
-        // capture:begin — the exact resolution / auto48 state the capture path snapshots.
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(state.isUsingAuto48MPReadout)
         #expect(state.availableResolutionsForCaptureMode.contains(.mp48))
 
-        // camera:resumed — a degraded post-restart probe (12MP only, ProRAW reported off) must
-        // not downgrade the remembered 48MP capability or flip auto48.
+        // capture:begin — the exact resolution state the capture path snapshots.
+        #expect(state.effectiveCaptureResolution == .mp12)
+        #expect(state.effectiveCaptureResolutionLabel == "12MP")
+
+        // camera:resumed — a degraded post-restart probe must not downgrade the remembered
+        // 48MP capability, and the strict 12MP default stays in effect.
         let degradedCaps = PhysicalLensCapabilities(
             supportsCustomExposure: true,
             supportsCustomWhiteBalance: true,
@@ -1713,17 +1638,22 @@ struct Stage9BFix2Tests {
         #expect(state.activePhysicalLens?.capabilities.supportsAppleProRAW == true)
         await state.reapplyCaptureModeResolution()
         #expect(state.selectedResolution == .mp12)
-        #expect(state.effectiveCaptureResolution == .mp48)
-        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.effectiveCaptureResolution == .mp12)
 
-        // Selecting the resolution class already in effect is a no-op and never latches explicit.
+        // Explicit 24MP / 48MP selections activate only through `setCaptureResolution`.
         state.setCaptureResolution(.mp48)
-        #expect(state.isUsingAuto48MPReadout)
-        #expect(state.selectedResolution == .mp12)
+        #expect(state.selectedResolution == .mp48)
+        #expect(state.effectiveCaptureResolution == .mp48)
+        await state.reapplyCaptureModeResolution()
+        #expect(state.selectedResolution == .mp48)
+        #expect(state.effectiveCaptureResolution == .mp48)
 
-        // An explicit change to 12MP is respected and disables Auto-48MP.
+        state.setCaptureResolution(.mp24)
+        #expect(state.selectedResolution == .mp24)
+        #expect(state.effectiveCaptureResolution == .mp24)
+
         state.setCaptureResolution(.mp12)
-        #expect(!state.isUsingAuto48MPReadout)
+        #expect(state.selectedResolution == .mp12)
         #expect(state.effectiveCaptureResolution == .mp12)
     }
 
@@ -2267,21 +2197,20 @@ struct Stage9BFix2Tests {
     ///
     /// That window is pure synchronous CPU code (arena alias, progress emit, dimension guard,
     /// CoC ceiling, inverse-depth release, tile-bounds buffer copy, sampling budget, field
-    /// policy) with **zero** GPU submissions and **zero** awaits, so it cannot stall on its own.
-    /// The render task had been resumed off the `OpticalPipeline` actor executor after the
-    /// Stage 6–9 awaits: `render` wrapped the actor-isolated `performRender` in
-    /// `TaskLocal.withValue` (`nonisolated(nonsending)` in the Swift 6.4 SDK) with an
-    /// actor-isolated operation closure — the Swift 6.4.0 `-O` `OptimizeHopToExecutor` regression
-    /// (swift#92915, fixed in swift#93358 / Swift 6.4.4 / Xcode 27.3). The telemetry task-local is
-    /// now installed by a nonisolated static helper, and every discrete step of the gap logs a
-    /// flush-immediate `optical:coc-gap-*` breadcrumb on full exports.
+    /// policy) with **zero** GPU submissions and **zero** awaits. The Release (`-O`) tile-bounds
+    /// copy hang was fixed by the closure-free, aliasing-free per-record loop and the telemetry
+    /// task-local is installed from a nonisolated static helper; the temporary `coc-gap-*` step
+    /// breadcrumbs were removed after the physical-device verification, leaving the clean
+    /// `optical:coc-join` → `optical:coc-prep` pair.
     ///
     /// This test renders BOTH device configurations — 4000×6000 `fullCinemaExport` with
     /// `heuristicFallback` coarse depth (guided ON) and 768×1024 `interactivePreview` — and
-    /// asserts the gap chain is complete and ordered, every step carries elapsedMs / gpuMs /
-    /// status / buffers / ramMB, the GPU time and buffer count are identical from `coc-join`
-    /// through `coc-prep` to `optical:coc` (no hidden GPU pass), the tile-record byte count
-    /// matches the 16×16 tile grid, and no `optical:error` / `optical:cancelled` is logged.
+    /// asserts the clean `optical:coc-join` → `optical:coc-prep` chain is ordered, both lines
+    /// carry elapsedMs / gpuMs / status / buffers / ramMB, the GPU time and buffer count are
+    /// identical from `coc-join` through `coc-prep` to `optical:coc` (no hidden GPU pass), the
+    /// tile-record byte count matches the 16×16 tile grid, the `coc-join` → `coc-prep` elapsed
+    /// delta stays < 5 s, no `coc-gap-*` lines are emitted, and no `optical:error` /
+    /// `optical:cancelled` is logged.
     @Test("Stage 9B-Fix-3E: optical:coc-join -> coc-prep gap steps are timed, ordered and GPU-clean on 4000x6000 fullCinemaExport (heuristicFallback) and 768x1024 interactivePreview")
     func cocJoinToPrepGapStepsAcrossTiers() async throws {
         let metal = try Self.makeMetal()
@@ -2436,19 +2365,7 @@ struct Stage9BFix2Tests {
             }
         }
 
-        let gapStepTokens = [
-            "optical:coc-gap-arena",
-            "optical:coc-gap-emit",
-            "optical:coc-gap-maxcoc",
-            "optical:coc-gap-release",
-            "optical:coc-gap-tilecount",
-            "optical:coc-gap-tilealloc",
-            "optical:coc-gap-tilecopy",
-            "optical:coc-gap-budget",
-            "optical:coc-gap-field"
-        ]
-
-        // ---- Render A (4000x6000 fullCinemaExport): every gap step named, ordered, GPU-clean ----
+        // ---- Render A (4000x6000 fullCinemaExport): clean coc-join -> coc-prep, GPU-clean ----
         let fullDimensioned = allLines.filter { $0.contains("dims=\(fullWidth)x\(fullHeight)") }
         let fullScoped = fullDimensioned.filter { $0.contains("lens=\(fullLens.id)") }
         #expect(!fullScoped.isEmpty)
@@ -2458,14 +2375,17 @@ struct Stage9BFix2Tests {
             !fullDimensioned.contains(where: { $0.contains("optical:error ") || $0.contains("optical:cancelled ") }),
             "4000x6000 fullCinemaExport logged a terminal error/cancel"
         )
+        // The temporary Stage 9B-Fix-3E `optical:coc-gap-*` breadcrumbs are removed.
+        #expect(
+            !allLines.contains(where: { $0.contains("optical:coc-gap-") }),
+            "temporary coc-gap breadcrumbs must stay removed"
+        )
         assertOrdered(
-            ["optical:enter", "optical:coc-start", "optical:coc-join"]
-                + gapStepTokens
-                + ["optical:coc-prep", "optical:coc"],
+            ["optical:enter", "optical:coc-start", "optical:coc-join", "optical:coc-prep", "optical:coc"],
             in: fullScoped
         )
         assertTimedCompleted(
-            ["optical:coc-join"] + gapStepTokens + ["optical:coc-prep", "optical:coc"],
+            ["optical:coc-join", "optical:coc-prep", "optical:coc"],
             in: fullScoped
         )
         let fullJoin = try #require(fullScoped.first(where: { $0.contains("optical:coc-join ") }))
@@ -2474,55 +2394,25 @@ struct Stage9BFix2Tests {
         #expect(fullJoin.contains("join=resumed"))
         #expect(fullJoin.contains("tiles=250x375"))
         // Zero GPU submissions between coc-join and coc-prep: identical GPU time AND buffer count
-        // (guided depth pass + 6 CoC command buffers) on every gap line.
+        // (guided depth pass + 6 CoC command buffers) from join through prep to optical:coc.
         let joinGPUText = try #require(metricString("gpuMs", in: fullJoin))
-        let fullGapLines = gapStepTokens.compactMap { token in
-            fullScoped.first(where: { $0.contains("\(token) ") })
-        }
-        #expect(fullGapLines.count == gapStepTokens.count)
-        for line in fullGapLines {
-            #expect(metricString("gpuMs", in: line) == joinGPUText, "gap step changed gpuMs: \(line)")
-            #expect(metricInt("buffers", in: line) == 7, "gap step changed buffers: \(line)")
-            #expect(metricString("status", in: line) == "completed", "gap step not completed: \(line)")
-            #expect(line.contains("lens=\(fullLens.id)"))
-        }
+        #expect(metricString("gpuMs", in: fullPrep) == joinGPUText, "coc-prep changed gpuMs")
+        #expect(metricInt("buffers", in: fullJoin) == 7)
         #expect(metricInt("buffers", in: fullPrep) == 7)
         #expect(metricInt("buffers", in: fullCoC) == 7)
-        let arenaStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-arena ") }))
-        #expect(arenaStep.contains("alias=done"))
-        let maxCoCStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-maxcoc ") }))
-        #expect(maxCoCStep.contains("maxCoC="))
-        let releaseStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-release ") }))
-        #expect(releaseStep.contains("released=inverseDepth"))
-        let tileCountStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilecount ") }))
-        #expect(metricInt("tileRecords", in: tileCountStep) == 250 * 375)
-        #expect(metricInt("tileBytes", in: tileCountStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)
-        let tileAllocStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilealloc ") }))
-        #expect(metricInt("tileBytes", in: tileAllocStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)
-        let tileCopyStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilecopy ") }))
-        #expect(metricInt("tileRecords", in: tileCopyStep) == 250 * 375)
-        #expect(metricInt("tileBytes", in: tileCopyStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)
-        let budgetStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-budget ") }))
-        #expect(metricInt("bgSamples", in: budgetStep) != nil)
-        #expect(metricInt("fgSamples", in: budgetStep) != nil)
-        #expect(metricInt("rl", in: budgetStep) != nil)
-        let fieldStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-field ") }))
-        #expect(fieldStep.contains("field=1365x2048"))
-        #expect(fieldStep.contains("usesBokehField=true"))
+        #expect(metricString("status", in: fullPrep) == "completed")
+        #expect(metricInt("tileRecords", in: fullPrep) == 250 * 375)
+        #expect(fullPrep.contains("field=1365x2048"))
+        #expect(fullPrep.contains("lens=\(fullLens.id)"))
         // Stage 9B-Fix-3E stall regression gate: the `optical:coc-join` → `optical:coc-prep` window
         // itself must stay tiny. `elapsedMs` is measured from `cocStart` (before the PSF bake), so
         // the gap duration is the difference of the two logged elapsed values. On device this
-        // window went silent for 44–48.5 s; CI shows a few ms (budget 5 s, i.e. ~10× below the
-        // stall and generous enough for a loaded Simulator log file under parallel tests).
-        let gapElapsedValues = ([fullJoin] + fullGapLines + [fullPrep]).compactMap {
-            metricInt("elapsedMs", in: $0)
-        }
-        #expect(gapElapsedValues.count == gapStepTokens.count + 2, "missing elapsedMs on a gap line")
-        for (earlier, later) in zip(gapElapsedValues, gapElapsedValues.dropFirst()) {
-            #expect(later >= earlier, "gap elapsedMs went backwards: \(gapElapsedValues)")
-            #expect(later - earlier < 5_000, "gap step took \(later - earlier) ms: \(gapElapsedValues)")
-        }
-        let gapDurationMs = try #require(gapElapsedValues.last) - (try #require(gapElapsedValues.first))
+        // window went silent for 44–48.5 s; CI shows a few ms (budget 5 s, generous enough for a
+        // loaded Simulator log file under parallel tests).
+        let joinElapsed = try #require(metricInt("elapsedMs", in: fullJoin))
+        let prepElapsed = try #require(metricInt("elapsedMs", in: fullPrep))
+        #expect(prepElapsed >= joinElapsed, "coc-prep elapsedMs went backwards: join=\(joinElapsed) prep=\(prepElapsed)")
+        let gapDurationMs = prepElapsed - joinElapsed
         #expect(gapDurationMs < 5_000, "optical:coc-join -> optical:coc-prep took \(gapDurationMs) ms")
         // The render also reaches its terminal `optical:done` line (status=completed).
         let fullDoneLines = allLines.filter {

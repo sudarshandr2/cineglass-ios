@@ -334,40 +334,30 @@ enum AspectCropper {
     ) -> CaptureCropGeometry {
         let w = max(sourceWidth, 1)
         let h = max(sourceHeight, 1)
-        let sourceIsLandscape = w >= h
-        let desiredPortrait = isPortrait(orientation)
-        let knownOrientation = orientation != .unknown
-        let needsRotation = knownOrientation && (sourceIsLandscape != !desiredPortrait)
-        let displaySteps = needsRotation ? orientationRotationSteps(orientation) : 0
-        let cropFrameSteps = knownOrientation ? orientationRotationSteps(orientation) : 0
-        let sensorLandscape = Double(max(w, h)) / Double(max(min(w, h), 1))
         let workingLandscape = aspectLandscapeRatio.flatMap { ratio -> Double? in
             guard ratio.isFinite, ratio > 0.05 else { return nil }
             return ratio
         } ?? resolvedLandscapeAspectRatio(option: .native, lensNativeGuide: lensNativeGuide)
-        let zoom = max(1.0, cropZoomFactor.isFinite ? cropZoomFactor : 1.0)
-        let normalized = normalizedDisplayCrop(
-            workingLandscapeAspectRatio: workingLandscape,
-            rotationSteps: cropFrameSteps,
-            sensorLandscapeAspectRatio: sensorLandscape,
-            cropZoomFactor: zoom
+        // Stage 9C: one canonical `FramingGeometry` owns the normalized crop rect, output
+        // dimensions and upright rotation for live view, capture/export and Darkroom preview.
+        let framing = FramingGeometry(
+            sensorSize: FramingGeometry.PixelSize(width: w, height: h),
+            deviceOrientation: orientation,
+            lensCropZoom: cropZoomFactor,
+            aspectRatio: workingLandscape
         )
-        let rotatedWidth = (needsRotation && displaySteps % 2 == 1) ? h : w
-        let rotatedHeight = (needsRotation && displaySteps % 2 == 1) ? w : h
-        let outputWidth = max(1, Int((Double(rotatedWidth) * Double(normalized.width)).rounded()))
-        let outputHeight = max(1, Int((Double(rotatedHeight) * Double(normalized.height)).rounded()))
         return CaptureCropGeometry(
             sourceWidth: w,
             sourceHeight: h,
-            orientedWidth: rotatedWidth,
-            orientedHeight: rotatedHeight,
-            outputWidth: outputWidth,
-            outputHeight: outputHeight,
-            normalizedRect: normalized,
-            rotationSteps: displaySteps,
-            sensorLandscapeAspectRatio: sensorLandscape,
-            aspectLandscapeRatio: workingLandscape,
-            cropZoomFactor: zoom
+            orientedWidth: framing.uprightWidth,
+            orientedHeight: framing.uprightHeight,
+            outputWidth: framing.outputWidth,
+            outputHeight: framing.outputHeight,
+            normalizedRect: framing.normalizedCropRect,
+            rotationSteps: framing.rotationSteps,
+            sensorLandscapeAspectRatio: framing.sensorLandscapeAspectRatio,
+            aspectLandscapeRatio: framing.aspectRatio,
+            cropZoomFactor: framing.lensCropZoom
         )
     }
 

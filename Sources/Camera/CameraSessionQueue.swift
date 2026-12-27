@@ -19,6 +19,10 @@ final class CameraSessionQueue: @unchecked Sendable {
 
     private let queue: DispatchQueue
 
+    /// Underlying serial queue for callbacks that AVFoundation requires on a dispatch queue
+    /// (e.g. `AVCaptureSessionDeferredStartDelegate`), keeping them off the cooperative pool.
+    var callbackQueue: DispatchQueue { queue }
+
     init(label: String = "com.cineglass.camera.session") {
         queue = DispatchQueue(label: label, qos: .userInitiated)
     }

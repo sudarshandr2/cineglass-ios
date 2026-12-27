@@ -64,6 +64,15 @@ final class LivePreviewRenderer {
     private(set) var configuration = LivePreviewConfiguration()
     private(set) var lastEncodeMilliseconds: Double = 0
     private(set) var renderedFrameCount = 0
+    /// Stage 9C: fires once per session start right after the first Metal drawable presents (via
+    /// `MTLDrawable.addPresentedHandler`), triggering manual deferred photo-output start.
+    var onFirstFramePresented: (@MainActor () -> Void)?
+    private var didScheduleFirstPresented = false
+
+    /// Re-arms the first-presented callback for the next capture session start.
+    func resetPresentedGate() {
+        didScheduleFirstPresented = false
+    }
 
     init(device: MTLDevice, commandQueue: MTLCommandQueue, library: MTLLibrary) throws {
         func makeCompute(_ name: String) throws -> MTLComputePipelineState {
@@ -207,6 +216,14 @@ final class LivePreviewRenderer {
         }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         render.endEncoding()
+        if !didScheduleFirstPresented {
+            didScheduleFirstPresented = true
+            drawable.addPresentedHandler { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.onFirstFramePresented?()
+                }
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         lastEncodeMilliseconds = (CACurrentMediaTime() - start) * 1000.0

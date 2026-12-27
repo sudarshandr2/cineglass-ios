@@ -15,6 +15,12 @@ import SwiftUI
 /// sits below the status bar / Dynamic Island and every button stays tappable on device.
 struct DarkroomEditorView: View {
     let initialSessionId: UUID?
+    /// Stage 9C: upright, pre-cropped quick preview for an in-flight capture job.
+    let initialPreviewJPEGData: Data?
+    /// Exact capture sequence token for the pending quick preview (targets the right session).
+    let pendingCaptureSequence: Int?
+    /// Waits for that sequence's persisted session (or nil on failure/timeout).
+    let resolvePendingSession: (@MainActor (Int) async -> UUID?)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -26,8 +32,16 @@ struct DarkroomEditorView: View {
     @State private var showsModelInstaller = false
     @State private var showsLibrary = false
 
-    init(initialSessionId: UUID? = nil) {
+    init(
+        initialSessionId: UUID? = nil,
+        initialPreviewJPEGData: Data? = nil,
+        pendingCaptureSequence: Int? = nil,
+        resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
+    ) {
         self.initialSessionId = initialSessionId
+        self.initialPreviewJPEGData = initialPreviewJPEGData
+        self.pendingCaptureSequence = pendingCaptureSequence
+        self.resolvePendingSession = resolvePendingSession
     }
 
     var body: some View {
@@ -85,7 +99,15 @@ struct DarkroomEditorView: View {
         .animation(hudAnimation, value: darkroom.exportProgress != nil)
         .animation(bannerAnimation, value: bannerKey)
         .task {
-            await darkroom.start(initialSessionId: initialSessionId)
+            await darkroom.start(
+                initialSessionId: initialSessionId,
+                initialPreviewJPEGData: initialPreviewJPEGData,
+                pendingCaptureSequence: pendingCaptureSequence,
+                resolvePendingSession: resolvePendingSession
+            )
+        }
+        .onDisappear {
+            darkroom.cancelPendingHandoff()
         }
         .onChange(of: darkroom.renderSignature) { _, _ in
             darkroom.schedulePreview()
@@ -147,7 +169,7 @@ struct DarkroomEditorView: View {
             compareFraction: $compareFraction,
             focusPoint: darkroom.focusPoint,
             focusDistanceMeters: darkroom.resolvedFocusDistanceMeters,
-            isRendering: darkroom.isRendering,
+            isRendering: darkroom.isRendering || darkroom.isAwaitingCaptureSession,
             isEstimatingDepth: darkroom.isEstimatingDepth && darkroom.depthMap == nil,
             isDepthMapViewEnabled: darkroom.isDepthMapViewEnabled,
             depthMapImage: darkroom.depthMapPreviewImage,

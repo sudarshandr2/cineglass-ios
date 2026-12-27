@@ -15,17 +15,15 @@ struct CineGlassApp: App {
             CameraRootView()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            // Belt-and-braces app-level hook: backgrounding frees the resident Depth Pro 2
-            // MLModel immediately (weights stay on disk) alongside AppState's scenePhase hook.
+            // AppState's scenePhase hook owns the Depth Pro 2 unload on background (it defers the
+            // unload while a background capture job is still rendering under its beginBackgroundTask
+            // assertion). This app-level hook only records the lifecycle transition.
             if newPhase == .background {
                 AppSessionLogger.shared.log(
                     .system,
-                    "lifecycle: enter background — unloading Depth Pro 2",
+                    "lifecycle: enter background",
                     flushImmediately: true
                 )
-                Task {
-                    await DepthPro2CoreMLEstimator.shared.unloadModel()
-                }
             } else if newPhase == .active {
                 AppSessionLogger.shared.log(.system, "lifecycle: active")
             }

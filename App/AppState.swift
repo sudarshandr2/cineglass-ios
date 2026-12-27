@@ -83,11 +83,18 @@ final class AppState {
     /// Four capture & processing modes (Process Zero / Native Film / ProRAW Max / Apple Max).
     var captureMode: CaptureProcessingMode = .nativeFilm
     /// Requested resolution class for the next capture (`12MP` / `24MP` / `48MP`), filtered per
-    /// mode + active physical lens.
+    /// mode + active physical lens. Stage 9C strict default: always **12MP**; 24MP / 48MP only
+    /// after an explicit selection in the resolution control.
     var selectedResolution: CaptureProcessingMode.Resolution = .mp12
-    /// `true` only after the user explicitly picks a resolution class; clears the auto-48MP
-    /// optical-crop readout so an explicit override is always respected.
-    private var hasExplicitResolutionSelection = false
+    /// Stage 9C background capture queue telemetry for the thumbnail progress ring / badge.
+    var captureQueuePendingCount = 0
+    var captureQueueActiveJobCount = 0
+    var captureQueueProgress: Double = 0
+    /// Fast upright pre-framed preview of the latest capture (gallery + Darkroom handoff).
+    var lastQuickPreviewJPEGData: Data?
+    /// Bumped on every successful camera start / foreground resume so the live Metal renderer
+    /// re-arms its first-drawable-presented deferred-start callback.
+    var previewSessionGeneration = 0
     /// Physical rear camera lenses discovered on this iPhone (or the reference iPhone 17 Pro Max
     /// catalog while no camera is available, e.g. on the Simulator).
     var physicalLenses: [PhysicalLensDescriptor] = []
@@ -110,6 +117,17 @@ final class AppState {
     @ObservationIgnored private var focusToken = 0
     @ObservationIgnored private var lensSwitchGeneration = 0
     @ObservationIgnored private var isCameraSuspended = false
+    /// Stage 9C serial background capture queue (max concurrency 1, disk-spilled payloads).
+    @ObservationIgnored private let captureJobQueue = CaptureJobQueue()
+    @ObservationIgnored private var didConfigureCaptureQueue = false
+    @ObservationIgnored private var latestCaptureSequence = 0
+    @ObservationIgnored private var lastCompletedCaptureSequence = 0
+    @ObservationIgnored private var failedCaptureSequences: Set<Int> = []
+    @ObservationIgnored private var completedCaptureSessions: [Int: UUID] = [:]
+    @ObservationIgnored private var shutterGeneration = 0
+    @ObservationIgnored private var resolutionSwitchGeneration = 0
+    @ObservationIgnored private var captureBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var isAppInBackground = false
 
     /// Live Depth Pro 2 engine runtime snapshot (load state, ms, source, memory estimate).
     var depthRuntime: DepthEngineRuntimeSnapshot = .idle
@@ -171,6 +189,135 @@ final class AppState {
             supportsBayerRAW: true,
             supportsAppleProRAW: true
         ) ?? .mp12
+        installCaptureQueueHandlerIfNeeded()
+    }
+
+    // MARK: - Stage 9C background capture queue
+
+    /// Installs the queue snapshot handler once so `activeJobCount` / `pendingCount` /
+    /// `currentProgress` stay published to the viewfinder thumbnail on the MainActor.
+    private func installCaptureQueueHandlerIfNeeded() {
+        guard !didConfigureCaptureQueue else { return }
+        didConfigureCaptureQueue = true
+        let queue = captureJobQueue
+        let handler: @Sendable (CaptureJobQueue.Snapshot) -> Void = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.applyCaptureQueueSnapshot(snapshot)
+            }
+        }
+        Task {
+            await queue.setSnapshotHandler(handler)
+        }
+    }
+
+    private func applyCaptureQueueSnapshot(_ snapshot: CaptureJobQueue.Snapshot) {
+        captureQueuePendingCount = snapshot.pendingCount
+        captureQueueActiveJobCount = snapshot.activeJobCount
+        captureQueueProgress = snapshot.currentProgress
+        if snapshot.pendingCount > 0 {
+            beginCaptureBackgroundTaskIfNeeded()
+        } else {
+            // If the queue drained while the app was backgrounded, start the Depth Pro 2 unload
+            // task BEFORE releasing the background assertion (covers Process Zero / direct Apple
+            // jobs that do not unload after a master render).
+            if isAppInBackground {
+                unloadDepthModelForBackgroundIfNeeded()
+            }
+            endCaptureBackgroundTaskIfNeeded()
+        }
+    }
+
+    private func unloadDepthModelForBackgroundIfNeeded() {
+        let estimator = DepthPro2CoreMLEstimator.shared
+        Task { [weak self] in
+            await estimator.unloadModel()
+            let snapshot = await estimator.runtimeSnapshot()
+            guard let self else { return }
+            self.depthRuntime = snapshot
+        }
+    }
+
+    /// Keeps the app alive in the background until an in-flight capture finishes rendering and
+    /// saving instead of dropping it.
+    private func beginCaptureBackgroundTaskIfNeeded() {
+        guard captureBackgroundTaskID == .invalid else { return }
+        captureBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "CineGlass.CaptureQueue") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .warning,
+                    "queue:background-expired pending=\(self.captureQueuePendingCount)",
+                    flushImmediately: true
+                )
+                self.endCaptureBackgroundTaskIfNeeded()
+            }
+        }
+    }
+
+    private func endCaptureBackgroundTaskIfNeeded() {
+        guard captureBackgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(captureBackgroundTaskID)
+        captureBackgroundTaskID = .invalid
+    }
+
+    /// Stage 9C: first Metal viewfinder drawable presented — logs the cold-start milestone and
+    /// triggers the iOS 26 manual deferred photo-output start.
+    func notifyFirstViewfinderFramePresented() {
+        let camera = self.camera
+        Task {
+            await camera.notifyFirstPreviewFrame()
+        }
+    }
+
+    /// Launch metadata for the Darkroom cover: opens the most recently completed capture, or an
+    /// upright pre-framed quick preview of the in-flight capture when tapped immediately.
+    struct DarkroomLaunch: Equatable {
+        let sessionId: UUID?
+        let previewJPEGData: Data?
+        let pendingCaptureSequence: Int?
+    }
+
+    func makeDarkroomLaunch() -> DarkroomLaunch {
+        if latestCaptureSequence > lastCompletedCaptureSequence, let preview = lastQuickPreviewJPEGData {
+            return DarkroomLaunch(
+                sessionId: nil,
+                previewJPEGData: preview,
+                pendingCaptureSequence: latestCaptureSequence
+            )
+        }
+        return DarkroomLaunch(sessionId: lastCaptureSessionId, previewJPEGData: nil, pendingCaptureSequence: nil)
+    }
+
+    /// Waits until the capture job for `sequence` finishes persisting its session (or fails /
+    /// times out) so the Darkroom pending quick preview can hand off to the exact capture.
+    func waitForCaptureSession(sequence: Int, timeoutSeconds: Double = 60) async -> UUID? {
+        let deadline = ContinuousClock.now + .seconds(max(timeoutSeconds, 0.1))
+        while ContinuousClock.now < deadline {
+            if Task.isCancelled { return nil }
+            if failedCaptureSequences.contains(sequence) {
+                return nil
+            }
+            if lastCompletedCaptureSequence >= sequence, completedCaptureSessions[sequence] != nil {
+                return completedCaptureSessions[sequence]
+            }
+            if lastCompletedCaptureSequence >= sequence,
+               failedCaptureSequences.contains(sequence) {
+                return nil
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        if Task.isCancelled { return nil }
+        return failedCaptureSequences.contains(sequence) ? nil : completedCaptureSessions[sequence]
+    }
+
+    private func recordCompletedCaptureSession(sequence: Int, sessionId: UUID) {
+        completedCaptureSessions[sequence] = sessionId
+        if completedCaptureSessions.count > 64,
+           let oldest = completedCaptureSessions.keys.min() {
+            completedCaptureSessions.removeValue(forKey: oldest)
+        }
+        lastCaptureSessionId = sessionId
     }
 
     // MARK: - Lifecycle
@@ -240,9 +387,10 @@ final class AppState {
             await refreshTelemetry()
             startTelemetryPolling()
             startLiveHistogram()
+            previewSessionGeneration &+= 1
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -273,6 +421,7 @@ final class AppState {
     /// and unload the resident Depth Pro 2 `MLModel` so RAM is reclaimed immediately.
     func enterBackground() {
         isCameraSuspended = true
+        isAppInBackground = true
         telemetryTask?.cancel()
         telemetryTask = nil
         histogramTask?.cancel()
@@ -282,6 +431,9 @@ final class AppState {
         cameraStopTask = Task {
             await camera.stop()
         }
+        // While a background capture job is still rendering, keep Depth Pro 2 resident under
+        // the beginBackgroundTask assertion (the render unloads it right after the guided pass).
+        guard captureQueuePendingCount == 0 else { return }
         Task { [weak self] in
             await estimator.unloadModel()
             let snapshot = await estimator.runtimeSnapshot()
@@ -293,6 +445,7 @@ final class AppState {
     /// `scenePhase == .active`: guarded restart after a background stop. Never duplicates a
     /// concurrent startup; waits for any in-flight background stop first.
     func enterForeground() {
+        isAppInBackground = false
         guard isCameraSuspended else { return }
         isCameraSuspended = false
         guard hasStarted, !isStartInFlight else { return }
@@ -317,9 +470,8 @@ final class AppState {
             cameraError = nil
             await camera.applyStartupUpgrades()
             await refreshCameraHardwareSnapshot()
-            // Re-apply the capture mode / requested resolution after a lifecycle restart so an
-            // active Auto-48MP readout on a cropped Main-sensor lens is preserved (and explicit
-            // user resolution overrides are never rewritten).
+            // Re-apply the capture mode / requested resolution after a lifecycle restart so the
+            // strict 12MP default (or an explicit 24/48MP selection) survives the restart.
             await reapplyCaptureModeResolution()
             await refreshCameraHardwareSnapshot()
             await camera.setVideoRotationAngle(videoRotationAngle)
@@ -327,9 +479,10 @@ final class AppState {
             await refreshTelemetry()
             startTelemetryPolling()
             startLiveHistogram()
+            previewSessionGeneration &+= 1
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -597,6 +750,37 @@ final class AppState {
         let lensNativeGuide: String
     }
 
+    /// Complete immutable snapshot of everything one background capture job needs to render,
+    /// persist and save without reading live viewfinder state (the shutter has already unlocked
+    /// for the next shot).
+    private struct CaptureJobContext: Sendable {
+        let sequence: Int
+        let mode: CaptureProcessingMode
+        let pipelineMode: PipelineMode
+        let framing: CaptureFraming
+        let lens: LensProfile?
+        let stock: FilmStockProfile?
+        let legacyStock: FilmStockOption
+        let aperture: Double
+        let isFocalLengthManual: Bool
+        let manualFocusDistanceMeters: Double?
+        let filmOverrides: LabTimingOverrides
+        let filmEditSidecar: FilmEditSidecar
+        let quickPreviewJPEGData: Data?
+    }
+
+    /// Canonical `FramingGeometry` for a captured payload (single source of truth shared with the
+    /// live viewfinder crop and the upright Darkroom preview).
+    func framingGeometry(payload: CapturedFramePayload, framing: CaptureFraming) -> FramingGeometry {
+        FramingGeometry(
+            sensorSize: FramingGeometry.PixelSize(width: payload.pixelWidth, height: payload.pixelHeight),
+            deviceOrientation: framing.orientation,
+            lensCropZoom: framing.cropZoomFactor,
+            aspectRatio: framing.aspectRatio,
+            lensNativeGuide: framing.lensNativeGuide
+        )
+    }
+
     /// Snapshots the canonical framing for the shot about to be captured.
     func currentCaptureFraming() -> CaptureFraming {
         let target = controlState.targetFocalLength35mm
@@ -646,51 +830,24 @@ final class AppState {
         )
     }
 
-    /// `true` when the active lens / framing / requested class currently qualify for the implicit
-    /// Auto-48MP optical-crop readout. Single source of truth shared by `effectiveCaptureResolution`
-    /// and `isUsingAuto48MPReadout` so the log fields can never disagree with each other.
-    private var isAuto48EligibleForCurrentState: Bool {
-        let isMainSensor = activePhysicalLens.map {
-            Auto48MPReadoutPolicy.isMainSensor(kind: $0.kind, nativeFocalLength35mm: $0.nativeFocalLength35mm)
-        } ?? false
-        return Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-            mode: captureMode,
-            isMainSensor: isMainSensor,
-            nativeFocalLength35mm: activePhysicalLens?.nativeFocalLength35mm ?? activePhysicalBaseFocalMm,
-            cropZoomFactor: activeCropZoomFactor,
-            available: availableResolutionsForCaptureMode,
-            userSelectedResolutionExplicitly: hasExplicitResolutionSelection
-        )
-    }
-
-    /// Resolution class that will actually be requested by the next capture. On the 24 mm Main
-    /// sensor with a focal crop (> 1.15×) this automatically selects the 48 MP readout for
-    /// optical-quality crops (e.g. Q3 43 → ~13.5 MP after crop) unless the user explicitly picked
-    /// a resolution.
+    /// Resolution class that will actually be requested by the next capture. Stage 9C strict
+    /// 12MP default: this is always the explicitly selected class (`.mp12` unless the user picked
+    /// 24MP / 48MP), falling back only when the active lens / mode cannot offer it. No implicit
+    /// 48MP upgrade ever runs, even on cropped Main-sensor lenses (28mm @ 1.17×, 35mm @ 1.46× …).
     var effectiveCaptureResolution: CaptureProcessingMode.Resolution {
         let available = availableResolutionsForCaptureMode
-        let base: CaptureProcessingMode.Resolution
         if available.contains(selectedResolution) {
-            base = selectedResolution
-        } else if let fallback = captureMode.fallbackResolution(
+            return selectedResolution
+        }
+        if let fallback = captureMode.fallbackResolution(
             for: selectedResolution,
             supported: currentSupportedDimensions,
             supportsBayerRAW: currentSupportsBayerRAW,
             supportsAppleProRAW: currentSupportsAppleProRAW
         ), available.contains(fallback) {
-            base = fallback
-        } else {
-            base = available.last ?? selectedResolution
+            return fallback
         }
-        if isAuto48EligibleForCurrentState {
-            return .mp48
-        }
-        return base
-    }
-
-    /// `true` when the next capture will use the automatic 48 MP optical-crop readout.
-    var isUsingAuto48MPReadout: Bool {
-        isAuto48EligibleForCurrentState
+        return available.first ?? selectedResolution
     }
 
     var effectiveCaptureResolutionLabel: String {
@@ -723,8 +880,8 @@ final class AppState {
 
     /// Merges a freshly probed hardware catalog into `physicalLenses` as a high-water snapshot:
     /// RAW / depth capabilities and high-resolution frame classes previously observed on a physical
-    /// lens are never downgraded by a transient post-restart / reconfiguration probe. That keeps the
-    /// Auto-48MP decision stable across startup, capture and foreground resume.
+    /// lens are never downgraded by a transient post-restart / reconfiguration probe (so explicit
+    /// 24/48MP selection and the resolution menu stay stable across startup/resume).
     func mergePhysicalLensSnapshot(_ liveCatalog: [PhysicalLensDescriptor]) {
         guard !liveCatalog.isEmpty else { return }
         let previousByID = Dictionary(physicalLenses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -766,37 +923,20 @@ final class AppState {
         return FocalLengthMapper(geometry: geometry).map(targetFocalLength35mm: targetFocalLength35mm)
     }
 
-    /// Re-applies the current capture mode + requested resolution to `CameraActor`. Preserves an
-    /// active Auto-48MP optical-crop readout (`selectedResolution` stays at the requested 12MP
-    /// class so `effectiveCaptureResolution` keeps auto-selecting 48MP) and never overrides an
-    /// explicit user resolution choice. Shared by startup and foreground resume so a lifecycle
-    /// restart cannot silently fall back to 12MP on a cropped Main-sensor lens.
+    /// Re-applies the current capture mode + requested resolution to `CameraActor` on startup
+    /// and foreground resume. The requested class is the user's explicit selection (12MP default,
+    /// or 24MP / 48MP when chosen in the resolution control); nothing is auto-upgraded.
     @discardableResult
     func reapplyCaptureModeResolution() async -> CaptureProcessingMode.Resolution? {
         syncResolutionForCaptureMode()
-        // An implicit Auto-48MP readout must keep `selectedResolution` at its requested class
-        // (12MP) — never latch 48MP as an explicit request. If a previous reconciliation stored
-        // the implicit 48MP result, normalize it back so Auto-48MP stays implicit and consistent.
-        let auto48EligibleBefore = isAuto48EligibleForCurrentState
-        if auto48EligibleBefore, selectedResolution == .mp48, !hasExplicitResolutionSelection {
-            selectedResolution = .mp12
-        }
+        resolutionSwitchGeneration += 1
         let requested = selectedResolution
         let resolved = await camera.setCaptureMode(
             captureMode,
-            resolution: requested,
-            allowsAuto48MPReadout: !hasExplicitResolutionSelection
+            resolution: requested
         )
         if let resolved {
-            if !hasExplicitResolutionSelection, resolved == .mp48 {
-                // Implicit auto-48MP optical-crop readout: never latch 48MP into the requested
-                // class so `effectiveCaptureResolution` keeps tracking crop/lens changes live.
-                if selectedResolution == .mp48 {
-                    selectedResolution = .mp12
-                }
-            } else {
-                selectedResolution = resolved
-            }
+            selectedResolution = resolved
         }
         return resolved
     }
@@ -825,90 +965,79 @@ final class AppState {
         }
     }
 
-    /// Switches between Process Zero, Native Film, ProRAW Max, and Apple Max.
+    /// Switches between Process Zero, Native Film, ProRAW Max, and Apple Max. The strict 12MP
+    /// default is preserved across mode switches unless the user explicitly picked 24MP / 48MP.
     func setCaptureMode(_ mode: CaptureProcessingMode) {
         guard captureMode != mode else { return }
         captureMode = mode
-        hasExplicitResolutionSelection = false
         haptics.play(.manualTick)
-        syncResolutionForCaptureMode()
-        // ProRAW Max / Apple Max default to the highest resolution the lens supports.
-        switch mode {
-        case .appleProRAW, .appleMaxProcessed:
-            if let highest = availableResolutionsForCaptureMode.last {
-                selectedResolution = highest
-            }
-        case .processZero:
+        if mode == .processZero {
             selectedResolution = .mp12
-        case .nativeFilm:
-            if !availableResolutionsForCaptureMode.contains(selectedResolution),
-               let fallback = captureMode.defaultResolution(
-                   supported: currentSupportedDimensions,
-                   supportsBayerRAW: currentSupportsBayerRAW,
-                   supportsAppleProRAW: currentSupportsAppleProRAW
-               ) {
-                selectedResolution = fallback
-            }
         }
+        syncResolutionForCaptureMode()
         showPhotoSaveNotice("\(mode.displayName) · \(effectiveCaptureResolutionLabel)")
         let resolution = selectedResolution
-        let wasAuto48 = isUsingAuto48MPReadout
+        resolutionSwitchGeneration += 1
+        let generation = resolutionSwitchGeneration
         AppSessionLogger.shared.log(
             .camera,
-            "camera:mode mode=\(mode.rawValue) requested=\(resolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(wasAuto48) lens=\(activePhysicalLensSummary)",
+            "camera:mode mode=\(mode.rawValue) requested=\(resolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
             flushImmediately: true
         )
         Task {
             let resolved = await camera.setCaptureMode(mode, resolution: resolution)
-            // Keep the stored resolution at the mode default when the camera resolved an
-            // automatic 48 MP optical-crop readout; `effectiveCaptureResolution` applies it live.
-            if let resolved, !wasAuto48 || resolved == resolution {
+            guard generation == resolutionSwitchGeneration else { return }
+            if let resolved {
                 selectedResolution = resolved
             }
             await refreshCameraHardwareSnapshot()
+            guard generation == resolutionSwitchGeneration else { return }
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:mode-resolved resolved=\(resolved?.label ?? "unchanged") effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout)"
+                "camera:mode-resolved resolved=\(resolved?.label ?? "unchanged") effective=\(effectiveCaptureResolutionLabel)"
             )
         }
     }
 
     /// Selects a dynamic resolution class (`12MP` / `24MP` / `48MP`) for the active mode.
+    /// This is the ONLY path that can raise the capture resolution above the 12MP default.
     func setCaptureResolution(_ resolution: CaptureProcessingMode.Resolution) {
         let available = availableResolutionsForCaptureMode
         guard available.contains(resolution) else {
             AppSessionLogger.shared.log(
                 .camera,
                 level: .warning,
-                "camera:resolution ignored=\(resolution.label) mode=\(captureMode.rawValue) available=[\(available.map(\.label).joined(separator: ","))] effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary)",
+                "camera:resolution ignored=\(resolution.label) mode=\(captureMode.rawValue) available=[\(available.map(\.label).joined(separator: ","))] effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
                 flushImmediately: true
             )
             return
         }
-        let previousEffective = effectiveCaptureResolution
-        // Selecting the resolution class that is already in effect (e.g. confirming 12MP while an
-        // implicit Auto-48MP readout is showing 12MP requested) is a no-op and must never silently
-        // latch the explicit-override flag.
-        guard resolution != previousEffective else {
+        // Re-selecting the already requested class is a logged no-op.
+        guard resolution != selectedResolution else {
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:resolution noop=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary)",
+                "camera:resolution noop=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
                 flushImmediately: true
             )
             return
         }
-        hasExplicitResolutionSelection = true
         selectedResolution = resolution
         haptics.play(.manualTick)
         showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
         AppSessionLogger.shared.log(
             .camera,
-            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary)",
+            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
             flushImmediately: true
         )
         let mode = captureMode
+        resolutionSwitchGeneration += 1
+        let generation = resolutionSwitchGeneration
         Task {
-            _ = await camera.setCaptureMode(mode, resolution: resolution, allowsAuto48MPReadout: false)
+            let resolved = await camera.setCaptureMode(mode, resolution: resolution)
+            guard generation == resolutionSwitchGeneration else { return }
+            if let resolved {
+                selectedResolution = resolved
+            }
             await refreshCameraHardwareSnapshot()
         }
     }
@@ -1728,30 +1857,52 @@ final class AppState {
             )
             return
         }
+        installCaptureQueueHandlerIfNeeded()
         isCapturing = true
+        shutterGeneration += 1
+        let shutterGen = shutterGeneration
+        let tapTime = ContinuousClock.now
         let mode = captureMode
         let resolution = effectiveCaptureResolution
+        // A newer shutter press supersedes the previous capture's quick preview until its own
+        // upright pre-framed preview has been decoded below.
+        lastQuickPreviewJPEGData = nil
         // Snapshot the canonical framing ONCE for this shot: the render request and the persisted
         // Darkroom session share these exact values on every capture mode.
         let framing = currentCaptureFraming()
+        let lensSnapshot = selectedLens
+        let stockSnapshot = selectedFilmStockProfile
+        let legacyStockSnapshot = selectedFilmStock
+        let apertureSnapshot = controlState.aperture
+        let manualFocalSnapshot = controlState.isFocalLengthManual
+        let manualFocusSnapshot = controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil
+        let overridesSnapshot = filmTimingOverrides()
+        let sidecarSnapshot = makeFilmEditSidecar()
+        let pipelineModeSnapshot = pipelineMode
+        latestCaptureSequence += 1
+        let captureSequence = latestCaptureSequence
         ActionBreadcrumb.write("capture:prepare")
         AppSessionLogger.shared.log(
             .capture,
-            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) requested=\(selectedResolution.label) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineMode.pipelineTag)",
+            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineModeSnapshot.pipelineTag)",
             flushImmediately: true
         )
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             defer {
-                isCapturing = false
-                ActionBreadcrumb.finish()
+                // Stage 9C safety net: any error path still unlocks THIS shutter attempt, never
+                // a newer capture that started after the early unlock.
+                if shutterGeneration == shutterGen {
+                    isCapturing = false
+                    ActionBreadcrumb.finish()
+                }
             }
             do {
                 ActionBreadcrumb.write("capture:photo")
                 let payload = try await camera.capturePhoto(
                     state: controlState,
                     mode: mode,
-                    resolution: resolution,
-                    allowsAuto48MPReadout: !hasExplicitResolutionSelection
+                    resolution: resolution
                 )
                 cameraError = nil
                 AppSessionLogger.shared.log(
@@ -1759,24 +1910,82 @@ final class AppState {
                     "capture:photo-ok frame=\(payload.pixelWidth)x\(payload.pixelHeight) raw=\(payload.rawDNGData?.count ?? 0)B heif=\(payload.heifData?.count ?? 0)B depth=\(payload.depthMapData?.count ?? 0)B",
                     flushImmediately: true
                 )
-                ActionBreadcrumb.write(
-                    mode == .nativeFilm ? "capture:render-nativefilm" : "capture:render-\(mode.rawValue)"
+                // Stage 9C single-source-of-truth framing: the exact FramingGeometry shared by
+                // the live viewfinder and the capture/export crop, logged for parity checks.
+                let geometry = framingGeometry(payload: payload, framing: framing)
+                Self.logCaptureFraming(
+                    geometry: geometry,
+                    liveAspect: camera.frameBroker.latestFrameLandscapeAspectRatio ?? geometry.sensorLandscapeAspectRatio
                 )
-                switch mode {
-                case .processZero:
-                    await captureProcessZero(payload: payload, framing: framing)
-                case .nativeFilm:
-                    if pipelineMode == .filmOnly {
-                        await renderAndSaveFilmV2(payload: payload, framing: framing)
+                // Fast upright pre-framed preview thumbnail for the gallery button and Darkroom.
+                let previewSource = payload.heifData ?? payload.rawDNGData
+                var quickPreview: Data?
+                if let previewSource {
+                    if let framed = await ThumbnailDecoder.shared.makeFramedPreviewJPEGData(
+                        from: previewSource,
+                        framing: geometry,
+                        maxPixelSize: 640
+                    ) {
+                        quickPreview = framed
                     } else {
-                        await renderAndSaveMaster(payload: payload, framing: framing)
+                        quickPreview = await ThumbnailDecoder.shared.makeThumbnailJPEGData(
+                            from: previewSource,
+                            maxPixelSize: 320
+                        )
                     }
-                case .appleProRAW, .appleMaxProcessed:
-                    await saveDirectAppleCapture(payload: payload, mode: mode, framing: framing)
                 }
-                ActionBreadcrumb.write("capture:done")
+                if captureSequence == latestCaptureSequence {
+                    lastCapture = CaptureSummary(payload: payload)
+                    if let quickPreview {
+                        lastThumbnailData = quickPreview
+                        lastQuickPreviewJPEGData = quickPreview
+                    }
+                }
+                let context = CaptureJobContext(
+                    sequence: captureSequence,
+                    mode: mode,
+                    pipelineMode: pipelineModeSnapshot,
+                    framing: framing,
+                    lens: lensSnapshot,
+                    stock: stockSnapshot,
+                    legacyStock: legacyStockSnapshot,
+                    aperture: apertureSnapshot,
+                    isFocalLengthManual: manualFocalSnapshot,
+                    manualFocusDistanceMeters: manualFocusSnapshot,
+                    filmOverrides: overridesSnapshot,
+                    filmEditSidecar: sidecarSnapshot,
+                    quickPreviewJPEGData: quickPreview
+                )
+                // Stage 9C: unlock the shutter immediately (< 250 ms after capture:photo-ok)
+                // before spilling the payload to disk and enqueueing the background render.
+                let unlockMs = Int(Self.milliseconds(from: tapTime, to: ContinuousClock.now).rounded())
+                if shutterGeneration == shutterGen {
+                    isCapturing = false
+                    ActionBreadcrumb.write("capture:enqueue")
+                }
+                _ = try await captureJobQueue.enqueue(
+                    payload: payload,
+                    mode: mode,
+                    framing: geometry,
+                    unlockMs: unlockMs
+                ) { [weak self] handle, progress in
+                    do {
+                        // Read the spilled RAW/HEIF/depth buffers off the MainActor (this closure
+                        // runs on the CaptureJobQueue actor's executor) before hopping to render.
+                        let payload = try handle.loadPayload()
+                        guard let self else { return }
+                        await self.processCaptureJob(payload: payload, context: context, progress: progress)
+                    } catch {
+                        await self?.handleCaptureJobFailure(error, context: context)
+                        throw error
+                    }
+                }
+                if shutterGeneration == shutterGen {
+                    ActionBreadcrumb.write("capture:done")
+                }
                 await refreshTelemetry()
             } catch {
+                failedCaptureSequences.insert(captureSequence)
                 let message = (error as? CameraError)?.errorDescription ?? error.localizedDescription
                 captureError = message
                 AppSessionLogger.shared.log(
@@ -1786,6 +1995,73 @@ final class AppState {
                     flushImmediately: true
                 )
             }
+        }
+    }
+
+    /// Logs the single-source-of-truth framing geometry used for this capture (viewfinder and
+    /// export crop are the same normalized rect; `videoAspect` / `sensorAspect` confirm the live
+    /// 4:3 video format and photo format share one field of view).
+    private nonisolated static func logCaptureFraming(geometry: FramingGeometry, liveAspect: Double) {
+        func rectText(_ rect: CGRect) -> String {
+            String(format: "%.4f,%.4f,%.4f,%.4f", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+        }
+        AppSessionLogger.shared.log(
+            .camera,
+            "framing:capture viewfinderRect=\(rectText(geometry.viewfinderRect)) cropRect=\(rectText(geometry.normalizedCropRect)) orientation=\(geometry.deviceOrientation.rawValue) dims=\(geometry.outputWidth)x\(geometry.outputHeight) sensor=\(geometry.sensorSize.width)x\(geometry.sensorSize.height) zoom=\(String(format: "%.4f", geometry.lensCropZoom)) aspect=\(String(format: "%.4f", geometry.aspectRatio)) photoAspect=\(String(format: "%.4f", geometry.sensorLandscapeAspectRatio)) videoAspect=\(String(format: "%.4f", liveAspect))",
+            flushImmediately: true
+        )
+    }
+
+    /// Runs one spilled capture job strictly serially on `CaptureJobQueue` (max concurrency 1):
+    /// reloads the payload from disk, dispatches through the active mode renderer and updates
+    /// queue progress (0...1). The queue deletes the temp directory afterwards.
+    private func processCaptureJob(
+        payload: CapturedFramePayload,
+        context: CaptureJobContext,
+        progress: @escaping CaptureJobQueue.ProgressHandler
+    ) async {
+        ActionBreadcrumb.write(
+            context.mode == .nativeFilm ? "capture:render-nativefilm" : "capture:render-\(context.mode.rawValue)"
+        )
+        await progress(0.04)
+        switch context.mode {
+        case .processZero:
+            await captureProcessZero(payload: payload, context: context, progress: progress)
+        case .nativeFilm:
+            if context.pipelineMode == .filmOnly {
+                await renderAndSaveFilmV2(payload: payload, context: context, progress: progress)
+            } else {
+                await renderAndSaveMaster(payload: payload, context: context, progress: progress)
+            }
+        case .appleProRAW, .appleMaxProcessed:
+            await saveDirectAppleCapture(payload: payload, context: context, progress: progress)
+        }
+        await progress(1.0)
+        ActionBreadcrumb.write("capture:done")
+    }
+
+    private func handleCaptureJobFailure(_ error: Error, context: CaptureJobContext) {
+        failedCaptureSequences.insert(context.sequence)
+        captureError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        AppSessionLogger.shared.log(
+            .capture,
+            level: .error,
+            "capture:job-failed mode=\(context.mode.rawValue) \(error.localizedDescription)",
+            flushImmediately: true
+        )
+    }
+
+    /// Publishes a completed job's summary/thumbnail only when it still belongs to the newest
+    /// shutter press, so a slower older job can never overwrite a newer capture's quick preview.
+    private func publishCaptureCompletion(
+        context: CaptureJobContext,
+        summary: CaptureSummary,
+        thumbnailData: Data?
+    ) {
+        guard context.sequence == latestCaptureSequence else { return }
+        lastCapture = summary
+        if let thumbnailData {
+            lastThumbnailData = thumbnailData
         }
     }
 
@@ -1814,7 +2090,11 @@ final class AppState {
 
     /// Process Zero (Halide-style pure linear RAW): untouched 12-bit Bayer DNG + linear developed
     /// Process Zero HEIF are saved paired to Photos and persisted to the Darkroom session store.
-    private func captureProcessZero(payload: CapturedFramePayload, framing: CaptureFraming) async {
+    private func captureProcessZero(
+        payload: CapturedFramePayload,
+        context: CaptureJobContext,
+        progress: @escaping CaptureJobQueue.ProgressHandler
+    ) async {
         guard let pipeline = ProcessZeroPipeline.shared else {
             AppSessionLogger.shared.log(
                 .capture,
@@ -1822,10 +2102,14 @@ final class AppState {
                 "capture:process-zero unavailable — Metal engine missing; saving RAW capture",
                 flushImmediately: true
             )
-            lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
-            lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, directMode: .processZero),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
             showPhotoSaveNotice("Process Zero Metal engine unavailable · saving RAW capture.")
+            await progress(0.70)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
@@ -1836,6 +2120,7 @@ final class AppState {
         }
         let render: ProcessZeroRenderOutput
         do {
+            await progress(0.10)
             render = try await pipeline.render(payload: payload)
         } catch {
             AppSessionLogger.shared.log(
@@ -1844,10 +2129,14 @@ final class AppState {
                 "capture:process-zero render failed — \(error.localizedDescription); RAW capture saved",
                 flushImmediately: true
             )
-            lastCapture = CaptureSummary(payload: payload, directMode: .processZero)
-            lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, directMode: .processZero),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
             showPhotoSaveNotice("Process Zero render failed · RAW capture saved.")
+            await progress(0.70)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
@@ -1856,9 +2145,14 @@ final class AppState {
             )
             return
         }
-        lastCapture = CaptureSummary(payload: payload, processZero: render)
-        lastThumbnailData = render.encodedData ?? payload.heifData
-        await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+        await progress(0.72)
+        publishCaptureCompletion(
+            context: context,
+            summary: CaptureSummary(payload: payload, processZero: render),
+            thumbnailData: render.encodedData ?? context.quickPreviewJPEGData
+        )
+        await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+        await progress(0.86)
         await saveCaptureToPhotos(
             encodedData: render.encodedData ?? payload.heifData,
             rawDNGData: payload.rawDNGData,
@@ -1869,12 +2163,22 @@ final class AppState {
 
     /// Apple ProRAW Max / Apple Max Processed: saves Apple's own untouched DNG (up to 48MP) or
     /// processed 10-bit HEIF/JPEG directly to Photos and persists the session for the Darkroom.
-    private func saveDirectAppleCapture(payload: CapturedFramePayload, mode: CaptureProcessingMode, framing: CaptureFraming) async {
-        lastCapture = CaptureSummary(payload: payload, directMode: mode)
+    private func saveDirectAppleCapture(
+        payload: CapturedFramePayload,
+        context: CaptureJobContext,
+        progress: @escaping CaptureJobQueue.ProgressHandler
+    ) async {
+        let mode = context.mode
         switch mode {
         case .appleProRAW:
-            lastThumbnailData = payload.heifData ?? payload.rawDNGData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, directMode: mode),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await progress(0.35)
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+            await progress(0.65)
             let hasRAW = payload.rawDNGData?.isEmpty == false
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
@@ -1883,8 +2187,14 @@ final class AppState {
                 missingDataNotice: "ProRAW capture contained no image data."
             )
         case .appleMaxProcessed:
-            lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, directMode: mode),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await progress(0.35)
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+            await progress(0.65)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: nil,
@@ -1962,10 +2272,15 @@ final class AppState {
     /// publishes the rendered preview and summary, then saves the encoded
     /// HEIC/JPEG + custom EXIF (`"pipeline": "Optical23+FilmV2"`) through PhotoKit.
     /// Falls back to the Stage 4 Film-only path when the master pipeline is unavailable.
-    private func renderAndSaveMaster(payload: CapturedFramePayload, framing: CaptureFraming) async {
+    private func renderAndSaveMaster(
+        payload: CapturedFramePayload,
+        context: CaptureJobContext,
+        progress jobProgress: @escaping CaptureJobQueue.ProgressHandler
+    ) async {
+        let framing = context.framing
         guard
-            let stock = selectedFilmStockProfile,
-            let lens = selectedLens,
+            let stock = context.stock,
+            let lens = context.lens,
             let coordinator = MasterRenderCoordinator.shared
         else {
             AppSessionLogger.shared.log(
@@ -1974,7 +2289,7 @@ final class AppState {
                 "capture:render-fallback master coordinator/stock/lens unavailable — using Film V2 path",
                 flushImmediately: true
             )
-            await renderAndSaveFilmV2(payload: payload, framing: framing)
+            await renderAndSaveFilmV2(payload: payload, context: context, progress: jobProgress)
             return
         }
         let tracker = CaptureStageTracker()
@@ -1983,17 +2298,19 @@ final class AppState {
         // first Stage 6 progress event is the exact moment the 23-stage optical graph begins.
         let progress: @Sendable (OpticalStageProgress) -> Void = { event in
             if event.stage == 6 { tracker.mark("optical") }
+            let mapped = 0.10 + 0.65 * (Double(min(max(event.stage, 1), 23)) / 23.0)
+            Task { await jobProgress(mapped) }
         }
         let request = RenderRequest(
-            mode: pipelineMode,
+            mode: context.pipelineMode,
             stock: stock,
             lens: lens,
-            aperture: controlState.aperture,
-            manualFocalLengthMM: controlState.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
-            manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
+            aperture: context.aperture,
+            manualFocalLengthMM: context.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
+            manualFocusDistanceMeters: context.manualFocusDistanceMeters,
             focusTapX: nil,
             focusTapY: nil,
-            overrides: filmTimingOverrides(),
+            overrides: context.filmOverrides,
             qualityTier: .fullCinemaExport,
             applyGlare: true,
             applyDistortion: true,
@@ -2019,21 +2336,26 @@ final class AppState {
             AppSessionLogger.shared.log(
                 .capture,
                 level: .error,
-                "capture:render-failed master pipeline mode=\(pipelineMode.pipelineTag) — \(error.localizedDescription); falling back to Film V2",
+                "capture:render-failed master pipeline mode=\(context.pipelineMode.pipelineTag) — \(error.localizedDescription); falling back to Film V2",
                 flushImmediately: true
             )
-            await renderAndSaveFilmV2(payload: payload, framing: framing, stage: tracker)
+            await renderAndSaveFilmV2(payload: payload, context: context, progress: jobProgress, stage: tracker)
             return
         }
+        await jobProgress(0.80)
         // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
         // encoding / session persistence so peak RAM stays under the jetsam budget.
         let estimator = DepthPro2CoreMLEstimator.shared
         await estimator.unloadModel()
         depthRuntime = await estimator.runtimeSnapshot()
-        lastCapture = CaptureSummary(payload: payload, filmStock: stock, master: result)
-        lastThumbnailData = result.encodedData ?? payload.heifData
+        publishCaptureCompletion(
+            context: context,
+            summary: CaptureSummary(payload: payload, filmStock: stock, master: result),
+            thumbnailData: result.encodedData ?? context.quickPreviewJPEGData
+        )
         tracker.mark("save")
-        await persistCaptureSession(payload: payload, depthMap: result.depthMap, framing: framing)
+        await persistCaptureSession(payload: payload, depthMap: result.depthMap, context: context)
+        await jobProgress(0.90)
         await saveCaptureToPhotos(
             encodedData: result.encodedData,
             rawDNGData: payload.rawDNGData,
@@ -2072,11 +2394,19 @@ final class AppState {
     ///
     /// If the first attempt fails (e.g. an over-sized / malformed preview payload), retries once
     /// with only the RAW / companion source bytes so every capture is still listed.
-    private func persistCaptureSession(payload: CapturedFramePayload, depthMap: MetricDepthMap?, framing: CaptureFraming) async {
-        let lensID = selectedLens?.id ?? payload.metadata.lensID
-        let stockID = selectedFilmStockProfile?.id ?? selectedFilmStock.rawValue
-        let overrides = filmTimingOverrides()
-        let focusMeters = controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil
+    private func persistCaptureSession(
+        payload: CapturedFramePayload,
+        depthMap: MetricDepthMap?,
+        context: CaptureJobContext
+    ) async {
+        defer {
+            lastCompletedCaptureSequence = max(lastCompletedCaptureSequence, context.sequence)
+        }
+        let framing = context.framing
+        let lensID = context.lens?.id ?? payload.metadata.lensID
+        let stockID = context.stock?.id ?? context.legacyStock.rawValue
+        let overrides = context.filmOverrides
+        let focusMeters = context.manualFocusDistanceMeters
         let depthTelemetry: DepthSessionTelemetry?
         if let depthMap {
             let snapshot = await DepthPro2CoreMLEstimator.shared.runtimeSnapshot()
@@ -2088,15 +2418,15 @@ final class AppState {
             let record = try await sessionStore.saveCaptureSession(
                 payload: payload,
                 depthMap: depthMap,
-                previewJPEGData: lastThumbnailData,
+                previewJPEGData: context.quickPreviewJPEGData,
                 lensId: lensID,
-                aperture: controlState.aperture,
+                aperture: context.aperture,
                 focusPoint: nil,
                 focusDistanceMeters: focusMeters,
                 filmStockId: stockID,
                 labTimingOverrides: overrides,
-                pipelineMode: pipelineMode,
-                filmEditSidecar: makeFilmEditSidecar(),
+                pipelineMode: context.pipelineMode,
+                filmEditSidecar: context.filmEditSidecar,
                 depthTelemetry: depthTelemetry,
                 targetFocalLengthMm: framing.targetFocalLengthMm,
                 physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
@@ -2104,7 +2434,7 @@ final class AppState {
                 aspectRatio: framing.aspectRatio,
                 captureOrientation: framing.orientation
             )
-            lastCaptureSessionId = record.id
+            recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
         } catch {
             do {
                 let record = try await sessionStore.saveCaptureSession(
@@ -2112,22 +2442,23 @@ final class AppState {
                     depthMap: nil,
                     previewJPEGData: nil,
                     lensId: lensID,
-                    aperture: controlState.aperture,
+                    aperture: context.aperture,
                     focusPoint: nil,
                     focusDistanceMeters: focusMeters,
                     filmStockId: stockID,
                     labTimingOverrides: overrides,
-                    pipelineMode: pipelineMode,
-                    filmEditSidecar: makeFilmEditSidecar(),
+                    pipelineMode: context.pipelineMode,
+                    filmEditSidecar: context.filmEditSidecar,
                     targetFocalLengthMm: framing.targetFocalLengthMm,
                     physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
                     cropZoomFactor: framing.cropZoomFactor,
                     aspectRatio: framing.aspectRatio,
                     captureOrientation: framing.orientation
                 )
-                lastCaptureSessionId = record.id
+                recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
             } catch {
                 // Session caching is best-effort; the capture is still rendered and saved to Photos.
+                failedCaptureSequences.insert(context.sequence)
             }
         }
     }
@@ -2138,23 +2469,29 @@ final class AppState {
     /// failure never drops the captured preview.
     private func renderAndSaveFilmV2(
         payload: CapturedFramePayload,
-        framing: CaptureFraming,
+        context: CaptureJobContext,
+        progress: @escaping CaptureJobQueue.ProgressHandler,
         stage existingTracker: CaptureStageTracker? = nil
     ) async {
+        let framing = context.framing
         let tracker = existingTracker ?? CaptureStageTracker()
         let breadcrumb: @Sendable (String) -> Void = { stage in tracker.mark(stage) }
-        guard let stock = selectedFilmStockProfile, let pipeline = FilmPipeline.shared else {
+        guard let stock = context.stock, let pipeline = FilmPipeline.shared else {
             captureError = "Film V2 Metal engine unavailable · showing RAW preview."
             AppSessionLogger.shared.log(
                 .capture,
                 level: .error,
-                "capture:film-v2 unavailable (stock=\(selectedFilmStockProfile != nil) pipeline=\(FilmPipeline.shared != nil)) — showing RAW preview",
+                "capture:film-v2 unavailable (stock=\(context.stock != nil) pipeline=\(FilmPipeline.shared != nil)) — showing RAW preview",
                 flushImmediately: true
             )
-            lastCapture = CaptureSummary(payload: payload)
-            lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
             showPhotoSaveNotice("Film V2 Metal engine unavailable · showing RAW preview.")
+            await progress(0.70)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
@@ -2163,17 +2500,17 @@ final class AppState {
             )
             return
         }
-        let overrides = filmTimingOverrides()
+        let overrides = context.filmOverrides
         // Route `.filmOnly` through the master coordinator when available so the exact centered
         // focal + aspect crop persisted with the session is applied identically to Darkroom/export.
-        if let coordinator = MasterRenderCoordinator.shared, let lens = selectedLens {
+        if let coordinator = MasterRenderCoordinator.shared, let lens = context.lens {
             let request = RenderRequest(
                 mode: .filmOnly,
                 stock: stock,
                 lens: lens,
-                aperture: controlState.aperture,
-                manualFocalLengthMM: controlState.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
-                manualFocusDistanceMeters: controlState.focusMode == .manual ? controlState.focusDistanceMeters : nil,
+                aperture: context.aperture,
+                manualFocalLengthMM: context.isFocalLengthManual ? framing.targetFocalLengthMm : nil,
+                manualFocusDistanceMeters: context.manualFocusDistanceMeters,
                 focusTapX: nil,
                 focusTapY: nil,
                 overrides: overrides,
@@ -2188,16 +2525,22 @@ final class AppState {
                 fullFrameFocalLength35mm: framing.physicalBaseFocalMm
             )
             do {
+                await progress(0.12)
                 let result = try await coordinator.render(
                     payload: payload,
                     request: request,
                     breadcrumb: breadcrumb
                 )
                 if let film = result.filmRender {
-                    lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: film)
-                    lastThumbnailData = film.encodedData ?? payload.heifData
+                    await progress(0.78)
+                    publishCaptureCompletion(
+                        context: context,
+                        summary: CaptureSummary(payload: payload, filmStock: stock, render: film),
+                        thumbnailData: film.encodedData ?? context.quickPreviewJPEGData
+                    )
                     tracker.mark("save")
-                    await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+                    await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+                    await progress(0.90)
                     await saveCaptureToPhotos(
                         encodedData: film.encodedData,
                         rawDNGData: payload.rawDNGData,
@@ -2225,6 +2568,7 @@ final class AppState {
         }
         let render: FilmRenderOutput
         do {
+            await progress(0.12)
             render = try await pipeline.render(
                 payload: payload,
                 stock: stock,
@@ -2239,10 +2583,14 @@ final class AppState {
                 "capture:film-v2 render failed — \(error.localizedDescription)",
                 flushImmediately: true
             )
-            lastCapture = CaptureSummary(payload: payload)
-            lastThumbnailData = payload.heifData
-            await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload),
+                thumbnailData: context.quickPreviewJPEGData
+            )
+            await persistCaptureSession(payload: payload, depthMap: nil, context: context)
             showPhotoSaveNotice("Film V2 render failed · showing RAW preview.")
+            await progress(0.70)
             await saveCaptureToPhotos(
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
@@ -2252,16 +2600,28 @@ final class AppState {
             return
         }
 
-        lastCapture = CaptureSummary(payload: payload, filmStock: stock, render: render)
-        lastThumbnailData = render.encodedData ?? payload.heifData
+        await progress(0.78)
+        publishCaptureCompletion(
+            context: context,
+            summary: CaptureSummary(payload: payload, filmStock: stock, render: render),
+            thumbnailData: render.encodedData ?? context.quickPreviewJPEGData
+        )
         tracker.mark("save")
-        await persistCaptureSession(payload: payload, depthMap: nil, framing: framing)
+        await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+        await progress(0.90)
         await saveCaptureToPhotos(
             encodedData: render.encodedData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: false,
             missingDataNotice: "Film V2 rendered, but export encoding failed."
         )
+    }
+
+    private static func milliseconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
+        let components = start.duration(to: end).components
+        let seconds = Double(components.seconds) * 1_000.0
+        let attoseconds = Double(components.attoseconds) / 1_000_000_000_000_000.0
+        return seconds + attoseconds
     }
 
     private func showPhotoSaveNotice(_ message: String) {

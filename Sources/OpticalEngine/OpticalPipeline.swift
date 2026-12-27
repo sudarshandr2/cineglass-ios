@@ -1437,32 +1437,14 @@ actor OpticalPipeline {
             recorderStage: "coc",
             details: "join=resumed dims=\(width)x\(height) lens=\(request.lens.id) tiles=\(cocResult.tileCols)x\(cocResult.tileRows) focus=\(String(format: "%.2f", cocResult.focusDistanceMeters))m guided=\(String(format: "%.2f", guidedStrength))"
         )
-        // Stage 9B-Fix-3E: fine-grained flush-immediate sub-breadcrumbs for EVERY discrete step
-        // between `optical:coc-join` and `optical:coc-prep` (full exports only, same scope as
-        // `coc:*`). This window is pure synchronous CPU code with zero GPU submissions; one line
-        // per step means a future device stall inside it can never be a black box again.
-        let logsGapSteps = qualityTier == .fullCinemaExport
-        func logGapStep(_ step: String, _ extra: String = "") {
-            guard logsGapSteps else { return }
-            let suffix = extra.isEmpty ? "" : " \(extra)"
-            Self.logOpticalStage(
-                "coc-gap-\(step)",
-                elapsedMilliseconds: Self.milliseconds(from: cocStart, to: clock.now),
-                recorder: recorder,
-                recorderStage: "coc",
-                details: "dims=\(width)x\(height) lens=\(request.lens.id)\(suffix)"
-            )
-        }
         // The pre-Stage 6 guided depth texture has been consumed by the CoC engine; release its
         // heap slice immediately for the Stage 10–23 transients (the shared preview copy stays
         // readable for the Darkroom Depth Map View).
         if !request.captureRefinedDepth {
             arena.makeAliasable([depthTexture])
         }
-        logGapStep("arena", "alias=\(request.captureRefinedDepth ? "skipped" : "done")")
         emit(progress, 8, "Refining Depth & Computing Signed CoC")
         emit(progress, 9, "Bounding & Dilating Per-Tile PSF Radii")
-        logGapStep("emit", "progress=8,9")
 
         guard cocResult.width == width, cocResult.height == height else {
             throw OpticalPipelineError.invalidInput("CoC engine output dimensions changed unexpectedly.")
@@ -1473,7 +1455,6 @@ actor OpticalPipeline {
         let shortEdge = min(width, height)
         let physicalMaxCoCPx = max(Float(shortEdge) * 0.12, 2.0)
         let maxCoCPx = min(Float(cocResult.maxCoCPx), physicalMaxCoCPx)
-        logGapStep("maxcoc", "maxCoC=\(String(format: "%.1f", maxCoCPx)) physical=\(String(format: "%.1f", physicalMaxCoCPx))")
         // Drop the Stage 8 refined inverse-depth texture (96 MB at 24 MP): Stages 10–23 only
         // consume `cocPxTexture`. `dummyLayerTexture` is a 1×1 placeholder, never read.
         cocResult = replacingCoCTextures(
@@ -1481,19 +1462,14 @@ actor OpticalPipeline {
             inverseDepthTexture: dummyLayerTexture,
             cocTexture: cocResult.cocPxTexture
         )
-        logGapStep("release", "released=inverseDepth")
         let focusDistanceMeters = cocResult.focusDistanceMeters
         let usedManualFocus = cocResult.usedManualFocus
-        // Stage 9B-Fix-3E: copy the (already bounded) tile-bounds table into its shared MTLBuffer
-        // through plain, closure-free, aliasing-free steps. Each statement is named by its own
-        // flush-immediate sub-breadcrumb so a Release (`-O`) stall at this spot is attributable to
-        // one exact statement (`tilecount` → `tilealloc` → `tilecopy`).
+        // Copy the (already bounded) tile-bounds table into its shared MTLBuffer through plain,
+        // closure-free, aliasing-free steps (Stage 9B-Fix-3E Release `-O` hang fix).
         let dilatedTileBounds = cocResult.dilatedTileBounds
         let tileBoundsRecordCount = dilatedTileBounds.count
         let tileBoundsByteCount = tileBoundsRecordCount * MemoryLayout<TileBoundsRecord>.stride
-        logGapStep("tilecount", "tileRecords=\(tileBoundsRecordCount) tileBytes=\(tileBoundsByteCount)")
         let tileBoundsBuffer = try buffers.make(length: max(tileBoundsByteCount, 1))
-        logGapStep("tilealloc", "tileBytes=\(tileBoundsByteCount)")
         if tileBoundsRecordCount > 0 {
             let destination = tileBoundsBuffer.contents().bindMemory(
                 to: TileBoundsRecord.self,
@@ -1503,7 +1479,6 @@ actor OpticalPipeline {
                 destination[index] = dilatedTileBounds[index]
             }
         }
-        logGapStep("tilecopy", "tileRecords=\(tileBoundsRecordCount) tileBytes=\(tileBoundsByteCount)")
 
         // Sampling configuration: MemoryBudgetMonitor scales full export; interactive is 64/48.
         let budgetTier = budgetSnapshot.tier
@@ -1513,7 +1488,6 @@ actor OpticalPipeline {
         let foregroundSamples = request.foregroundSamples
             ?? (qualityTier.isInteractive ? qualityTier.foregroundGatherSamples : min(qualityTier.fullForegroundSamples, budgetSamples.foreground))
         let rlIterations = request.rlIterations ?? qualityTier.rlIterations
-        logGapStep("budget", "tier=\(budgetTier.rawValue) bgSamples=\(backgroundSamples) fgSamples=\(foregroundSamples) rl=\(rlIterations)")
 
         // Stage 9B-Fix-2D: reduced-resolution bokeh field policy. At 4000×6000 (24 MP) the naive
         // full-res Stages 15/19 gather (448/384 taps × 24 M px) is ~11 billion samples in ONE
@@ -1524,10 +1498,9 @@ actor OpticalPipeline {
         let usesBokehField = fieldScale < 0.999
         let fieldWidth = max(Int((Double(width) * fieldScale).rounded()), 1)
         let fieldHeight = max(Int((Double(height) * fieldScale).rounded()), 1)
-        logGapStep("field", "field=\(fieldWidth)x\(fieldHeight) fieldScale=\(String(format: "%.4f", fieldScale)) usesBokehField=\(usesBokehField)")
 
-        // Final pre-`optical:coc` breadcrumb: arena alias, tile-bounds copy and sampling/field
-        // policy all completed with ZERO additional GPU command buffers in this gap.
+        // Pre-`optical:coc` breadcrumb: arena alias, tile-bounds copy and sampling/field policy
+        // all completed with ZERO additional GPU command buffers in the `coc-join` → `coc-prep` window.
         Self.logOpticalStage(
             "coc-prep",
             elapsedMilliseconds: Self.milliseconds(from: cocStart, to: clock.now),
