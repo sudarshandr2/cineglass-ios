@@ -929,6 +929,12 @@ actor OpticalPipeline {
     ) async throws -> OpticalRenderResult {
         let start = ContinuousClock.now
         let recorder = OpticalTelemetryRecorder()
+        let apertureText = request.aperture.map { String(format: "%.2f", $0) } ?? "open"
+        AppSessionLogger.shared.log(
+            .capture,
+            "optical:enter dims=\(request.linearTexture.width)x\(request.linearTexture.height) lens=\(request.lens.id) aperture=\(apertureText) tier=\(request.qualityTier.rawValue) guided=\(String(format: "%.2f", request.guidedDepthUpsampleStrength)) unloadAfterGuided=\(request.unloadDepthModelAfterGuided) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+            flushImmediately: true
+        )
         do {
             return try await OpticalTelemetryContext.$recorder.withValue(recorder) {
                 try await self.performRender(request: request, progress: progress, recorder: recorder)
@@ -953,6 +959,7 @@ actor OpticalPipeline {
         let clock = ContinuousClock()
         let totalStart = clock.now
         var stageStart = totalStart
+        let apertureText = request.aperture.map { String(format: "%.2f", $0) } ?? "open"
         let sourceWidth = request.linearTexture.width
         let sourceHeight = request.linearTexture.height
         guard sourceWidth > 0, sourceHeight > 0 else {
@@ -1037,6 +1044,11 @@ actor OpticalPipeline {
             width = targetWidth
             height = targetHeight
         }
+        AppSessionLogger.shared.log(
+            .capture,
+            "optical:setup dims=\(width)x\(height) source=\(sourceWidth)x\(sourceHeight) tier=\(qualityTier.rawValue) depth=\(depthMap.width)x\(depthMap.height) depthSource=\(depthMap.source.rawValue) guided=\(String(format: "%.2f", request.guidedDepthUpsampleStrength)) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+            flushImmediately: true
+        )
 
         // --- Pre-Stage 6: RGB-guided depth edge upsampling ----------------------
         // Refine the coarse Depth Pro 2 metric depth map against the full-resolution cropped RGB
@@ -1123,6 +1135,12 @@ actor OpticalPipeline {
         }
 
         // --- Stages 6-9: focus, dual-sign PSF atlases, signed CoC, tile bounds --
+        let cocStart = clock.now
+        AppSessionLogger.shared.log(
+            .capture,
+            "optical:coc-start dims=\(width)x\(height) lens=\(request.lens.id) aperture=\(apertureText) guided=\(String(format: "%.2f", guidedStrength)) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+            flushImmediately: true
+        )
         emit(progress, 6, "Selecting Focus Plane")
         let cocRequest = CoCRequest(
             lens: request.lens,
@@ -1138,7 +1156,12 @@ actor OpticalPipeline {
             rgbLinearTexture: workingTexture,
             fusedDepthMetersTexture: depthTexture
         )
-        async let atlasTask = psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
+        // Dedicated PSF telemetry recorder so the PSF bake's GPU ms / buffer count / status are
+        // isolated from the concurrent CoC engine work (and a cache hit is explicit: buffers=0).
+        let psfRecorder = OpticalTelemetryRecorder()
+        async let atlasTask: PSFAtlasPair = OpticalTelemetryContext.$recorder.withValue(psfRecorder) {
+            try await psfBaker.bakeDualSignAtlases(for: request.lens, aperture: request.aperture)
+        }
         async let cocTask = cocEngine.process(
             inputs: cocInputs,
             request: cocRequest
@@ -1147,6 +1170,16 @@ actor OpticalPipeline {
         var cocResult: CoCRenderResult
         do {
             atlasPair = try await atlasTask
+            let psfSnapshot = psfRecorder.snapshot("coc")
+            let psfGpuText = psfSnapshot.gpuMilliseconds > 0
+                ? String(format: "%.1f", psfSnapshot.gpuMilliseconds)
+                : "0"
+            let psfStatus = psfSnapshot.bufferCount == 0 ? "cached" : psfSnapshot.statusLabel
+            AppSessionLogger.shared.log(
+                .capture,
+                "optical:psf elapsedMs=\(Int(Self.milliseconds(from: cocStart, to: clock.now).rounded())) gpuMs=\(psfGpuText) status=\(psfStatus) buffers=\(psfSnapshot.bufferCount) ramMB=\(AppSessionLogger.currentPhysFootprintMB()) dims=\(width)x\(height) atlases=\(atlasPair.width)x\(atlasPair.height)x2",
+                flushImmediately: true
+            )
             emit(progress, 7, "Baking Dual-Sign Chromatic PSF Atlases")
             cocResult = try await cocTask
         } catch {

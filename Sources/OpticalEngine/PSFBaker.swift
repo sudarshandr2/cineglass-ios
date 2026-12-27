@@ -415,16 +415,16 @@ actor PSFBaker {
     }
 
     private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
-            throw PSFBakerError.commandBufferFailed(
-                commandBuffer.error?.localizedDescription ?? "GPU command buffer did not complete."
+        // Stage 9B-Fix-3B: share the hard-timeout + full status/error-checked await used by the
+        // optical graph so a stalled / faulted PSF bake can never hang `optical:coc` silently.
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "psfbaker"
             )
+        } catch let failure as MetalCommandBufferFailure {
+            throw PSFBakerError.commandBufferFailed(failure.localizedDescription)
         }
     }
 

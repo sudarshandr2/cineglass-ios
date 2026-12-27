@@ -1208,13 +1208,24 @@ actor CameraActor {
         // refresh RAW / depth capabilities for the new physical input.
         let refreshed = result.inspected
         if let index = catalog.firstIndex(where: { $0.id == target.uniqueID }) {
-            // `inspect` starts RAW/depth capabilities at `false`; preserve the previously
-            // observed capabilities instead of downgrading them during a lens switch/restart.
-            let prior = catalog[index].capabilities
-            catalog[index] = refreshed.withPhotoOutputSupport(
-                bayerRAW: refreshed.capabilities.supportsBayerRAW || prior.supportsBayerRAW,
-                appleProRAW: refreshed.capabilities.supportsAppleProRAW || prior.supportsAppleProRAW,
-                depthData: refreshed.capabilities.supportsDepthData || prior.supportsDepthData
+            // `inspect` starts RAW/depth capabilities at `false` and only sees the currently
+            // active format's frame classes; preserve previously observed capabilities AND
+            // high-resolution frame classes instead of downgrading during a lens switch/restart.
+            let prior = catalog[index]
+            let mergedResolutions = HardwareLensCatalog.normalizedResolutions(
+                prior.photoResolutions + refreshed.photoResolutions
+            )
+            catalog[index] = PhysicalLensDescriptor(
+                id: refreshed.id,
+                kind: refreshed.kind,
+                nativeFocalLength35mm: refreshed.nativeFocalLength35mm,
+                opticalCropStops: refreshed.opticalCropStops,
+                photoResolutions: mergedResolutions.isEmpty ? refreshed.photoResolutions : mergedResolutions,
+                capabilities: refreshed.capabilities.withPhotoOutputSupport(
+                    bayerRAW: refreshed.capabilities.supportsBayerRAW || prior.capabilities.supportsBayerRAW,
+                    appleProRAW: refreshed.capabilities.supportsAppleProRAW || prior.capabilities.supportsAppleProRAW,
+                    depthData: refreshed.capabilities.supportsDepthData || prior.capabilities.supportsDepthData
+                )
             )
         } else {
             catalog.append(refreshed)
@@ -1299,11 +1310,31 @@ actor CameraActor {
         guard let activePhysicalLensID,
               let index = catalog.firstIndex(where: { $0.id == activePhysicalLensID }) else { return }
         let caps = pipeline.capabilities
-        let existing = catalog[index].capabilities
-        catalog[index] = catalog[index].withPhotoOutputSupport(
-            bayerRAW: caps.supportsBayerRAW || existing.supportsBayerRAW,
-            appleProRAW: caps.supportsAppleProRAW || existing.supportsAppleProRAW,
-            depthData: caps.isDepthDataDeliverySupported
+        let existing = catalog[index]
+        // Stage 9B-Fix-3B: keep a high-water view of the photo output's advertised frame classes
+        // and RAW / depth capabilities. A post-restart or post-reconfiguration probe that only
+        // reports 12MP / ProRAW-off can never erase the 48MP-class Auto-48MP support.
+        var observed: [PhotoDimensions] = []
+        if caps.maxPhotoWidth > 0, caps.maxPhotoHeight > 0 {
+            observed.append(PhotoDimensions(width: caps.maxPhotoWidth, height: caps.maxPhotoHeight))
+        }
+        if let device {
+            observed.append(contentsOf: Self.photoDimensions(from: device.activeFormat.supportedMaxPhotoDimensions))
+        }
+        let mergedResolutions = HardwareLensCatalog.normalizedResolutions(
+            existing.photoResolutions + observed
+        )
+        catalog[index] = PhysicalLensDescriptor(
+            id: existing.id,
+            kind: existing.kind,
+            nativeFocalLength35mm: existing.nativeFocalLength35mm,
+            opticalCropStops: existing.opticalCropStops,
+            photoResolutions: mergedResolutions.isEmpty ? existing.photoResolutions : mergedResolutions,
+            capabilities: existing.capabilities.withPhotoOutputSupport(
+                bayerRAW: caps.supportsBayerRAW || existing.capabilities.supportsBayerRAW,
+                appleProRAW: caps.supportsAppleProRAW || existing.capabilities.supportsAppleProRAW,
+                depthData: caps.isDepthDataDeliverySupported || existing.capabilities.supportsDepthData
+            )
         )
     }
 

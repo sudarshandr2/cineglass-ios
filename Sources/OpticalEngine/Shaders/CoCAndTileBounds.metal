@@ -85,7 +85,7 @@ kernel void focusMedianKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Stage 8a: linear luma extraction + histogram for the 70th percentile guide scale
+// Stage 8a: linear luma extraction + P70 proxy histogram for the guide scale
 // ---------------------------------------------------------------------------
 
 kernel void cocLumaHistogramKernel(
@@ -104,6 +104,18 @@ kernel void cocLumaHistogramKernel(
     float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
     uint index = gid.y * width + gid.x;
     lumaBuffer[index] = luma;
+
+    // Stage 9B-Fix-3B: the 70th-percentile guide scale only needs a statistical sample.
+    // Accumulate the histogram from a uniform <= 128 x 128 proxy grid (<= 16,384 atomics)
+    // instead of every pixel (8M-24M atomics). On flat / dark frames millions of procs
+    // collapsing into a handful of bins serialized on the GPU atomic unit and stalled the
+    // render for 10+ seconds before `optical:coc` could complete.
+    const uint proxyGrid = 128u;
+    uint strideX = max((width + proxyGrid - 1u) / proxyGrid, 1u);
+    uint strideY = max((height + proxyGrid - 1u) / proxyGrid, 1u);
+    if ((gid.x % strideX) != (strideX / 2u) || (gid.y % strideY) != (strideY / 2u)) {
+        return;
+    }
     uint bins = max(u.extra.y, 1u);
     float normalized = clamp(luma / COC_LUMA_HISTOGRAM_MAX, 0.0f, 0.9999f);
     uint bin = uint(normalized * float(bins));

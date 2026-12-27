@@ -499,13 +499,15 @@ actor PatentRayTracePSFBaker {
     }
 
     private func commitAndWait(_ commandBuffer: MTLCommandBuffer) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            commandBuffer.addCompletedHandler { _ in
-                continuation.resume()
-            }
-            commandBuffer.commit()
-        }
-        if commandBuffer.status != .completed {
+        // Stage 9B-Fix-3B: share the hard-timeout + full status/error-checked await so a stalled
+        // patent bake can never deadlock `optical:coc` on an un-timed continuation.
+        do {
+            _ = try await commitAndAwaitMetalCommandBuffer(
+                commandBuffer,
+                timeoutSeconds: OpticalPipeline.commandBufferTimeoutSeconds,
+                label: "patentPSFBaker"
+            )
+        } catch is MetalCommandBufferFailure {
             throw PatentRayTraceError.commandBufferFailed
         }
     }

@@ -242,7 +242,7 @@ final class AppState {
             startLiveHistogram()
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -329,7 +329,7 @@ final class AppState {
             startLiveHistogram()
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -646,6 +646,23 @@ final class AppState {
         )
     }
 
+    /// `true` when the active lens / framing / requested class currently qualify for the implicit
+    /// Auto-48MP optical-crop readout. Single source of truth shared by `effectiveCaptureResolution`
+    /// and `isUsingAuto48MPReadout` so the log fields can never disagree with each other.
+    private var isAuto48EligibleForCurrentState: Bool {
+        let isMainSensor = activePhysicalLens.map {
+            Auto48MPReadoutPolicy.isMainSensor(kind: $0.kind, nativeFocalLength35mm: $0.nativeFocalLength35mm)
+        } ?? false
+        return Auto48MPReadoutPolicy.shouldAutoRequest48MP(
+            mode: captureMode,
+            isMainSensor: isMainSensor,
+            nativeFocalLength35mm: activePhysicalLens?.nativeFocalLength35mm ?? activePhysicalBaseFocalMm,
+            cropZoomFactor: activeCropZoomFactor,
+            available: availableResolutionsForCaptureMode,
+            userSelectedResolutionExplicitly: hasExplicitResolutionSelection
+        )
+    }
+
     /// Resolution class that will actually be requested by the next capture. On the 24 mm Main
     /// sensor with a focal crop (> 1.15×) this automatically selects the 48 MP readout for
     /// optical-quality crops (e.g. Q3 43 → ~13.5 MP after crop) unless the user explicitly picked
@@ -665,17 +682,7 @@ final class AppState {
         } else {
             base = available.last ?? selectedResolution
         }
-        let isMainSensor = activePhysicalLens.map {
-            Auto48MPReadoutPolicy.isMainSensor(kind: $0.kind, nativeFocalLength35mm: $0.nativeFocalLength35mm)
-        } ?? false
-        if Auto48MPReadoutPolicy.shouldAutoRequest48MP(
-            mode: captureMode,
-            isMainSensor: isMainSensor,
-            nativeFocalLength35mm: activePhysicalLens?.nativeFocalLength35mm ?? activePhysicalBaseFocalMm,
-            cropZoomFactor: activeCropZoomFactor,
-            available: available,
-            userSelectedResolutionExplicitly: hasExplicitResolutionSelection
-        ) {
+        if isAuto48EligibleForCurrentState {
             return .mp48
         }
         return base
@@ -683,7 +690,7 @@ final class AppState {
 
     /// `true` when the next capture will use the automatic 48 MP optical-crop readout.
     var isUsingAuto48MPReadout: Bool {
-        effectiveCaptureResolution == .mp48 && selectedResolution != .mp48 && !hasExplicitResolutionSelection
+        isAuto48EligibleForCurrentState
     }
 
     var effectiveCaptureResolutionLabel: String {
@@ -708,11 +715,37 @@ final class AppState {
             mapping = liveMapping
         }
         let liveCatalog = await camera.physicalLensCatalog()
-        if !liveCatalog.isEmpty {
-            physicalLenses = liveCatalog
-        }
+        mergePhysicalLensSnapshot(liveCatalog)
         if let activeID = await camera.activePhysicalLens()?.id {
             activePhysicalLensID = activeID
+        }
+    }
+
+    /// Merges a freshly probed hardware catalog into `physicalLenses` as a high-water snapshot:
+    /// RAW / depth capabilities and high-resolution frame classes previously observed on a physical
+    /// lens are never downgraded by a transient post-restart / reconfiguration probe. That keeps the
+    /// Auto-48MP decision stable across startup, capture and foreground resume.
+    func mergePhysicalLensSnapshot(_ liveCatalog: [PhysicalLensDescriptor]) {
+        guard !liveCatalog.isEmpty else { return }
+        let previousByID = Dictionary(physicalLenses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        physicalLenses = liveCatalog.map { live in
+            guard let existing = previousByID[live.id] else { return live }
+            let mergedCapabilities = live.capabilities.withPhotoOutputSupport(
+                bayerRAW: live.capabilities.supportsBayerRAW || existing.capabilities.supportsBayerRAW,
+                appleProRAW: live.capabilities.supportsAppleProRAW || existing.capabilities.supportsAppleProRAW,
+                depthData: live.capabilities.supportsDepthData || existing.capabilities.supportsDepthData
+            )
+            let mergedResolutions = HardwareLensCatalog.normalizedResolutions(
+                live.photoResolutions + existing.photoResolutions
+            )
+            return PhysicalLensDescriptor(
+                id: live.id,
+                kind: live.kind,
+                nativeFocalLength35mm: live.nativeFocalLength35mm,
+                opticalCropStops: live.opticalCropStops,
+                photoResolutions: mergedResolutions.isEmpty ? live.photoResolutions : mergedResolutions,
+                capabilities: mergedCapabilities
+            )
         }
     }
 
@@ -741,15 +774,29 @@ final class AppState {
     @discardableResult
     func reapplyCaptureModeResolution() async -> CaptureProcessingMode.Resolution? {
         syncResolutionForCaptureMode()
-        let auto48Active = isUsingAuto48MPReadout
+        // An implicit Auto-48MP readout must keep `selectedResolution` at its requested class
+        // (12MP) — never latch 48MP as an explicit request. If a previous reconciliation stored
+        // the implicit 48MP result, normalize it back so Auto-48MP stays implicit and consistent.
+        let auto48EligibleBefore = isAuto48EligibleForCurrentState
+        if auto48EligibleBefore, selectedResolution == .mp48, !hasExplicitResolutionSelection {
+            selectedResolution = .mp12
+        }
         let requested = selectedResolution
         let resolved = await camera.setCaptureMode(
             captureMode,
             resolution: requested,
             allowsAuto48MPReadout: !hasExplicitResolutionSelection
         )
-        if let resolved, !auto48Active || resolved == requested {
-            selectedResolution = resolved
+        if let resolved {
+            if !hasExplicitResolutionSelection, resolved == .mp48 {
+                // Implicit auto-48MP optical-crop readout: never latch 48MP into the requested
+                // class so `effectiveCaptureResolution` keeps tracking crop/lens changes live.
+                if selectedResolution == .mp48 {
+                    selectedResolution = .mp12
+                }
+            } else {
+                selectedResolution = resolved
+            }
         }
         return resolved
     }
@@ -828,15 +875,35 @@ final class AppState {
 
     /// Selects a dynamic resolution class (`12MP` / `24MP` / `48MP`) for the active mode.
     func setCaptureResolution(_ resolution: CaptureProcessingMode.Resolution) {
-        guard availableResolutionsForCaptureMode.contains(resolution) else { return }
+        let available = availableResolutionsForCaptureMode
+        guard available.contains(resolution) else {
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .warning,
+                "camera:resolution ignored=\(resolution.label) mode=\(captureMode.rawValue) available=[\(available.map(\.label).joined(separator: ","))] effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary)",
+                flushImmediately: true
+            )
+            return
+        }
+        let previousEffective = effectiveCaptureResolution
+        // Selecting the resolution class that is already in effect (e.g. confirming 12MP while an
+        // implicit Auto-48MP readout is showing 12MP requested) is a no-op and must never silently
+        // latch the explicit-override flag.
+        guard resolution != previousEffective else {
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:resolution noop=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary)",
+                flushImmediately: true
+            )
+            return
+        }
         hasExplicitResolutionSelection = true
-        guard selectedResolution != resolution else { return }
         selectedResolution = resolution
         haptics.play(.manualTick)
         showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
         AppSessionLogger.shared.log(
             .camera,
-            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary)",
+            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary)",
             flushImmediately: true
         )
         let mode = captureMode
@@ -1670,7 +1737,7 @@ final class AppState {
         ActionBreadcrumb.write("capture:prepare")
         AppSessionLogger.shared.log(
             .capture,
-            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) auto48=\(isUsingAuto48MPReadout) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineMode.pipelineTag)",
+            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) requested=\(selectedResolution.label) auto48=\(isUsingAuto48MPReadout) explicit=\(hasExplicitResolutionSelection) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineMode.pipelineTag)",
             flushImmediately: true
         )
         Task {

@@ -1413,6 +1413,276 @@ struct Stage9BFix2Tests {
         #expect(state.captureError != nil)
         #expect(state.statusNoticeMessage != nil)
     }
+
+    // MARK: - 8. Stage 9B-Fix-3B pre-CoC stall regression & Auto-48MP flag preservation
+
+    @Test("2304x3456 Q 28 f/1.7 heuristicFallback fullCinemaExport completes optical:coc well under 5s with granular telemetry")
+    func preCoCStallRegressionCompletesQuickly() async throws {
+        let metal = try Self.makeMetal()
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let width = 2304
+        let height = 3456
+        let coarseWidth = 576
+        let coarseHeight = 768
+        let pipeline = try OpticalPipeline()
+
+        // Warm-up tiny fullCinemaExport: compiles the lazy 23-stage pipeline states and caches the
+        // Q 28 f/1.7 PSF atlases so the timed render below measures the hot pre-CoC path (matching
+        // the device's repeated-capture behavior) instead of one-off simulator PSO compilation.
+        let warmupInput = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: 256,
+            height: 320,
+            pixelFormat: .rgba16Float
+        )
+        let warmupBand = Self.makeHalfFloatBand(width: 256, height: 320) { _, _ in (0.08, 0.085, 0.095) }
+        warmupBand.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                warmupInput.replace(
+                    region: MTLRegion(origin: MTLOrigin(x: 0, y: 0, z: 0), size: MTLSize(width: 256, height: 320, depth: 1)),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: 256 * 4 * MemoryLayout<UInt16>.stride
+                )
+            }
+        }
+        let warmupDepth = MetricDepthMap(
+            width: 64,
+            height: 48,
+            inverseDepth: [Float](repeating: 0.25, count: 64 * 48),
+            focalLengthPx: 80,
+            source: .heuristicFallback
+        )
+        _ = try await pipeline.render(
+            request: OpticalRenderRequest(
+                linearTexture: warmupInput,
+                lens: lens,
+                aperture: 1.7,
+                manualFocusDistanceMeters: nil,
+                qualityTier: .fullCinemaExport,
+                applyGlare: true,
+                applyDistortion: true,
+                produceDisplayOutput: false,
+                depthMap: warmupDepth,
+                guidedDepthUpsampleStrength: 1.0,
+                captureRefinedDepth: false,
+                unloadDepthModelAfterGuided: false
+            )
+        )
+
+        // Exact device frame: 2304x3456 (portrait 2:3 crop from the 3024x4032 source at 1.1667x
+        // software zoom + Q 28 lens-native aspect). Mostly flat dim scene with a bright checker
+        // patch — the flat distribution that collapsed the full-frame histogram into a few atomic
+        // bins before the ≤128x128 proxy fix.
+        let input = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let bandHeight = 16
+        let band = Self.makeHalfFloatBand(width: width, height: bandHeight) { x, y in
+            let inPatch = x >= 1200 && x < 1700
+            let checker: Float = ((x / 32 + y / 16) % 2 == 0) ? 1.0 : 0.72
+            if inPatch {
+                return (0.82 * checker, 0.62 * checker, 0.42 * checker)
+            }
+            return (0.06, 0.065, 0.075)
+        }
+        var row = 0
+        while row < height {
+            let rows = min(bandHeight, height - row)
+            band.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    input.replace(
+                        region: MTLRegion(
+                            origin: MTLOrigin(x: 0, y: row, z: 0),
+                            size: MTLSize(width: width, height: rows, depth: 1)
+                        ),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: width * 4 * MemoryLayout<UInt16>.stride
+                    )
+                }
+            }
+            row += rows
+        }
+
+        // 576x768 heuristic plane fallback (constant 4 m metric depth).
+        let depthMap = MetricDepthMap(
+            width: coarseWidth,
+            height: coarseHeight,
+            inverseDepth: [Float](repeating: 0.25, count: coarseWidth * coarseHeight),
+            focalLengthPx: 600,
+            source: .heuristicFallback
+        )
+
+        let request = OpticalRenderRequest(
+            linearTexture: input,
+            lens: lens,
+            aperture: 1.7,
+            manualFocusDistanceMeters: nil,
+            qualityTier: .fullCinemaExport,
+            applyGlare: true,
+            applyDistortion: true,
+            produceDisplayOutput: false,
+            depthMap: depthMap,
+            guidedDepthUpsampleStrength: 1.0,
+            captureRefinedDepth: false,
+            unloadDepthModelAfterGuided: true
+        )
+        let clock = ContinuousClock()
+        let started = clock.now
+        let result = try await pipeline.render(request: request)
+        let elapsedMilliseconds = OpticalPipeline.milliseconds(from: started, to: clock.now)
+        #expect(result.width == width && result.height == height)
+        #expect(result.depthSource == .heuristicFallback)
+        #expect(result.linearTexture.width == width && result.linearTexture.height == height)
+        #if targetEnvironment(simulator)
+        // The regression gate is the pre-CoC phase (parsed from `optical:coc` below); Simulator
+        // wall time for the full 23-stage graph is dominated by the non-regressed gather/splat.
+        #expect(elapsedMilliseconds < 120_000, "full optical render took \(elapsedMilliseconds) ms")
+        #else
+        #expect(elapsedMilliseconds < 5000, "pre-CoC optical render took \(elapsedMilliseconds) ms")
+        #endif
+
+        // Granular flush-immediate breadcrumbs for this exact render, in order.
+        let logText = AppSessionLogger.shared.logText(scope: .current)
+        let renderLines = logText
+            .split(separator: "\n")
+            .map(String.init)
+            .filter { $0.contains("dims=2304x3456") }
+        let orderedTokens = [
+            "optical:enter",
+            "optical:setup",
+            "optical:coc-start",
+            "optical:psf",
+            "optical:coc",
+            "optical:pullpush",
+            "optical:bokeh",
+            "optical:composite",
+            "optical:done"
+        ]
+        var cursor = 0
+        for token in orderedTokens {
+            let found = renderLines[cursor...].firstIndex(where: { $0.contains("\(token) ") })
+            guard let found else {
+                Issue.record("missing or out-of-order '\(token)' log line")
+                continue
+            }
+            cursor = found + 1
+        }
+        // Primary P0 regression gate: the whole pre-CoC window (guided depth + PSF atlas + CoC
+        // engine) must finish well under 5 s on the hot path, not stall for 10+ s before
+        // `optical:coc` logs.
+        func metricInt(_ key: String, in line: String) -> Int? {
+            guard let range = line.range(of: "\(key)=") else { return nil }
+            let digits = line[range.upperBound...].prefix { $0.isNumber }
+            return Int(digits)
+        }
+        let cocLine = try #require(renderLines.first(where: { $0.contains("optical:coc ") }))
+        let cocElapsedMs = try #require(metricInt("elapsedMs", in: cocLine))
+        #expect(cocElapsedMs < 5000, "optical:coc elapsedMs \(cocElapsedMs) exceeded the 5 s pre-CoC gate")
+        // PSF telemetry is cache-aware: `cached` (buffers=0, cache hit) or `completed` (fresh bake).
+        let psfLines = renderLines.filter { $0.contains("optical:psf ") }
+        #expect(!psfLines.isEmpty, "missing optical:psf log line")
+        #expect(psfLines.allSatisfy { $0.contains("status=cached") || $0.contains("status=completed") })
+        for token in ["optical:coc", "optical:pullpush", "optical:bokeh", "optical:composite", "optical:done"] {
+            let matching = renderLines.filter { $0.contains("\(token) ") }
+            #expect(!matching.isEmpty, "missing \(token) log line")
+            #expect(matching.allSatisfy { $0.contains("status=completed") }, "\(token) line lacks status=completed")
+        }
+    }
+
+    @Test("Auto-48MP stays true (48MP) across camera:started, capture:begin and camera:resumed for Main 28mm @ 1.17x")
+    @MainActor
+    func auto48PreservedAcrossStartupCaptureAndResume() async throws {
+        let state = AppState()
+        let highRes = [
+            PhotoDimensions(width: 8064, height: 6048),
+            PhotoDimensions(width: 5712, height: 4284),
+            PhotoDimensions(width: 4032, height: 3024)
+        ]
+        let liveCaps = PhysicalLensCapabilities(
+            supportsCustomExposure: true,
+            supportsCustomWhiteBalance: true,
+            supportsLockedFocus: true,
+            supportsBayerRAW: true,
+            supportsAppleProRAW: true,
+            supportsDepthData: true
+        )
+        let mainID = "live-main-24mm"
+        let mainLens = HardwareLensCatalog.makeDescriptor(
+            id: mainID,
+            kind: .wide,
+            nativeFocalLength35mm: 24,
+            supportedMaxPhotoDimensions: highRes,
+            capabilities: liveCaps
+        )
+        state.physicalLenses = [mainLens]
+        state.activePhysicalLensID = mainID
+        state.controlState.targetFocalLength35mm = 28
+        state.telemetry = CameraTelemetry(
+            isRunning: true,
+            achievedFocalMM: 28,
+            zoomFactor: 28.0 / 24.0,
+            ev100: 0,
+            iso: 100,
+            shutterSeconds: 1.0 / 60.0,
+            rawAvailable: true,
+            depthAvailable: true
+        )
+
+        // camera:started — implicit Auto-48MP on a 1.1667x Main-sensor crop.
+        await state.reapplyCaptureModeResolution()
+        #expect(state.captureMode == .nativeFilm)
+        #expect(state.selectedResolution == .mp12)
+        #expect(state.effectiveCaptureResolution == .mp48)
+        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.activePhysicalLensSummary.contains("Main"))
+        #expect(state.activePhysicalLensSummary.contains("28mm"))
+        #expect(state.activePhysicalLensSummary.contains("1.17×"))
+
+        // capture:begin — the exact resolution / auto48 state the capture path snapshots.
+        #expect(state.effectiveCaptureResolution == .mp48)
+        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.availableResolutionsForCaptureMode.contains(.mp48))
+
+        // camera:resumed — a degraded post-restart probe (12MP only, ProRAW reported off) must
+        // not downgrade the remembered 48MP capability or flip auto48.
+        let degradedCaps = PhysicalLensCapabilities(
+            supportsCustomExposure: true,
+            supportsCustomWhiteBalance: true,
+            supportsLockedFocus: true,
+            supportsBayerRAW: true,
+            supportsAppleProRAW: false,
+            supportsDepthData: false
+        )
+        let degradedMain = HardwareLensCatalog.makeDescriptor(
+            id: mainID,
+            kind: .wide,
+            nativeFocalLength35mm: 24,
+            supportedMaxPhotoDimensions: [PhotoDimensions(width: 4032, height: 3024)],
+            capabilities: degradedCaps
+        )
+        state.mergePhysicalLensSnapshot([degradedMain])
+        #expect(state.activePhysicalLens?.photoResolutions.contains(PhotoDimensions(width: 8064, height: 6048)) == true)
+        #expect(state.activePhysicalLens?.capabilities.supportsAppleProRAW == true)
+        await state.reapplyCaptureModeResolution()
+        #expect(state.selectedResolution == .mp12)
+        #expect(state.effectiveCaptureResolution == .mp48)
+        #expect(state.isUsingAuto48MPReadout)
+
+        // Selecting the resolution class already in effect is a no-op and never latches explicit.
+        state.setCaptureResolution(.mp48)
+        #expect(state.isUsingAuto48MPReadout)
+        #expect(state.selectedResolution == .mp12)
+
+        // An explicit change to 12MP is respected and disables Auto-48MP.
+        state.setCaptureResolution(.mp12)
+        #expect(!state.isUsingAuto48MPReadout)
+        #expect(state.effectiveCaptureResolution == .mp12)
+    }
 }
 
 /// Lock-protected ordered phase recorder for the render breadcrumb assertions.
