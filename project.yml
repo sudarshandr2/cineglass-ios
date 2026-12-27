@@ -7,9 +7,9 @@ options:
   createIntermediateGroups: true
   groupSortPosition: top
   developmentLanguage: en
-  # CI runs on the `xcode-27` image (default Xcode 27.1); keep the generated project's
-  # upgrade/compatibility metadata aligned with that toolchain.
-  xcodeVersion: "27.0"
+  # CI runs on the `macos-26` image and selects Xcode 26.6 (Swift 6.3.3 / iOS 26.5 SDK); keep the
+  # generated project's upgrade/compatibility metadata aligned with that toolchain.
+  xcodeVersion: "26.6"
 
 settings:
   base:

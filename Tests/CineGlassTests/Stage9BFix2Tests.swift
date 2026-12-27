@@ -2441,6 +2441,8 @@ struct Stage9BFix2Tests {
             "optical:coc-gap-emit",
             "optical:coc-gap-maxcoc",
             "optical:coc-gap-release",
+            "optical:coc-gap-tilecount",
+            "optical:coc-gap-tilealloc",
             "optical:coc-gap-tilecopy",
             "optical:coc-gap-budget",
             "optical:coc-gap-field"
@@ -2492,6 +2494,11 @@ struct Stage9BFix2Tests {
         #expect(maxCoCStep.contains("maxCoC="))
         let releaseStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-release ") }))
         #expect(releaseStep.contains("released=inverseDepth"))
+        let tileCountStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilecount ") }))
+        #expect(metricInt("tileRecords", in: tileCountStep) == 250 * 375)
+        #expect(metricInt("tileBytes", in: tileCountStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)
+        let tileAllocStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilealloc ") }))
+        #expect(metricInt("tileBytes", in: tileAllocStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)
         let tileCopyStep = try #require(fullScoped.first(where: { $0.contains("optical:coc-gap-tilecopy ") }))
         #expect(metricInt("tileRecords", in: tileCopyStep) == 250 * 375)
         #expect(metricInt("tileBytes", in: tileCopyStep) == 250 * 375 * MemoryLayout<TileBoundsRecord>.stride)

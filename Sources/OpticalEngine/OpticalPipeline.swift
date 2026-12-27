@@ -1484,14 +1484,26 @@ actor OpticalPipeline {
         logGapStep("release", "released=inverseDepth")
         let focusDistanceMeters = cocResult.focusDistanceMeters
         let usedManualFocus = cocResult.usedManualFocus
-        let tileBoundsByteCount = max(cocResult.dilatedTileBounds.count, 1) * MemoryLayout<TileBoundsRecord>.stride
-        let tileBoundsBuffer = try buffers.make(length: tileBoundsByteCount)
-        cocResult.dilatedTileBounds.withUnsafeBytes { raw in
-            if let base = raw.baseAddress, !cocResult.dilatedTileBounds.isEmpty {
-                tileBoundsBuffer.contents().copyMemory(from: base, byteCount: raw.count)
+        // Stage 9B-Fix-3E: copy the (already bounded) tile-bounds table into its shared MTLBuffer
+        // through plain, closure-free, aliasing-free steps. Each statement is named by its own
+        // flush-immediate sub-breadcrumb so a Release (`-O`) stall at this spot is attributable to
+        // one exact statement (`tilecount` → `tilealloc` → `tilecopy`).
+        let dilatedTileBounds = cocResult.dilatedTileBounds
+        let tileBoundsRecordCount = dilatedTileBounds.count
+        let tileBoundsByteCount = tileBoundsRecordCount * MemoryLayout<TileBoundsRecord>.stride
+        logGapStep("tilecount", "tileRecords=\(tileBoundsRecordCount) tileBytes=\(tileBoundsByteCount)")
+        let tileBoundsBuffer = try buffers.make(length: max(tileBoundsByteCount, 1))
+        logGapStep("tilealloc", "tileBytes=\(tileBoundsByteCount)")
+        if tileBoundsRecordCount > 0 {
+            let destination = tileBoundsBuffer.contents().bindMemory(
+                to: TileBoundsRecord.self,
+                capacity: tileBoundsRecordCount
+            )
+            for index in 0..<tileBoundsRecordCount {
+                destination[index] = dilatedTileBounds[index]
             }
         }
-        logGapStep("tilecopy", "tileRecords=\(cocResult.dilatedTileBounds.count) tileBytes=\(tileBoundsByteCount)")
+        logGapStep("tilecopy", "tileRecords=\(tileBoundsRecordCount) tileBytes=\(tileBoundsByteCount)")
 
         // Sampling configuration: MemoryBudgetMonitor scales full export; interactive is 64/48.
         let budgetTier = budgetSnapshot.tier

@@ -19,9 +19,11 @@ concurrency:
 jobs:
   build:
     name: Build, test & package unsigned IPA
-    # Apple Silicon arm64 macOS 27 runner (default Xcode_27.1.app / iOS 27 SDK), matching the
-    # iPhone 17 Pro Max on iOS 27.0.1. Do not pin DEVELOPER_DIR unless a 27.x workaround needs it.
-    runs-on: xcode-27
+    # Apple Silicon arm64 macOS 26 runner (`macos-26`, Xcode 26.6 / Swift 6.3.3 / iOS 26.5 SDK),
+    # matching the iPhone 17 Pro Max. The dedicated `xcode-27` pool was hitting frequent
+    # "The job was not acquired by Runner of type hosted" capacity timeouts, so CI runs on
+    # `macos-26` and selects Xcode 26.6 explicitly in "Show Xcode version".
+    runs-on: macos-26
     timeout-minutes: 45
     # GitHub does not allow the `secrets` context inside `if:` expressions, so the signing
     # credentials are surfaced as job-level env vars and tested via `env.*` below.
@@ -36,9 +38,27 @@ jobs:
 
       - name: Show Xcode version
         run: |
+          set -euo pipefail
+          # Prefer Xcode 26.6 on macos-26; fall back to the next available Xcode if the image
+          # names it differently (e.g. /Applications/Xcode.app).
+          ls -d /Applications/Xcode*.app || true
+          SELECTED=""
+          for candidate in /Applications/Xcode_26.6.app /Applications/Xcode_26.6.0.app /Applications/Xcode.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then
+              SELECTED="$candidate/Contents/Developer"
+              sudo xcode-select -s "$SELECTED"
+              echo "Selected $SELECTED"
+              break
+            fi
+          done
+          if [ -z "$SELECTED" ]; then
+            SELECTED="$(xcode-select -p)"
+            echo "Using already selected $SELECTED"
+          fi
           xcodebuild -version
+          swift --version
           xcrun swiftc --version
-          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+          echo "DEVELOPER_DIR=$SELECTED" | tee -a "$GITHUB_ENV"
           xcrun --find xcodebuild
           xcrun simctl list runtimes
 
@@ -93,10 +113,12 @@ jobs:
               version = runtime_version(runtime_id)
               if version is None:
                   continue
-              is_ios_27 = 1 if version[0] == 27 else 0
+              # Prefer the newest iOS 26+ runtime (macos-26 ships iOS 26.5 Simulators) without
+              # ever pinning an exact runtime version.
+              is_modern = 1 if version[0] >= 26 else 0
               for device in devices:
                   if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
-                      candidates.append((is_ios_27, version, device_rank(device["name"]), device["udid"], device["name"]))
+                      candidates.append((is_modern, version, device_rank(device["name"]), device["udid"], device["name"]))
 
           if not candidates:
               sys.exit("No available iPhone Simulator found")
@@ -119,13 +141,15 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
       # Stage 9B-Fix-3E: Release (`-O`) regression gate. The suite above compiles with `-Onone`
-      # (Debug), so Release-only Swift 6.4 optimizer defects — e.g. `OptimizeHopToExecutor`
-      # dropping the hop back to the calling actor for actor-isolated closures passed to
-      # `nonisolated(nonsending)` SDK functions (swift#92915, fixed in Swift 6.4.4 / Xcode 27.3) —
-      # are invisible there while the archived `-configuration Release` device IPA is affected.
+      # (Debug), so Release-only Swift optimizer defects — e.g. `OptimizeHopToExecutor` dropping
+      # the hop back to the calling actor for actor-isolated closures passed to
+      # `nonisolated(nonsending)` SDK functions (Swift 6.4 regression swift#92915, fixed in
+      # Swift 6.4.4; not present in the Swift 6.3.3 toolchain this workflow selects) — are
+      # invisible there while the archived `-configuration Release` device IPA is affected.
       # Run the targeted optical regression suite optimized before archiving so such defects fail
       # CI instead of the physical iPhone.
       - name: Run Release-optimized optical regression suite (-O)
+        timeout-minutes: 20
         run: |
           set -o pipefail
           # Prove the Release configuration really compiles optimized before running anything.
