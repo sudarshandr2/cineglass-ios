@@ -1546,7 +1546,8 @@ actor OpticalPipeline {
             shared: false,
             buffers: buffers,
             persistentOutput: true,
-            subStageTelemetry: qualityTier == .fullCinemaExport
+            subStageTelemetry: qualityTier == .fullCinemaExport,
+            fullFrameDims: "\(width)x\(height)"
         )
         let layerCount = partition.layerCount
         let layerIndexTexture = partition.layerIndexTexture
@@ -3348,12 +3349,17 @@ private extension OpticalPipeline {
         shared: Bool,
         buffers: OpticalBufferCache,
         persistentOutput: Bool,
-        subStageTelemetry: Bool = false
+        subStageTelemetry: Bool = false,
+        fullFrameDims: String? = nil
     ) async throws -> OcclusionPartitionResult {
         let sRangeMax = max(maxCoCPx, 1.0)
         let statsBins = OcclusionLayerMath.statsBins
         // Stage 9B-Fix-3C: flush-immediate `coc:depth-hist` → `coc:layers` breadcrumbs for full
-        // exports so the Stage 14 partition can never be a black box either.
+        // exports so the Stage 14 partition can never be a black box either. `dims=` is the
+        // parent render's working frame (`fullFrameDims`); `graph=` is the field this partition
+        // actually runs on (the reduced bokeh field when the long edge exceeds 2048 px).
+        let frameDimText = fullFrameDims ?? "\(width)x\(height)"
+        let graphDimText = "\(width)x\(height)"
         let partitionClock = ContinuousClock()
         var partitionPassStart = partitionClock.now
         func logPartitionSubStage(_ name: String, details: String) {
@@ -3409,9 +3415,9 @@ private extension OpticalPipeline {
             try await commitAndWait(fillBuffer)
             logPartitionSubStage(
                 "depth-hist",
-                details: "p50=0.000 sMin=0.000 sMax=0.000 bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=0 dims=\(width)x\(height)"
+                details: "dims=\(frameDimText) graph=\(graphDimText) p50=0.000 sMin=0.000 sMax=0.000 bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=0"
             )
-            logPartitionSubStage("layers", details: "layers=0 fg=0 dims=\(width)x\(height)")
+            logPartitionSubStage("layers", details: "dims=\(frameDimText) graph=\(graphDimText) layers=0 fg=0")
             return OcclusionPartitionResult(layerIndexTexture: emptyLayer, centersCoc: [], layerCount: 0, fgCount: 0)
         }
 
@@ -3495,7 +3501,7 @@ private extension OpticalPipeline {
         }
         logPartitionSubStage(
             "depth-hist",
-            details: "p50=\(String(format: "%.3f", medianMagnitude)) sMin=\(String(format: "%.3f", sMin)) sMax=\(String(format: "%.3f", sMax)) bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=\(fgCount) candidates=\(centerMagnitudes.count)"
+            details: "dims=\(frameDimText) graph=\(graphDimText) p50=\(String(format: "%.3f", medianMagnitude)) sMin=\(String(format: "%.3f", sMin)) sMax=\(String(format: "%.3f", sMax)) bins=\(statsBins) weightedBins=\(OcclusionLayerMath.weightedBins) fg=\(fgCount) candidates=\(centerMagnitudes.count)"
         )
         let layerCount = max(centerMagnitudes.count, 1)
         let signedCenters = centerMagnitudes.map { Float(-$0) }
@@ -3640,7 +3646,7 @@ private extension OpticalPipeline {
         let centerList = keptCenters.map { String(format: "%.3f", $0) }.joined(separator: ",")
         logPartitionSubStage(
             "layers",
-            details: "layers=\(keptCenters.count) centers=[\(centerList)] fg=\(fgTotal) dims=\(width)x\(height)"
+            details: "dims=\(frameDimText) graph=\(graphDimText) layers=\(keptCenters.count) centers=[\(centerList)] fg=\(fgTotal)"
         )
         return OcclusionPartitionResult(
             layerIndexTexture: finalTexture,
