@@ -886,6 +886,55 @@ actor OpticalPipeline {
         AppSessionLogger.shared.log(.capture, message, flushImmediately: true)
     }
 
+    /// Equal-mass log-spaced strata centers for continuous-depth foreground scenes (Stage
+    /// 9B-Fix-3): splits a jump-weighted histogram into `count` quantile strata, deduplicated by
+    /// the same 25% log-distance merge used by peak picking.
+    ///
+    /// Strictly `O(count × bins)` with every loop bounded; empty/zero-mass histograms, mismatched
+    /// edges, non-finite totals/edges/centers and huge `count` values are all guarded so the
+    /// function always returns finite, strictly positive, sorted centres.
+    /// Published on the main `OpticalPipeline` body (not the private implementation extension) so
+    /// the pure-math regression tests can exercise it directly with `@testable import`.
+    nonisolated static func stratifiedLayerCenters(
+        weightedHistogram: [UInt32],
+        edges: [Double],
+        count: Int
+    ) -> [Double] {
+        let bins = weightedHistogram.count
+        guard bins > 0, edges.count == bins + 1, count >= 2 else { return [] }
+        let strataCount = min(count, bins)
+        var total = 0.0
+        for value in weightedHistogram {
+            total += Double(value)
+        }
+        guard total.isFinite, total > 0 else { return [] }
+        var centers: [Double] = []
+        for stratum in 0..<strataCount {
+            let target = (Double(stratum) + 0.5) / Double(strataCount) * total
+            var cumulative = 0.0
+            var chosen = bins - 1
+            for (index, value) in weightedHistogram.enumerated() {
+                cumulative += Double(value)
+                if cumulative >= target {
+                    chosen = index
+                    break
+                }
+            }
+            let lowEdge = edges[chosen]
+            let highEdge = edges[chosen + 1]
+            let safeLow = lowEdge.isFinite ? max(lowEdge, 1e-9) : 1e-9
+            let safeHigh = highEdge.isFinite ? max(highEdge, 1e-9) : safeLow
+            let center = (safeLow * max(safeHigh, safeLow)).squareRoot()
+            guard center.isFinite, center > 0 else { continue }
+            if let last = centers.last,
+               abs(log(center / last)) <= OcclusionLayerMath.mergeLogDistance {
+                continue
+            }
+            centers.append(center)
+        }
+        return centers.sorted()
+    }
+
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let library: MTLLibrary
@@ -3599,53 +3648,6 @@ private extension OpticalPipeline {
             layerCount: keptCenters.count,
             fgCount: fgTotal
         )
-    }
-
-    /// Equal-mass log-spaced strata centers for continuous-depth foreground scenes (Stage
-    /// 9B-Fix-3): splits a jump-weighted histogram into `count` quantile strata, deduplicated by
-    /// the same 25% log-distance merge used by peak picking.
-    ///
-    /// Strictly `O(count × bins)` with every loop bounded; empty/zero-mass histograms, mismatched
-    /// edges, non-finite totals/edges/centers and huge `count` values are all guarded so the
-    /// function always returns finite, strictly positive, sorted centres.
-    nonisolated static func stratifiedLayerCenters(
-        weightedHistogram: [UInt32],
-        edges: [Double],
-        count: Int
-    ) -> [Double] {
-        let bins = weightedHistogram.count
-        guard bins > 0, edges.count == bins + 1, count >= 2 else { return [] }
-        let strataCount = min(count, bins)
-        var total = 0.0
-        for value in weightedHistogram {
-            total += Double(value)
-        }
-        guard total.isFinite, total > 0 else { return [] }
-        var centers: [Double] = []
-        for stratum in 0..<strataCount {
-            let target = (Double(stratum) + 0.5) / Double(strataCount) * total
-            var cumulative = 0.0
-            var chosen = bins - 1
-            for (index, value) in weightedHistogram.enumerated() {
-                cumulative += Double(value)
-                if cumulative >= target {
-                    chosen = index
-                    break
-                }
-            }
-            let lowEdge = edges[chosen]
-            let highEdge = edges[chosen + 1]
-            let safeLow = lowEdge.isFinite ? max(lowEdge, 1e-9) : 1e-9
-            let safeHigh = highEdge.isFinite ? max(highEdge, 1e-9) : safeLow
-            let center = (safeLow * max(safeHigh, safeLow)).squareRoot()
-            guard center.isFinite, center > 0 else { continue }
-            if let last = centers.last,
-               abs(log(center / last)) <= OcclusionLayerMath.mergeLogDistance {
-                continue
-            }
-            centers.append(center)
-        }
-        return centers.sorted()
     }
 
     static func paddedVector(_ values: [Float]) -> SIMD4<Float> {
