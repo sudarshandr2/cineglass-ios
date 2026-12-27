@@ -978,13 +978,19 @@ struct CoCAndPSFTests {
         for (x, y) in [(6, 7), (40, 24), (26, 24), (32, 24)] {
             let index = y * width + x
             let depthValue = 1.0 / Double(refined[index])
-            let expected = SignedCoCMath.clampedCoCPx(
-                depthM: depthValue,
-                focusM: result.focusDistanceMeters,
-                focalMM: result.equivalentFocalLengthMM,
-                equivalentAperture: result.equivalentAperture,
+            // Stage 9B-Fix-3: the Stage 8 kernel applies the focus-plane deadzone and soft-knee
+            // hyperbolic-tangent compression (`softMaxCoCPx` is the tanh asymptote, not a clamp).
+            let linear = try SignedCoCMath.signedCoCPx(
+                zM: depthValue,
+                zFocusM: result.focusDistanceMeters,
+                lens: lens,
                 widthPx: Double(width),
-                maxCoCPx: result.maxCoCPx
+                aperture: request.aperture
+            )
+            let expected = CoCAndTileEngine.softKneeCoCPx(
+                linearPx: linear,
+                softMaxPx: result.maxCoCPx,
+                deadzonePx: CoCAndTileEngine.focusDeadzonePx(shortEdge: Double(min(width, height)))
             )
             #expect(abs(Double(coc[index]) - expected) < 0.05, "CoC mismatch at (\(x),\(y)): \(coc[index]) vs \(expected)")
         }
@@ -1020,13 +1026,16 @@ struct CoCAndPSFTests {
         #expect(abs(result.equivalentAperture - lens.equivalentMinAperture) < 1e-9)
         let coc = try #require(CoCAndTileEngine.readR32Float(from: result.cocPxTexture))
         let centerIndex = (height / 2) * width + (width / 2)
-        let expected = SignedCoCMath.clampedCoCPx(
-            depthM: 6.0,
-            focusM: 3.0,
-            focalMM: 50.0,
-            equivalentAperture: lens.equivalentMinAperture,
-            widthPx: Double(width),
-            maxCoCPx: 64.0
+        let linear = try SignedCoCMath.signedCoCMM(
+            zM: 6.0,
+            zFocusM: 3.0,
+            equivalentFocalMM: 50.0,
+            equivalentAperture: result.equivalentAperture
+        ) * Double(width) / 36.0
+        let expected = CoCAndTileEngine.softKneeCoCPx(
+            linearPx: linear,
+            softMaxPx: 64.0,
+            deadzonePx: CoCAndTileEngine.focusDeadzonePx(shortEdge: Double(min(width, height)))
         )
         #expect(coc[centerIndex] > 0)
         #expect(abs(Double(coc[centerIndex]) - expected) < 0.02)

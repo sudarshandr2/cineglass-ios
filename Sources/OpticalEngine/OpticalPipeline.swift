@@ -166,6 +166,10 @@ struct OpticalRenderRequest: @unchecked Sendable {
     var guidedDepthUpsampleStrength: Double
     /// Read back the refined full-resolution depth map for the interactive Darkroom Depth Map View.
     var captureRefinedDepth: Bool
+    /// Stage 9B-Fix-3: drop the resident CoreML Depth Pro 2 model right after the guided depth
+    /// pass finishes (before the CoC / Stage 10–23 / Film V2 finishing / encode allocate their
+    /// high-resolution heaps). Set by `MasterRenderCoordinator` on full exports.
+    var unloadDepthModelAfterGuided: Bool
 
     init(
         linearTexture: MTLTexture,
@@ -188,7 +192,8 @@ struct OpticalRenderRequest: @unchecked Sendable {
         exifFocalLength35mm: Double? = nil,
         depthRGBLinear: [Float]? = nil,
         guidedDepthUpsampleStrength: Double = 1.0,
-        captureRefinedDepth: Bool = false
+        captureRefinedDepth: Bool = false,
+        unloadDepthModelAfterGuided: Bool = false
     ) {
         self.linearTexture = linearTexture
         self.lens = lens
@@ -211,6 +216,7 @@ struct OpticalRenderRequest: @unchecked Sendable {
         self.depthRGBLinear = depthRGBLinear
         self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
         self.captureRefinedDepth = captureRefinedDepth
+        self.unloadDepthModelAfterGuided = unloadDepthModelAfterGuided
     }
 }
 
@@ -730,9 +736,15 @@ actor OpticalPipeline {
     /// the GPU never executes a multi-billion-tap full-resolution gather (iOS GPU watchdog).
     static let bokehFieldLongEdgeCap = 2048
     /// Full-resolution |CoC| (px) below which the composite keeps the native sharp pixel.
-    static let bokehFieldInFocusCoC = 0.75
-    /// Full-resolution |CoC| (px) above which the composite uses the reduced bokeh field.
-    static let bokehFieldBlurredCoC = 2.5
+    static let bokehFieldInFocusCoC: Float = 0.5
+    /// Near-focus handoff band factors, in *field* pixels: the full-resolution 16-tap Vogel
+    /// micro-disc gather covers `0.5 px < |CoC| <= handoffMax`, and the smoothstep into the
+    /// reduced-resolution bokeh field runs across `bokehFieldHandoffMinFactor / fieldScale`
+    /// to `bokehFieldHandoffMaxFactor / fieldScale` (≈ 4.4 px → 10.3 px at the 6000 px cap).
+    static let bokehFieldHandoffMinFactor: Double = 1.5
+    static let bokehFieldHandoffMaxFactor: Double = 3.5
+    /// Vogel taps of the full-resolution near-focus micro-disc gather.
+    static let bokehFieldMicroTaps = 16
     /// Pixel budget for one split `psfGatherKernel` row-band command buffer.
     static let gatherBandPixelBudget = 512_000
     /// Pixel budget for one split `bokehSplatAccumulateKernel` row-band command buffer.
@@ -745,6 +757,17 @@ actor OpticalPipeline {
     static let splatNormChunkPoints = 256
     /// Hard timeout for any single optical Metal command buffer wait.
     static let commandBufferTimeoutSeconds: TimeInterval = 20.0
+    /// Stage 9B-Fix-3 specular extraction calibration: linear luminance above an exposure-
+    /// adapted threshold (~1.6× the scene's P70 mid-white, clamped to 0.15...2.0) and 1.8× the
+    /// local neighborhood mean, so indoor taskbar icons / LEDs / specular glints actually
+    /// populate `bgSpec > 0` instead of an unreachable fixed HDR threshold.
+    static let specularRelativeThreshold: Float = 1.8
+
+    /// Exposure-adapted absolute specular luminance threshold from the Stage 8 P70 guide scale.
+    nonisolated static func specularAbsThreshold(guideScale: Float) -> Float {
+        let midWhite = guideScale.isFinite && guideScale > 0 ? guideScale : 0.18
+        return min(max(midWhite * 1.6, 0.15), 2.0)
+    }
 
     /// Scale applied to the working frame to obtain the bokeh-field resolution (`1.0` when the
     /// frame's long edge already fits `bokehFieldLongEdgeCap`).
@@ -752,6 +775,37 @@ actor OpticalPipeline {
         let longEdge = max(width, height)
         guard longEdge > bokehFieldLongEdgeCap else { return 1.0 }
         return Double(bokehFieldLongEdgeCap) / Double(longEdge)
+    }
+
+    /// Full-resolution |CoC| handoff band (px) for `fieldScale`: the near-focus micro-disc
+    /// gather runs up to `max` and the field bokeh blend ramps `min...max`.
+    nonisolated static func bokehFieldHandoff(fieldScale: Double) -> (min: Float, max: Float) {
+        let safeScale = max(fieldScale.isFinite ? fieldScale : 1.0, 1e-3)
+        let low = Float(bokehFieldHandoffMinFactor / safeScale)
+        let high = Float(bokehFieldHandoffMaxFactor / safeScale)
+        return (low, max(high, low + 1e-4))
+    }
+
+    /// Pure mirror of `bokehFieldCompositeKernel`'s near-focus weights: `micro` blends the
+    /// native sharp pixel into the 16-tap micro-disc gather, `field` blends that into the
+    /// reduced-resolution bokeh field. Both are continuous smoothsteps in full-res |CoC|.
+    nonisolated static func bokehFieldCompositeWeights(
+        cocMagnitude: Float,
+        inFocusCoC: Float = OpticalPipeline.bokehFieldInFocusCoC,
+        handoffMin: Float,
+        handoffMax: Float
+    ) -> (micro: Float, field: Float) {
+        let magnitude = max(cocMagnitude.isFinite ? cocMagnitude : 0, 0)
+        let low = max(inFocusCoC, 0)
+        let minCoc = max(handoffMin, low + 1e-4)
+        let maxCoc = max(handoffMax, minCoc + 1e-4)
+        func smooth(_ edge0: Float, _ edge1: Float, _ value: Float) -> Float {
+            let t = min(max((value - edge0) / (edge1 - edge0), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        let fieldWeight = smooth(minCoc, maxCoc, magnitude)
+        let micro = smooth(low, max(low * 2, low + 0.25), magnitude)
+        return (micro, fieldWeight)
     }
 
     /// Emits one `optical:<stage>` sub-stage log line with elapsed ms, accumulated GPU execution
@@ -1021,7 +1075,7 @@ actor OpticalPipeline {
             let guidedOptions = GuidedDepthUpsampleOptions(
                 isEnabled: true,
                 strength: guidedStrength,
-                radius: 2,
+                radius: 10,
                 sigmaSpatial: 1.0,
                 sigmaRange: 0.10
             )
@@ -1043,6 +1097,18 @@ actor OpticalPipeline {
                 Self.depthMeters(from: depthMap, width: width, height: height)
             }
             depthTexture = try CoCAndTileEngine.makeDepthTexture(depth: depthMeters, width: width, height: height)
+        }
+        // Stage 9B-Fix-3 memory win: Depth Pro 2's CoreML model (~750 MB resident) is dead once
+        // the coarse metric depth has been refined by the guided pass. Drop it before CoC /
+        // Stage 10–23 / Film V2 finishing / encode allocate high-resolution heaps.
+        if request.unloadDepthModelAfterGuided,
+           let coreMLEstimator = depthEstimator as? DepthPro2CoreMLEstimator {
+            await coreMLEstimator.unloadModel()
+            AppSessionLogger.shared.log(
+                .capture,
+                "render:depth-model-unloaded stage=guided ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+                flushImmediately: true
+            )
         }
         var refinedDepthMap: MetricDepthMap?
         if request.captureRefinedDepth,
@@ -1098,10 +1164,9 @@ actor OpticalPipeline {
         guard cocResult.width == width, cocResult.height == height else {
             throw OpticalPipelineError.invalidInput("CoC engine output dimensions changed unexpectedly.")
         }
-        // Stage 9A.2: physical working-resolution CoC ceiling shared by every downstream
-        // consumer (tile bounds, background gather, foreground layers, RL/splat). The CoC
-        // diameter can never exceed 12% of the short edge, which caps every gather/splat
-        // radius at 6% of the short edge - foreground blur can never span the whole frame.
+        // Stage 9B-Fix-3: the CoC engine already calibrated `maxCoCPx` to the soft-knee
+        // asymptote (~4% of the long edge, e.g. 240 px at 4000×6000). Keep the Stage 9A.2
+        // 12%-of-short-edge physical safety ceiling on top for explicit diagnostic overrides.
         let shortEdge = min(width, height)
         let physicalMaxCoCPx = max(Float(shortEdge) * 0.12, 2.0)
         let maxCoCPx = min(Float(cocResult.maxCoCPx), physicalMaxCoCPx)
@@ -1247,12 +1312,15 @@ actor OpticalPipeline {
             buffers: buffers,
             persistentOutputs: true
         )
+        let specularAbsThreshold = Self.specularAbsThreshold(guideScale: cocResult.guideScale)
         let bgParams = SpecularExtractUniforms.make(
             width: graphWidth,
             height: graphHeight,
             sign: 0,
             maxPoints: 65_536,
-            layerMaskEnable: false
+            layerMaskEnable: false,
+            absThreshold: specularAbsThreshold,
+            relThreshold: Self.specularRelativeThreshold
         )
         let bgDetection = try await detectSpeculars(
             rgbSource: graphRGB,
@@ -1313,6 +1381,13 @@ actor OpticalPipeline {
         // Stage group B: Stages 14-20 (layers, gather, RL splat, defringe, over)
         // =====================================================================
         emit(progress, 14, "Partitioning Foreground Into Discontinuity Layers")
+        // Stage 9B-Fix-3: the field CoC map is `coc * fieldScale` sampled at `1/fieldScale`
+        // larger pixel spacing, so its per-field-pixel gradient is already the same physical
+        // px/px gradient as full-res. Keep the 1.5 threshold and only relax it slightly
+        // (`1.5 * sqrt(fieldScale)`) to compensate for resample softening, floored at 1.0.
+        let layerJumpThreshold: Float = usesBokehField
+            ? max(1.5 * Float(fieldScale.squareRoot()), 1.0)
+            : 1.5
         let partition = try await partitionForegroundLayers(
             coc: graphCoc,
             width: graphWidth,
@@ -1320,7 +1395,7 @@ actor OpticalPipeline {
             maxCoCPx: max(graphMaxCoCPx, 1.0),
             maxLayers: 4,
             bgThreshold: 0.5,
-            jumpThreshold: 1.5,
+            jumpThreshold: layerJumpThreshold,
             minLayerFraction: 0.004,
             arena: arena,
             transient: &transient,
@@ -1444,7 +1519,9 @@ actor OpticalPipeline {
                 sign: 1,
                 maxPoints: 65_536,
                 layerMaskEnable: true,
-                layerIndex: layer
+                layerIndex: layer,
+                absThreshold: specularAbsThreshold,
+                relThreshold: Self.specularRelativeThreshold
             )
             let fgDetection = try await detectSpeculars(
                 rgbSource: graphRGB,
@@ -1621,19 +1698,49 @@ actor OpticalPipeline {
             // survives `makeAllAliasable()` and the arena returns to a clean zeroed heap for the
             // Stage 21/22 full-resolution transients.
             let fullComposite = try makeResultTexture(width: width, height: height, pixelFormat: .rgba16Float)
-            let compositeBuffer = try makeCommandBuffer()
+            let handoff = Self.bokehFieldHandoff(fieldScale: fieldScale)
             let compositeUniforms = BlurUniforms(
                 image: SIMD4<UInt32>(UInt32(width), UInt32(height), UInt32(fieldWidth), UInt32(fieldHeight)),
-                params: SIMD4<Float>(Float(Self.bokehFieldInFocusCoC), Float(Self.bokehFieldBlurredCoC), 0, 0)
+                params: SIMD4<Float>(
+                    Self.bokehFieldInFocusCoC,
+                    handoff.min,
+                    handoff.max,
+                    0
+                )
             )
-            try encode2D(compositeBuffer, kernel: OpticalKernelName.bokehFieldComposite, width: width, height: height) { encoder in
-                encoder.setTexture(workingTexture, index: 0)
-                encoder.setTexture(compositeFinal, index: 1)
-                encoder.setTexture(cocResult.cocPxTexture, index: 2)
-                bindUniform(compositeUniforms, to: encoder, index: 0)
-                encoder.setTexture(fullComposite, index: 3)
+            // Stage 9B-Fix-3: split the full-resolution composite into bounded row bands
+            // (≤ `gatherBandPixelBudget` px per command buffer) so the fused 16-tap near-focus
+            // micro-disc gather can never approach the iOS GPU watchdog budget in one buffer.
+            let compositeRowsPerBand = max(Self.gatherBandPixelBudget / max(width, 1), 1)
+            var compositeRowStart = 0
+            while compositeRowStart < height {
+                let compositeRowCount = min(compositeRowsPerBand, height - compositeRowStart)
+                let compositeBand = SIMD2<UInt32>(
+                    UInt32(clamping: compositeRowStart),
+                    UInt32(clamping: compositeRowCount)
+                )
+                let compositeBuffer = try makeCommandBuffer()
+                try encode2D(
+                    compositeBuffer,
+                    kernel: OpticalKernelName.bokehFieldComposite,
+                    width: width,
+                    height: compositeRowCount
+                ) { encoder in
+                    encoder.setTexture(workingTexture, index: 0)
+                    encoder.setTexture(compositeFinal, index: 1)
+                    encoder.setTexture(cocResult.cocPxTexture, index: 2)
+                    bindUniform(compositeUniforms, to: encoder, index: 0)
+                    encoder.setTexture(fullComposite, index: 3)
+                    // Hardware-bilinear full-resolution guide for the 16-tap near-focus micro gather.
+                    encoder.setTexture(workingTexture, index: 4)
+                    bindUniform(compositeBand, to: encoder, index: 1)
+                }
+                try await commitAndWait(
+                    compositeBuffer,
+                    label: "bokehFieldComposite rows \(compositeRowStart)..<\(compositeRowStart + compositeRowCount)"
+                )
+                compositeRowStart += compositeRowCount
             }
-            try await commitAndWait(compositeBuffer, label: "bokehFieldComposite")
             // Every reduced-resolution bokeh-field texture is consumed by the full-resolution
             // composite; release the entire arena before the finishing transients allocate.
             arena.makeAllAliasable()
@@ -3192,6 +3299,31 @@ private extension OpticalPipeline {
                 maxLayers: maxLayers
             )
             centerMagnitudes = peaks.isEmpty ? [medianMagnitude] : peaks
+            // Stage 9B-Fix-3: a continuous-depth foreground (desk → keys → laptop) can form one
+            // broad histogram hump that prominence-peak picking merges into `layers = 1` even
+            // though strong foreground/midground/background silhouettes exist. When the
+            // jump-weighted histogram carries significant discontinuity evidence (jump pixels
+            // are weighted 5× vs 1×) across a wide |CoC| range, stratify the weighted histogram
+            // into 2–3 equal-mass log-spaced layers instead of collapsing to a single blur.
+            if centerMagnitudes.count <= 1, maxLayers > 1, sMax > sMin * 2.0 {
+                let weightedTotal = weightedHistogram.reduce(0.0) { $0 + Double($1) }
+                let countHistogram = readUInt32Array(countBuffer, count: weightedBins)
+                let countTotal = countHistogram.reduce(0.0) { $0 + Double($1) }
+                let jumpEnergyShare = weightedTotal > 0
+                    ? max(weightedTotal - countTotal, 0) / weightedTotal
+                    : 0
+                if jumpEnergyShare >= 0.05 {
+                    let strata = min(maxLayers, sMax > sMin * 4.0 ? 3 : 2)
+                    let stratified = Self.stratifiedLayerCenters(
+                        weightedHistogram: weightedHistogram,
+                        edges: edges,
+                        count: strata
+                    )
+                    if stratified.count >= 2 {
+                        centerMagnitudes = stratified
+                    }
+                }
+            }
         }
         centerMagnitudes.sort()
         if centerMagnitudes.count > maxLayers {
@@ -3343,6 +3475,43 @@ private extension OpticalPipeline {
             layerCount: keptCenters.count,
             fgCount: fgTotal
         )
+    }
+
+    /// Equal-mass log-spaced strata centers for continuous-depth foreground scenes (Stage
+    /// 9B-Fix-3): splits a jump-weighted histogram into `count` quantile strata, deduplicated by
+    /// the same 25% log-distance merge used by peak picking.
+    nonisolated static func stratifiedLayerCenters(
+        weightedHistogram: [UInt32],
+        edges: [Double],
+        count: Int
+    ) -> [Double] {
+        let bins = weightedHistogram.count
+        guard bins > 0, edges.count == bins + 1, count >= 2 else { return [] }
+        var total = 0.0
+        for value in weightedHistogram {
+            total += Double(value)
+        }
+        guard total > 0 else { return [] }
+        var centers: [Double] = []
+        for stratum in 0..<count {
+            let target = (Double(stratum) + 0.5) / Double(count) * total
+            var cumulative = 0.0
+            var chosen = bins - 1
+            for (index, value) in weightedHistogram.enumerated() {
+                cumulative += Double(value)
+                if cumulative >= target {
+                    chosen = index
+                    break
+                }
+            }
+            let center = (max(edges[chosen], 1e-9) * max(edges[chosen + 1], 1e-9)).squareRoot()
+            if let last = centers.last,
+               abs(log(center / last)) <= OcclusionLayerMath.mergeLogDistance {
+                continue
+            }
+            centers.append(center)
+        }
+        return centers.sorted()
     }
 
     static func paddedVector(_ values: [Float]) -> SIMD4<Float> {

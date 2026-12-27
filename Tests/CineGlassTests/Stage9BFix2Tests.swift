@@ -45,10 +45,14 @@ struct Stage9BFix2Tests {
     func guidedDepthUpsampleEdgeSharpness() throws {
         let metal = try Self.makeMetal()
         let upsampler = try GuidedDepthUpsampler(device: metal.device, library: metal.library)
-        let width = 64
-        let height = 48
-        let coarseWidth = 16
-        let coarseHeight = 12
+        // Production-like 2400×1600 frame: Fast Guided Filter working grid downsamples to
+        // 1024×683 and the 480×320 coarse depth map gives ~2.1 working px per coarse texel
+        // (~1.8× coarser than the 576→683 production ratio on a 4000×6000 frame; radius 10
+        // still snaps the depth step to the RGB edge with a 0 px transition).
+        let width = 2400
+        let height = 1600
+        let coarseWidth = 480
+        let coarseHeight = 320
         let nearDepth: Float = 2.0
         let farDepth: Float = 5.0
         let edgeX = width / 2
@@ -72,7 +76,7 @@ struct Stage9BFix2Tests {
             pixelFormat: .rgba16Float
         )
 
-        // Coarse (16×12) depth step: 2 m on the left half, 5 m on the right half.
+        // Coarse (480×320) depth step: 2 m on the left half, 5 m on the right half.
         var coarse = [Float](repeating: 0, count: coarseWidth * coarseHeight)
         for y in 0..<coarseHeight {
             for x in 0..<coarseWidth {
@@ -88,7 +92,7 @@ struct Stage9BFix2Tests {
         let guidedOptions = GuidedDepthUpsampleOptions(
             isEnabled: true,
             strength: 1.0,
-            radius: 2,
+            radius: 10,
             sigmaSpatial: 1.0,
             sigmaRange: 0.10
         )
@@ -109,15 +113,16 @@ struct Stage9BFix2Tests {
         let transitionWidth = Self.transitionColumnCount(row: middleRow, low: nearDepth, high: farDepth)
         #expect(transitionWidth <= 2, "guided edge transition \(transitionWidth) px")
 
-        // Flat interior depths must not shift (error < 0.01 m on both sides).
+        // Flat interior depths must not shift (error < 0.01 m on both sides, outside the
+        // 10-working-px box radius ≈ 24 full-res px).
         var maxLeftError: Float = 0
         var maxRightError: Float = 0
         for y in 0..<height {
             for x in 0..<width {
                 let value = refined[y * width + x]
-                if x < edgeX - 8 {
+                if x < edgeX - 80 {
                     maxLeftError = max(maxLeftError, abs(value - nearDepth))
-                } else if x > edgeX + 8 {
+                } else if x > edgeX + 80 {
                     maxRightError = max(maxRightError, abs(value - farDepth))
                 }
             }
@@ -125,9 +130,9 @@ struct Stage9BFix2Tests {
         #expect(maxLeftError < 0.01, "left interior depth error \(maxLeftError)") 
         #expect(maxRightError < 0.01, "right interior depth error \(maxRightError)")
 
-        // The depth step aligns with the RGB boundary (within 1 px).
+        // The depth step aligns with the RGB boundary (within 2 px).
         let firstFarColumn = middleRow.firstIndex(where: { $0 >= (nearDepth + farDepth) * 0.5 }) ?? -1
-        #expect(abs(firstFarColumn - edgeX) <= 1, "edge landed at column \(firstFarColumn), RGB edge at \(edgeX)")
+        #expect(abs(firstFarColumn - edgeX) <= 2, "edge landed at column \(firstFarColumn), RGB edge at \(edgeX)")
 
         // The hook is real: strength 0 falls back to plain bilinear resampling (wider transition).
         let baselineOutput = try GuidedDepthUpsampler.makeSharedScalarTexture(
@@ -436,12 +441,18 @@ struct Stage9BFix2Tests {
 
     // MARK: - 5. Stage 9B-Fix-2B hang root-cause regression tests
 
-    @Test("Guided depth upsampler is bounded to radius 2 and completes a 4500x3000 (Auto-48MP crop) pass")
+    @Test("Guided depth upsampler is bounded to radius 1...16 and completes a 4500x3000 (Auto-48MP crop) pass")
     func guidedDepthHighResolutionCompletes() throws {
-        // Radius is capped at 2 (25 taps/pixel) so the full-resolution pass stays a short,
-        // bounded GPU dispatch instead of stalling the Metal watchdog.
-        #expect(GuidedDepthUpsampleOptions(radius: 3).radius == 2)
+        // Stage 9B-Fix-3 Fast Guided Filter: working-guide box radius is bounded to 1...16
+        // (≤ 33 taps/axis at ≤ 1024 px long edge) so every pass stays a short, bounded dispatch.
+        #expect(GuidedDepthUpsampleOptions.maximumRadius == 16)
+        #expect(GuidedDepthUpsampleOptions(radius: 3).radius == 3)
         #expect(GuidedDepthUpsampleOptions(radius: 0).radius == 1)
+        #expect(GuidedDepthUpsampleOptions(radius: 99).radius == 16)
+        #expect(GuidedDepthUpsampleOptions().radius == 10)
+        #expect(GuidedDepthUpsampler.workingLongEdgeCap == 1024)
+        #expect(GuidedDepthUpsampler.workingDimensions(fullWidth: 4000, fullHeight: 6000).width == 683)
+        #expect(GuidedDepthUpsampler.workingDimensions(fullWidth: 4000, fullHeight: 6000).height == 1024)
         #expect(GuidedDepthUpsampler.maximumFullResolutionPixels >= 6000 * 4000)
 
         let metal = try Self.makeMetal()
@@ -913,6 +924,346 @@ struct Stage9BFix2Tests {
             subjectGradient > max(backgroundGradient * 4.0, 0.015),
             "subject detail gradient \(subjectGradient) vs background gradient \(backgroundGradient)"
         )
+    }
+
+    // MARK: - 7. Stage 9B-Fix-3 Fast Guided Filter, continuous distance falloff & circular bokeh
+
+    @Test("Fast Guided Filter snaps a 576x768 coarse depth step to a 4000x6000 RGB edge with sharp alignment")
+    func fastGuidedFilterSnapsCoarseStepAt24MP() throws {
+        let metal = try Self.makeMetal()
+        let upsampler = try GuidedDepthUpsampler(device: metal.device, library: metal.library)
+        let width = 4000
+        let height = 6000
+        let coarseWidth = 576
+        let coarseHeight = 768
+        let nearDepth: Float = 1.2
+        let farDepth: Float = 5.5
+        // Coarse depth step at coarse column 288 maps to full-res x = 288 / 576 * 4000 = 2000.
+        let edgeX = 2000
+
+        // Full-resolution RGB guide with a sharp vertical step at `edgeX`.
+        let guide = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let band = Self.makeHalfFloatBand(width: width, height: 16) { x, _ in
+            let value: Float = x < edgeX ? 0.02 : 0.90
+            return (value, value * 0.96, value * 0.90)
+        }
+        var row = 0
+        while row < height {
+            let rows = min(16, height - row)
+            band.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    guide.replace(
+                        region: MTLRegion(
+                            origin: MTLOrigin(x: 0, y: row, z: 0),
+                            size: MTLSize(width: width, height: rows, depth: 1)
+                        ),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: width * 4 * MemoryLayout<UInt16>.stride
+                    )
+                }
+            }
+            row += rows
+        }
+
+        var coarse = [Float](repeating: 0, count: coarseWidth * coarseHeight)
+        for y in 0..<coarseHeight {
+            for x in 0..<coarseWidth {
+                coarse[y * coarseWidth + x] = x < coarseWidth / 2 ? nearDepth : farDepth
+            }
+        }
+
+        // Shared output texture without an expensive value prefill (kernel overwrites every texel).
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        let output = try #require(metal.device.makeTexture(descriptor: descriptor))
+
+        try upsampler.upsampleSync(
+            guide: guide,
+            coarseDepthMeters: coarse,
+            coarseWidth: coarseWidth,
+            coarseHeight: coarseHeight,
+            outputDepthMeters: output,
+            options: GuidedDepthUpsampleOptions(isEnabled: true, strength: 1.0, radius: 10),
+            commandQueue: metal.queue
+        )
+
+        // Bounded-memory readback: 8 rows across the width at three heights.
+        var checkedRows = 0
+        for originY in [64, 3000, 5932] {
+            let rows = try #require(GuidedDepthUpsampler.readDepthMeters(
+                from: output,
+                originY: originY,
+                rowCount: 8
+            ))
+            #expect(rows.count == width * 8)
+            #expect(rows.allSatisfy { $0.isFinite && $0 > 0 })
+            for r in 0..<8 {
+                let line = Array(rows[(r * width)..<((r + 1) * width)])
+                let transition = Self.transitionColumnCount(row: line, low: nearDepth, high: farDepth)
+                #expect(transition <= 2, "guided edge transition \(transition) px at y=\(originY + r)")
+                let firstFar = line.firstIndex(where: { $0 >= (nearDepth + farDepth) * 0.5 }) ?? -1
+                #expect(abs(firstFar - edgeX) <= 2, "edge landed at \(firstFar), RGB edge at \(edgeX)")
+                // Flat interiors (beyond the box-filter radius, ~59 full-res px) stay exact.
+                #expect(abs(line[edgeX - 200] - nearDepth) < 0.05)
+                #expect(abs(line[edgeX + 200] - farDepth) < 0.05)
+                checkedRows += 1
+            }
+        }
+        #expect(checkedRows == 24)
+    }
+
+    @Test("CoC falls off progressively across 0.3/0.45/0.75/1.4 m without plateau and the field handoff is seamless")
+    func continuousDistanceFalloffAndFieldHandoff() async throws {
+        // --- Real-Metal Stage 8 CoC engine: 4 depth bands focused at 0.3 m ----------------
+        let metal = try Self.makeMetal()
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "leica_q_28_f17" }))
+        let engine = try CoCAndTileEngine()
+        let width = 512
+        let height = 128
+        let depths: [Float] = [0.3, 0.45, 0.75, 1.4]
+        var depthMeters = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let band = min(x / (width / 4), 3)
+                depthMeters[y * width + x] = depths[band]
+            }
+        }
+        let rgb = [Float](repeating: 0.25, count: width * height * 3)
+        let request = CoCRequest(
+            lens: lens,
+            aperture: 1.7,
+            manualFocusDistanceMeters: 0.3
+        )
+        let result = try await engine.process(
+            rgbLinear: rgb,
+            depthMeters: depthMeters,
+            width: width,
+            height: height,
+            request: request
+        )
+        let coc = try #require(CoCAndTileEngine.readR32Float(from: result.cocPxTexture))
+        let centers = depths.indices.map { index -> Float in
+            coc[(height / 2) * width + (index * (width / 4) + width / 8)]
+        }
+        // Focus plane band is ~0; the three out-of-focus bands increase monotonically with no
+        // early plateau (soft-knee compression, not a hard clamp).
+        #expect(abs(centers[0]) < 0.2, "focus band CoC \(centers[0])")
+        #expect(centers[1] > 2.0)
+        #expect(centers[2] > centers[1] * 1.3, "0.75 m vs 0.45 m: \(centers[2]) vs \(centers[1])")
+        #expect(centers[3] > centers[2] + 0.75, "1.4 m vs 0.75 m: \(centers[3]) vs \(centers[2])")
+        let softMax = max(Double(max(width, height)) * CoCAndTileEngine.softMaxCoCFraction, 2.0)
+        #expect(Double(centers[3]) < softMax, "far CoC \(centers[3]) hit the soft asymptote \(softMax)")
+
+        // Kernel output matches the pure Swift deadzone + tanh compression mirror.
+        let deadzone = CoCAndTileEngine.focusDeadzonePx(shortEdge: Double(min(width, height)))
+        for (index, depth) in depths.enumerated() {
+            let linear = try SignedCoCMath.signedCoCPx(
+                zM: Double(depth),
+                zFocusM: 0.3,
+                lens: lens,
+                widthPx: Double(width),
+                aperture: 1.7
+            )
+            let expected = CoCAndTileEngine.softKneeCoCPx(
+                linearPx: linear,
+                softMaxPx: softMax,
+                deadzonePx: deadzone
+            )
+            #expect(abs(Double(centers[index]) - expected) < 0.15, "band \(depth) m: \(centers[index]) vs \(expected)")
+        }
+
+        // --- Field handoff band scales with 1/fieldScale and is smoothstep-continuous ----
+        let fieldScale = OpticalPipeline.bokehFieldScale(width: 4000, height: 6000)
+        let handoff = OpticalPipeline.bokehFieldHandoff(fieldScale: fieldScale)
+        #expect(abs(handoff.min - Float(1.5 / fieldScale)) < 0.02)
+        #expect(abs(handoff.max - Float(3.5 / fieldScale)) < 0.02)
+        #expect(handoff.min > 4.0 && handoff.max > 10.0, "handoff band \(handoff)")
+        let inFocus = OpticalPipeline.bokehFieldInFocusCoC
+        #expect(inFocus == 0.5)
+        var previousField: Float = 0
+        var previousMicro: Float = 0
+        var maxStep: Float = 0
+        var coc: Float = 0
+        while coc <= handoff.max * 1.5 {
+            let weights = OpticalPipeline.bokehFieldCompositeWeights(
+                cocMagnitude: coc,
+                handoffMin: handoff.min,
+                handoffMax: handoff.max
+            )
+            #expect(weights.field >= previousField - 1e-6, "field weight not monotonic at \(coc)")
+            #expect(weights.micro >= previousMicro - 1e-6, "micro weight not monotonic at \(coc)")
+            maxStep = max(maxStep, weights.field - previousField)
+            previousField = weights.field
+            previousMicro = weights.micro
+            coc += 0.05
+        }
+        #expect(maxStep < 0.02, "handoff discontinuity step \(maxStep) per 0.05 px")
+        let atFocus = OpticalPipeline.bokehFieldCompositeWeights(
+            cocMagnitude: inFocus,
+            handoffMin: handoff.min,
+            handoffMax: handoff.max
+        )
+        #expect(atFocus.field == 0 && atFocus.micro == 0)
+        let atHandoffMin = OpticalPipeline.bokehFieldCompositeWeights(
+            cocMagnitude: handoff.min + 0.01,
+            handoffMin: handoff.min,
+            handoffMax: handoff.max
+        )
+        #expect(atHandoffMin.micro > 0.999, "micro gather must cover the field handoff start")
+        #expect(atHandoffMin.field < 0.01)
+        let atHandoffMax = OpticalPipeline.bokehFieldCompositeWeights(
+            cocMagnitude: handoff.max + 0.01,
+            handoffMin: handoff.min,
+            handoffMax: handoff.max
+        )
+        #expect(atHandoffMax.field > 0.999)
+    }
+
+    @Test("Bright linear highlight (luma 2.5) renders as a bright circular bokeh disc with bgSpec > 0")
+    func brightHighlightRendersCircularBokehDisc() async throws {
+        let metal = try Self.makeMetal()
+        let lens = try #require(LensProfileLoader.loadAll(from: .main).first(where: { $0.id == "hc_50_f35" }))
+        let width = 384
+        let height = 384
+        let centerX = width / 2
+        let centerY = height / 2
+        let background: Float = 0.03
+        let peakLuma: Float = 2.5
+
+        // Scene-linear frame: flat dark background + one sigma-1 px white highlight (luma 2.5).
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        var inputExcess: Float = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let dx = Double(x - centerX)
+                let dy = Double(y - centerY)
+                let gaussian = exp(-(dx * dx + dy * dy) / 2.0)
+                let excess = peakLuma * Float(gaussian)
+                let value = background + excess
+                let index = (y * width + x) * 3
+                rgb[index] = value
+                rgb[index + 1] = value
+                rgb[index + 2] = value
+                inputExcess += excess
+            }
+        }
+        let input = try GuidedDepthUpsampler.makeSharedRGBATexture(
+            device: metal.device,
+            rgb: rgb,
+            width: width,
+            height: height,
+            pixelFormat: .rgba16Float
+        )
+        let depthSide = 96
+        let depthMap = MetricDepthMap(
+            width: depthSide,
+            height: depthSide,
+            inverseDepth: [Float](repeating: 1.0 / 6.0, count: depthSide * depthSide),
+            focalLengthPx: 600,
+            source: .heuristicFallback
+        )
+
+        let pipeline = try OpticalPipeline()
+        let request = OpticalRenderRequest(
+            linearTexture: input,
+            lens: lens,
+            aperture: 3.5,
+            manualFocusDistanceMeters: 0.8,
+            qualityTier: .fullCinemaExport,
+            backgroundSamples: 64,
+            foregroundSamples: 48,
+            applyGlare: false,
+            applyDistortion: false,
+            produceDisplayOutput: false,
+            depthMap: depthMap,
+            guidedDepthUpsampleStrength: 1.0,
+            captureRefinedDepth: false
+        )
+        let result = try await pipeline.render(request: request)
+        #expect(result.backgroundSpecularCount > 0, "exposure-adapted threshold must find the 2.5-luma highlight")
+
+        let patchHalf = 24
+        let patchSide = patchHalf * 2
+        let patch = try Self.readRegionRGBA16(
+            texture: result.linearTexture,
+            device: metal.device,
+            queue: metal.queue,
+            originX: centerX - patchHalf,
+            originY: centerY - patchHalf,
+            width: patchSide,
+            height: patchSide
+        )
+        func luma(_ rgba: [Float], _ x: Int, _ y: Int) -> Float {
+            let i = (y * patchSide + x) * 4
+            return 0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2]
+        }
+        #expect(patch.allSatisfy { $0.isFinite && $0 >= 0 })
+
+        // Background level from the patch corners (far outside the disc).
+        var bgSum: Float = 0
+        var bgCount = 0
+        for (x, y) in [(0, 0), (patchSide - 1, 0), (0, patchSide - 1), (patchSide - 1, patchSide - 1)] {
+            bgSum += luma(patch, x, y)
+            bgCount += 1
+        }
+        let bgLevel = bgSum / Float(bgCount)
+
+        // Center 5x5 mean is dramatically brighter than the background (a real bokeh disc).
+        var centerSum: Float = 0
+        for dy in -2...2 {
+            for dx in -2...2 {
+                centerSum += luma(patch, patchHalf + dx, patchHalf + dy)
+            }
+        }
+        let centerMean = centerSum / 25
+        #expect(centerMean > max(bgLevel * 3, 0.15), "disc center \(centerMean) vs background \(bgLevel)")
+
+        // Circular symmetry: four quadrant means inside the disc stay balanced.
+        var quadrantMeans: [Float] = []
+        for (qx, qy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            var sum: Float = 0
+            var count = 0
+            for dy in -3...3 {
+                for dx in -3...3 {
+                    let px = patchHalf + qx * 2 + dx
+                    let py = patchHalf + qy * 2 + dy
+                    sum += luma(patch, min(max(px, 0), patchSide - 1), min(max(py, 0), patchSide - 1))
+                    count += 1
+                }
+            }
+            quadrantMeans.append(sum / Float(count))
+        }
+        let maxQ = try #require(quadrantMeans.max())
+        let minQ = try #require(quadrantMeans.min())
+        #expect(minQ > maxQ * 0.65, "disc quadrants asymmetric: \(quadrantMeans)")
+
+        // Energy conservation: integrated excess light around the highlight survives the
+        // remove+splat path and spreads over a disc rather than vanishing or exploding.
+        var outputExcess: Float = 0
+        for y in 0..<patchSide {
+            for x in 0..<patchSide {
+                outputExcess += max(luma(patch, x, y) - bgLevel, 0)
+            }
+        }
+        #expect(outputExcess > inputExcess * 0.35, "disc energy \(outputExcess) vs input \(inputExcess)")
+        #expect(outputExcess < inputExcess * 1.9, "disc energy blow-up \(outputExcess) vs input \(inputExcess)")
+        // The disc is well above background at 2 px but faded back out at 10 px.
+        let innerRing = luma(patch, patchHalf + 2, patchHalf)
+        let outerRing = luma(patch, patchHalf + 10, patchHalf)
+        #expect(innerRing > bgLevel * 1.8, "inner ring \(innerRing) vs background \(bgLevel)")
+        #expect(outerRing < innerRing, "bright energy leaked far outside the disc")
     }
 
     @Test("MetalCommandBufferGate resumes every waiter exactly once with the first outcome")

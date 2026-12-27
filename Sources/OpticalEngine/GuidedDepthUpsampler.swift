@@ -27,27 +27,36 @@ enum GuidedDepthUpsamplerError: Error, LocalizedError, Sendable, Equatable {
 }
 
 /// Clean toggle + strength hook for the RGB-guided depth edge upsampler.
+///
+/// Stage 9B-Fix-3: the upsampler is a true He et al. Fast Guided Filter. `radius` is now the
+/// separable box-filter radius in working-guide pixels (working long edge ≤ 1024 px), so the
+/// default `10` spans ~8 coarse `576×768` depth texels and snaps blurry coarse boundaries onto
+/// sharp RGB edges. `sigmaRange` scales the guide-variance regularisation `eps = 0.02 σ²`.
 struct GuidedDepthUpsampleOptions: Sendable, Equatable {
     /// Master toggle (`false` = plain bilinear resample of the coarse depth map).
     var isEnabled: Bool
     /// Blend strength in `0...1` between bilinear (`0`) and guided (`1`).
     var strength: Double
-    /// Largest supported joint-bilateral search radius in coarse texels. Capped at 2 (25 taps per
-    /// full-resolution pixel) so a 4500×3000–6000×4000 capture stays a short, bounded GPU dispatch
-    /// instead of stalling the Metal watchdog (Stage 9B-Fix-2B).
-    static let maximumRadius = 2
+    /// Largest supported separable box-filter radius in working-guide pixels. Kept bounded
+    /// (`<= 16`, 33 taps per axis at ≤ 1024 px long edge) so the GPU dispatch stays a short,
+    /// bounded pass instead of stalling the Metal watchdog.
+    static let maximumRadius = 16
+    /// Default working-guide long edge (px). Fits comfortably in ~45 MB of half/float working
+    /// textures at the 6000 px export cap and spans many coarse Depth Pro 2 texels.
+    static let defaultWorkingLongEdge = 1024
 
-    /// Joint-bilateral search radius in coarse texels (`1...maximumRadius`).
+    /// Separable box-filter radius in working-guide pixels (`1...maximumRadius`).
     var radius: Int
-    /// Spatial Gaussian sigma in coarse texels.
+    /// Legacy spatial sigma (retained for API compatibility; the Fast Guided Filter derives its
+    /// spatial support from the box radius).
     var sigmaSpatial: Double
-    /// Colour-range Gaussian sigma in tone-encoded RGB (`c / (1 + c)`).
+    /// Guide range regularisation scale (epsilon = `0.02 * sigmaRange²`).
     var sigmaRange: Double
 
     init(
         isEnabled: Bool = true,
         strength: Double = 1.0,
-        radius: Int = 2,
+        radius: Int = 10,
         sigmaSpatial: Double = 1.0,
         sigmaRange: Double = 0.10
     ) {
@@ -63,6 +72,12 @@ struct GuidedDepthUpsampleOptions: Sendable, Equatable {
 
     /// `true` when the shader should run the edge-aware path (enabled and non-zero strength).
     var isActive: Bool { isEnabled && strength > 1e-4 }
+
+    /// Guide-variance regularisation `eps = 0.02 σ²` (≈ 2e-4 at the default σ = 0.10).
+    var regularisationEpsilon: Float {
+        let sigma = Float(sigmaRange)
+        return max(0.02 * sigma * sigma, 1e-6)
+    }
 }
 
 /// RGB-guided depth upsampler (pre-Stage 6).
@@ -70,19 +85,30 @@ struct GuidedDepthUpsampleOptions: Sendable, Equatable {
 /// Refines a coarse Depth Pro 2 metric depth map against the full-resolution cropped RGB guide
 /// before `OpticalPipeline` computes signed Circles of Confusion, removing bokeh edge bleeding
 /// around thin stems, stray hair and high-contrast silhouettes. Real Metal compute kernels live
-/// in `GuidedDepthUpsampler.metal` (`guidedDepthPrepareGuideKernel` + `guidedDepthUpsampleKernel`).
+/// in `GuidedDepthUpsampler.metal`: a He et al. Fast Guided Filter at ≤ 1024 px working guide
+/// resolution (separable box moments → linear `(a, b)` coefficients), followed by one lightweight
+/// full-resolution pass that bilinearly upsamples `(a, b)` and evaluates
+/// `depth_hi = clamp(a * luma_hi + b, minDepth, maxDepth)`.
 ///
 /// `@unchecked Sendable`: owns only immutable Metal pipeline objects; textures are passed in and
 /// out on the caller's serial command queue.
 final class GuidedDepthUpsampler: @unchecked Sendable {
-    static let prepareGuideKernelName = "guidedDepthPrepareGuideKernel"
+    static let prepareStatsKernelName = "guidedDepthPrepareStatsKernel"
+    static let boxHorizontalKernelName = "guidedDepthBoxHKernel"
+    static let boxVerticalKernelName = "guidedDepthBoxVKernel"
+    static let coefficientsKernelName = "guidedDepthCoefficientsKernel"
     static let upsampleKernelName = "guidedDepthUpsampleKernel"
-    /// Hard pixel budget for the full-resolution joint-bilateral pass (covers 6000×6000). Larger
+    /// Hard pixel budget for the full-resolution evaluation pass (covers 6000×6000). Larger
     /// targets are rejected before any GPU dispatch instead of stalling the watchdog.
     static let maximumFullResolutionPixels = 36_000_000
+    /// Long edge (px) of the working guide/statistics grid used by the guided filter.
+    static let workingLongEdgeCap = GuidedDepthUpsampleOptions.defaultWorkingLongEdge
 
     let device: MTLDevice
-    private let preparePipeline: MTLComputePipelineState
+    private let prepareStatsPipeline: MTLComputePipelineState
+    private let boxHorizontalPipeline: MTLComputePipelineState
+    private let boxVerticalPipeline: MTLComputePipelineState
+    private let coefficientsPipeline: MTLComputePipelineState
     private let upsamplePipeline: MTLComputePipelineState
 
     init(device: MTLDevice? = MTLCreateSystemDefaultDevice(), library: MTLLibrary? = nil) throws {
@@ -99,27 +125,31 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         } else {
             throw GuidedDepthUpsamplerError.libraryUnavailable
         }
-        guard let prepareFunction = metalLibrary.makeFunction(name: Self.prepareGuideKernelName) else {
-            throw GuidedDepthUpsamplerError.functionMissing(Self.prepareGuideKernelName)
+        func makePipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let function = metalLibrary.makeFunction(name: name) else {
+                throw GuidedDepthUpsamplerError.functionMissing(name)
+            }
+            do {
+                return try device.makeComputePipelineState(function: function)
+            } catch {
+                throw GuidedDepthUpsamplerError.pipelineCreationFailed("\(name): \(error.localizedDescription)")
+            }
         }
-        guard let upsampleFunction = metalLibrary.makeFunction(name: Self.upsampleKernelName) else {
-            throw GuidedDepthUpsamplerError.functionMissing(Self.upsampleKernelName)
-        }
-        do {
-            self.preparePipeline = try device.makeComputePipelineState(function: prepareFunction)
-            self.upsamplePipeline = try device.makeComputePipelineState(function: upsampleFunction)
-        } catch {
-            throw GuidedDepthUpsamplerError.pipelineCreationFailed(error.localizedDescription)
-        }
+        self.prepareStatsPipeline = try makePipeline(Self.prepareStatsKernelName)
+        self.boxHorizontalPipeline = try makePipeline(Self.boxHorizontalKernelName)
+        self.boxVerticalPipeline = try makePipeline(Self.boxVerticalKernelName)
+        self.coefficientsPipeline = try makePipeline(Self.coefficientsKernelName)
+        self.upsamplePipeline = try makePipeline(Self.upsampleKernelName)
         self.device = device
     }
 
-    /// Encodes the two-pass guided upsampler into `commandBuffer`:
-    /// 1. full-resolution RGB guide → tone-encoded coarse guide (`coarseWidth × coarseHeight`);
-    /// 2. joint-bilateral coarse depth → full-resolution metric depth (`outputDepthMeters`).
+    /// Encodes the Fast Guided Filter into `commandBuffer`:
+    /// 1. working-res stats `(I, p, I², Ip)` from the full-res RGB guide + coarse metric depth;
+    /// 2. horizontal then vertical separable box mean;
+    /// 3. linear coefficients `a = cov / (var + eps)`, `b = meanP - a * meanI`;
+    /// 4. full-resolution `depth = clamp(a * luma_hi + b)` blended with the bilinear baseline.
     ///
-    /// Returns the temporary coarse textures that must stay alive until the command buffer
-    /// completes (Metal retains resources, but keeping the array is a zero-cost explicit guard).
+    /// Returns the temporary textures that must stay alive until the command buffer completes.
     @discardableResult
     func encodeUpsample(
         guide: MTLTexture,
@@ -157,56 +187,114 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         guard coarseWidth > 0, coarseHeight > 0, coarseDepthMeters.count >= coarseWidth * coarseHeight else {
             throw GuidedDepthUpsamplerError.invalidInput("Coarse depth map does not match its dimensions.")
         }
+
+        let working = Self.workingDimensions(fullWidth: fullWidth, fullHeight: fullHeight)
+        let radius = min(max(options.radius, 1), GuidedDepthUpsampleOptions.maximumRadius)
+        let uniforms = GuidedDepthUniforms(
+            image: SIMD4<UInt32>(
+                UInt32(fullWidth),
+                UInt32(fullHeight),
+                UInt32(coarseWidth),
+                UInt32(coarseHeight)
+            ),
+            params: SIMD4<UInt32>(
+                UInt32(radius),
+                options.isActive ? 1 : 0,
+                UInt32(working.width),
+                UInt32(working.height)
+            ),
+            options: SIMD4<Float>(
+                options.regularisationEpsilon,
+                Float(options.sigmaRange),
+                Float(options.strength),
+                0
+            ),
+            extra: .zero
+        )
         let coarseDepthTexture = try Self.makeSharedScalarTexture(
             device: device,
             values: coarseDepthMeters,
             width: coarseWidth,
             height: coarseHeight
         )
-        let coarseGuideTexture = try Self.makeSharedRGBATexture(
-            device: device,
-            width: coarseWidth,
-            height: coarseHeight
-        )
-        let uniforms = GuidedDepthUniforms.make(
-            fullWidth: fullWidth,
-            fullHeight: fullHeight,
-            coarseWidth: coarseWidth,
-            coarseHeight: coarseHeight,
-            radius: min(max(options.radius, 1), GuidedDepthUpsampleOptions.maximumRadius),
-            enabled: options.isActive,
-            sigmaSpatial: Float(options.sigmaSpatial),
-            sigmaRange: Float(options.sigmaRange),
-            strength: Float(options.strength)
-        )
-        let temporaryTextures = [coarseDepthTexture, coarseGuideTexture]
 
-        // --- Pass 1: full-res RGB guide → encoded coarse guide --------------------
         if options.isActive {
-            guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-                throw GuidedDepthUpsamplerError.encoderUnavailable
+            // Working-resolution statistics at ≤ 1024 px long edge (~2.8 MP max, ~45 MB total).
+            let statsRaw = try makePrivateStatTexture(width: working.width, height: working.height)
+            let statsHorizontal = try makePrivateStatTexture(width: working.width, height: working.height)
+            let statsMean = try makePrivateStatTexture(width: working.width, height: working.height)
+            let coefficients = try makePrivateStatTexture(width: working.width, height: working.height)
+
+            try encode2D(
+                commandBuffer,
+                pipeline: prepareStatsPipeline,
+                width: working.width,
+                height: working.height
+            ) { encoder in
+                encoder.setTexture(guide, index: 0)
+                encoder.setTexture(coarseDepthTexture, index: 1)
+                encoder.setTexture(statsRaw, index: 2)
+                bindGuidedUniform(uniforms, to: encoder, index: 0)
             }
-            encoder.setComputePipelineState(preparePipeline)
-            encoder.setTexture(guide, index: 0)
-            encoder.setTexture(coarseGuideTexture, index: 1)
-            bindGuidedUniform(uniforms, to: encoder, index: 0)
-            encode2D(encoder, pipeline: preparePipeline, width: coarseWidth, height: coarseHeight)
-            encoder.endEncoding()
+            try encode2D(
+                commandBuffer,
+                pipeline: boxHorizontalPipeline,
+                width: working.width,
+                height: working.height
+            ) { encoder in
+                encoder.setTexture(statsRaw, index: 0)
+                encoder.setTexture(statsHorizontal, index: 1)
+                bindGuidedUniform(uniforms, to: encoder, index: 0)
+            }
+            try encode2D(
+                commandBuffer,
+                pipeline: boxVerticalPipeline,
+                width: working.width,
+                height: working.height
+            ) { encoder in
+                encoder.setTexture(statsHorizontal, index: 0)
+                encoder.setTexture(statsMean, index: 1)
+                bindGuidedUniform(uniforms, to: encoder, index: 0)
+            }
+            try encode2D(
+                commandBuffer,
+                pipeline: coefficientsPipeline,
+                width: working.width,
+                height: working.height
+            ) { encoder in
+                encoder.setTexture(statsMean, index: 0)
+                encoder.setTexture(coefficients, index: 1)
+                bindGuidedUniform(uniforms, to: encoder, index: 0)
+            }
+            try encode2D(
+                commandBuffer,
+                pipeline: upsamplePipeline,
+                width: fullWidth,
+                height: fullHeight
+            ) { encoder in
+                encoder.setTexture(guide, index: 0)
+                encoder.setTexture(coarseDepthTexture, index: 1)
+                encoder.setTexture(coefficients, index: 2)
+                encoder.setTexture(outputDepthMeters, index: 3)
+                bindGuidedUniform(uniforms, to: encoder, index: 0)
+            }
+            return [coarseDepthTexture, statsRaw, statsHorizontal, statsMean, coefficients]
         }
 
-        // --- Pass 2: joint-bilateral coarse depth → full-res metric depth ---------
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw GuidedDepthUpsamplerError.encoderUnavailable
+        // Disabled / zero strength: single full-resolution bilinear baseline pass.
+        try encode2D(
+            commandBuffer,
+            pipeline: upsamplePipeline,
+            width: fullWidth,
+            height: fullHeight
+        ) { encoder in
+            encoder.setTexture(guide, index: 0)
+            encoder.setTexture(coarseDepthTexture, index: 1)
+            encoder.setTexture(coarseDepthTexture, index: 2)
+            encoder.setTexture(outputDepthMeters, index: 3)
+            bindGuidedUniform(uniforms, to: encoder, index: 0)
         }
-        encoder.setComputePipelineState(upsamplePipeline)
-        encoder.setTexture(guide, index: 0)
-        encoder.setTexture(coarseGuideTexture, index: 1)
-        encoder.setTexture(coarseDepthTexture, index: 2)
-        encoder.setTexture(outputDepthMeters, index: 3)
-        bindGuidedUniform(uniforms, to: encoder, index: 0)
-        encode2D(encoder, pipeline: upsamplePipeline, width: fullWidth, height: fullHeight)
-        encoder.endEncoding()
-        return temporaryTextures
+        return [coarseDepthTexture]
     }
 
     /// Synchronous convenience used by real-Metal unit tests (waits on the command buffer on the
@@ -247,7 +335,38 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         }
     }
 
+    // MARK: - Working grid
+
+    /// Working-guide resolution for the Fast Guided Filter (long edge ≤ `workingLongEdgeCap`).
+    static func workingDimensions(fullWidth: Int, fullHeight: Int) -> (width: Int, height: Int) {
+        let longEdge = max(fullWidth, fullHeight)
+        guard longEdge > workingLongEdgeCap else {
+            return (max(fullWidth, 1), max(fullHeight, 1))
+        }
+        let scale = Double(workingLongEdgeCap) / Double(longEdge)
+        return (
+            max(Int((Double(fullWidth) * scale).rounded()), 1),
+            max(Int((Double(fullHeight) * scale).rounded()), 1)
+        )
+    }
+
     // MARK: - Texture helpers (also used by real-Metal tests)
+
+    /// Private working texture for the 4-channel working-resolution guide statistics.
+    private func makePrivateStatTexture(width: Int, height: Int) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw GuidedDepthUpsamplerError.textureAllocationFailed
+        }
+        return texture
+    }
 
     static func makeSharedScalarTexture(
         device: MTLDevice,
@@ -355,12 +474,42 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
         return ok ? values : nil
     }
 
+    /// Reads a horizontal band of rows from a shared `r32Float` depth texture (bounded-memory
+    /// test helper for 4000×6000 readbacks).
+    static func readDepthMeters(
+        from texture: MTLTexture,
+        originY: Int,
+        rowCount: Int
+    ) -> [Float]? {
+        guard texture.pixelFormat == .r32Float else { return nil }
+        let width = texture.width
+        let height = texture.height
+        guard originY >= 0, rowCount > 0, originY + rowCount <= height else { return nil }
+        var values = [Float](repeating: 0, count: width * rowCount)
+        let region = MTLRegion(
+            origin: MTLOrigin(x: 0, y: originY, z: 0),
+            size: MTLSize(width: width, height: rowCount, depth: 1)
+        )
+        let ok: Bool = values.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            texture.getBytes(base, bytesPerRow: width * MemoryLayout<Float>.stride, from: region, mipmapLevel: 0)
+            return true
+        }
+        return ok ? values : nil
+    }
+
     private func encode2D(
-        _ encoder: MTLComputeCommandEncoder,
+        _ commandBuffer: MTLCommandBuffer,
         pipeline: MTLComputePipelineState,
         width: Int,
-        height: Int
-    ) {
+        height: Int,
+        configure: (MTLComputeCommandEncoder) -> Void
+    ) throws {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw GuidedDepthUpsamplerError.encoderUnavailable
+        }
+        encoder.setComputePipelineState(pipeline)
+        configure(encoder)
         let groupWidth = 16
         let groupHeight = 16
         let groups = MTLSize(
@@ -372,6 +521,7 @@ final class GuidedDepthUpsampler: @unchecked Sendable {
             groups,
             threadsPerThreadgroup: MTLSize(width: groupWidth, height: groupHeight, depth: 1)
         )
+        encoder.endEncoding()
     }
 }
 

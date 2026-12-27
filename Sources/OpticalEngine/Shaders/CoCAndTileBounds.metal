@@ -189,16 +189,29 @@ kernel void cocSignedKernel(
     float focusM = u.focus.x;
     float focalMM = u.lens.x;
     float nEq = u.lens.y;
-    float maxCoCPx = max(u.focus.y, 0.0f);
+    // Stage 9B-Fix-3: `u.focus.y` is the soft-knee asymptote (`softMaxCoC`, ~4% of the long edge).
+    float softMaxCoCPx = max(u.focus.y, 1e-3f);
+    float deadzonePx = max(u.options.w, 0.0f);
     float zfMM = focusM * 1000.0f;
     float zMM = depthM * 1000.0f;
     float cocPx = 0.0f;
     if (nEq > 1e-6f && focalMM > 1e-6f && zfMM > focalMM + 1e-6f && zMM > 1e-6f) {
+        // Linear in the focus-relative disparity delta = (1/z_f - 1/z):
+        //   (z - z_f)/z = z_f * delta,  CoC_mm = f²/(N(z_f - f)) * z_f * delta.
+        // Expressed in the same algebra as before so the physical scale is unchanged.
         float ratio = (zMM - zfMM) / zMM;
         float cocMM = (focalMM * focalMM) / (nEq * (zfMM - focalMM)) * ratio;
-        cocPx = clamp(cocMM * float(width) / 36.0f, -maxCoCPx, maxCoCPx);
-        if (isnan(cocPx) || isinf(cocPx)) {
-            cocPx = 0.0f;
+        float linearPx = cocMM * float(width) / 36.0f;
+        if (isfinite(linearPx)) {
+            // Gentle focus-plane deadzone followed by soft-knee hyperbolic-tangent compression:
+            //   f(m) = softMax * tanh(m / softMax)
+            // asymptotically capped at softMax, C1-smooth at the knee, never a hard clamp cliff.
+            float magnitude = max(fabs(linearPx) - deadzonePx, 0.0f);
+            float compressed = softMaxCoCPx * tanh(magnitude / softMaxCoCPx);
+            cocPx = (linearPx < 0.0f) ? -compressed : compressed;
+            if (!isfinite(cocPx)) {
+                cocPx = 0.0f;
+            }
         }
     }
     cocTexture.write(float4(cocPx, 0.0f, 0.0f, 1.0f), gid);

@@ -704,7 +704,8 @@ final class MasterRenderCoordinator: Sendable {
             exifFocalLength35mm: metadata?.exifFocalLength35mm,
             depthRGBLinear: nil,
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
-            captureRefinedDepth: request.qualityTier == .interactivePreview
+            captureRefinedDepth: request.qualityTier == .interactivePreview,
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
         )
         if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
             breadcrumb?("guided")
@@ -822,7 +823,8 @@ final class MasterRenderCoordinator: Sendable {
                 exifFocalLength35mm: metadata?.exifFocalLength35mm,
                 depthRGBLinear: nil,
                 guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
-                captureRefinedDepth: request.qualityTier == .interactivePreview
+                captureRefinedDepth: request.qualityTier == .interactivePreview,
+                unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
             )
             if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
                 breadcrumb?("guided")

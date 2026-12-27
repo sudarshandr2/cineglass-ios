@@ -26,12 +26,18 @@
 //   jfaStepKernel            — jump-flooding nearest-seed propagation pass.
 //   bgCocResolveKernel       — gather nearest background CoC from JFA seeds.
 //   psfSupportSeedInitKernel — JFA seeds for foreground layer alpha support.
-//   psfSupportResolveKernel  — support mask = distance <= ceil(r*1.02)+2.
+//   psfSupportResolveKernel  — soft-alpha dilated support mask: full inside the gather
+//                              radius, fading to zero over a >= 3 px shoulder.
 //   psfWeightRawKernel       — Vogel sample weights from atlas cells (per column).
 //   psfWeightNormalizeKernel — per-column/channel weight normalization (energy 1).
 //   psfGatherKernel          — 448/384 (or reduced) radial gather (bg + fg).
 //   psfLayerCompositeKernel  — premultiplied Porter-Duff over composite.
 // ===========================================================================
+
+static inline float psfSmoothstep(float edge0, float edge1, float value) {
+    float t = clamp((value - edge0) / max(edge1 - edge0, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 
 static inline float4 psfBilinearRead(
     texture2d<float, access::read> tex,
@@ -231,14 +237,18 @@ kernel void psfSupportResolveKernel(
     }
     uint packed = seeds.read(gid).r;
     float radiusPx = min(0.5f * max(u.selector.w, 0.0f), 0.5f * max(u.coc.x, 0.0f));
-    float supportRadius = ceil(radiusPx * 1.02f) + 2.0f;
+    // Stage 9B-Fix-3: soft-alpha dilation — full support across the gather radius, then a
+    // smooth shoulder (>= 3 px) fading to zero so mip-level alpha bleed is trimmed smoothly
+    // instead of a binary 0.5 support cutoff.
+    float coreRadius = max(radiusPx, 0.0f);
+    float fade = max(3.0f, 0.10f * max(radiusPx, 0.0f));
+    float outerRadius = coreRadius + fade;
     float value = 0.0f;
     if (psfSeedIsValid(packed)) {
         float2 seed = psfUnpackSeed(packed);
         float2 delta = float2(float(gid.x), float(gid.y)) - seed;
-        if ((delta.x * delta.x + delta.y * delta.y) <= supportRadius * supportRadius) {
-            value = 1.0f;
-        }
+        float dist = sqrt(delta.x * delta.x + delta.y * delta.y);
+        value = clamp((outerRadius - dist) / fade, 0.0f, 1.0f);
     }
     supportOut.write(float4(value, 0.0f, 0.0f, 1.0f), gid);
 }
@@ -280,7 +290,13 @@ kernel void psfWeightRawKernel(
     float3 k0 = psfAtlasCellSample(atlas, row0, col, cellSize, v, uCoord);
     float3 k1 = psfAtlasCellSample(atlas, row1, col, cellSize, v, uCoord);
     float3 w = mix(k0, k1, wr);
-    weights[gid] = float4(max(w, float3(0.0f)), 0.0f);
+    // Stage 9B-Fix-3: flat-top aperture disc mask in `.w`. The normalizer blends this uniform
+    // circular disc with the lens atlas so bright points render as clean, bright, uniform
+    // circular bokeh discs instead of center-heavy Gaussian blobs, while the atlas keeps the
+    // lens' field/coma and lateral-chromatic rim character.
+    float r = sqrt(v * v + uCoord * uCoord);
+    float disc = 1.0f - psfSmoothstep(0.86f, 1.0f, r);
+    weights[gid] = float4(max(w, float3(0.0f)), disc);
 }
 
 kernel void psfWeightNormalizeKernel(
@@ -302,25 +318,36 @@ kernel void psfWeightNormalizeKernel(
     float sumR = 0.0f;
     float sumG = 0.0f;
     float sumB = 0.0f;
+    float discSum = 0.0f;
     for (uint s = 0; s < samples; ++s) {
         float4 w = weights[col * samples + s];
         sumR += w.x;
         sumG += w.y;
         sumB += w.z;
+        discSum += max(w.w, 0.0f);
     }
     bool degenerateR = sumR <= 1e-12f;
     bool degenerateG = sumG <= 1e-12f;
     bool degenerateB = sumB <= 1e-12f;
     float uniformWeight = 1.0f / float(samples);
-    float invR = degenerateR ? uniformWeight : (1.0f / sumR);
-    float invG = degenerateG ? uniformWeight : (1.0f / sumG);
-    float invB = degenerateB ? uniformWeight : (1.0f / sumB);
+    float invR = degenerateR ? 0.0f : (1.0f / sumR);
+    float invG = degenerateG ? 0.0f : (1.0f / sumG);
+    float invB = degenerateB ? 0.0f : (1.0f / sumB);
+    // Uniform aperture-disc distribution: normalized flat-top disc weights. Both the uniform
+    // disc and the normalized atlas sum to 1 over the samples, so the 0.55 blend conserves
+    // energy exactly (the 1/CoC² flux dilution of a wider disc is automatic through the
+    // per-column normalization) while removing the Gaussian center-bias from the gather kernel.
+    const float discBlend = 0.55f;
     for (uint s = 0; s < samples; ++s) {
         uint index = col * samples + s;
         float4 w = weights[index];
-        w.x = degenerateR ? invR : (w.x * invR);
-        w.y = degenerateG ? invG : (w.y * invG);
-        w.z = degenerateB ? invB : (w.z * invB);
+        float discWeight = discSum > 1e-12f ? (max(w.w, 0.0f) / discSum) : uniformWeight;
+        float rawR = degenerateR ? uniformWeight : (w.x * invR);
+        float rawG = degenerateG ? uniformWeight : (w.y * invG);
+        float rawB = degenerateB ? uniformWeight : (w.z * invB);
+        w.x = mix(rawR, discWeight, discBlend);
+        w.y = mix(rawG, discWeight, discBlend);
+        w.z = mix(rawB, discWeight, discBlend);
         weights[index] = w;
     }
 }
@@ -360,10 +387,17 @@ kernel void psfGatherKernel(
     uint2 coord = uint2(px, gy);
     uint layerMode = (u.selector.y > 0.5f) ? 1u : 0u;
 
-    // Foreground layers gather only inside the dilated alpha support.
-    if (layerMode == 1u && supportTexture.read(coord).r < 0.5f) {
-        outputTexture.write(float4(0.0f, 0.0f, 0.0f, 0.0f), coord);
-        return;
+    // Stage 9B-Fix-3: foreground layers gather inside a soft-alpha support mask. `supportWeight`
+    // fades the premultiplied foreground RGBA to zero across the support shoulder beyond the
+    // gather radius, trimming mip-level alpha bleed smoothly instead of a binary 0.5 cutoff
+    // (MAP defringe supplies the clean soft silhouette alpha).
+    float supportWeight = 1.0f;
+    if (layerMode == 1u) {
+        supportWeight = clamp(supportTexture.read(coord).r, 0.0f, 1.0f);
+        if (supportWeight <= 0.002f) {
+            outputTexture.write(float4(0.0f, 0.0f, 0.0f, 0.0f), coord);
+            return;
+        }
     }
 
     // Stage 9 tile bounds: skip sharp tiles (maxRadius < 0.5 px).
@@ -379,7 +413,7 @@ kernel void psfGatherKernel(
             if (layerMode == 0u) {
                 outputTexture.write(float4(src.rgb, 1.0f), coord);
             } else {
-                outputTexture.write(src, coord);
+                outputTexture.write(src * supportWeight, coord);
             }
             return;
         }
@@ -396,7 +430,7 @@ kernel void psfGatherKernel(
         if (layerMode == 0u) {
             outputTexture.write(float4(src.rgb, 1.0f), coord);
         } else {
-            outputTexture.write(src, coord);
+            outputTexture.write(src * supportWeight, coord);
         }
         return;
     }
@@ -411,7 +445,7 @@ kernel void psfGatherKernel(
         if (layerMode == 0u) {
             outputTexture.write(float4(src.rgb, 1.0f), coord);
         } else {
-            outputTexture.write(src, coord);
+            outputTexture.write(src * supportWeight, coord);
         }
         return;
     }
@@ -542,6 +576,7 @@ kernel void psfGatherKernel(
         if (!isfinite(accRGBA.r) || !isfinite(accRGBA.g) || !isfinite(accRGBA.b) || !isfinite(accRGBA.a)) {
             accRGBA = psfSampleBilinear(mip0, float2(float(px), float(gy)));
         }
+        accRGBA *= supportWeight;
         outputTexture.write(float4(max(accRGBA.rgb, float3(0.0f)), clamp(accRGBA.a, 0.0f, 1.0f)), coord);
     }
 }
@@ -575,8 +610,11 @@ kernel void psfLayerCompositeKernel(
 //     long edge while keeping the exact physical blur radius relative to the frame.
 //   * bokehFieldCompositeKernel — full-resolution in-focus pixels composited with the
 //     upsampled reduced-resolution bokeh field by a smooth full-res |CoC| weight:
-//     |CoC| <= in-focus threshold keeps 100% native detail; out-of-focus regions
-//     use the blurred field (which has no frequency content above the field Nyquist).
+//     |CoC| <= 0.5 px keeps 100% native detail; 0.5 < |CoC| < handoffMax uses a
+//     16-tap full-res Vogel micro-disc gather; beyond the handoff band the blurred
+//     field is used. Dispatched in bounded row bands (`band.x` = row offset,
+//     `band.y` = rows in this band) so the micro-gather can never approach the GPU
+//     watchdog budget at 24 MP.
 // ---------------------------------------------------------------------------
 
 kernel void bokehFieldCocDownsampleKernel(
@@ -601,42 +639,112 @@ kernel void bokehFieldCocDownsampleKernel(
     cocField.write(float4(value, 0.0f, 0.0f, 1.0f), gid);
 }
 
+// 16-tap Vogel micro-disc offsets `(v, u)` (golden angle 2.3999632 rad) used by the
+// full-resolution near-focus handoff gather.
+constant float2 kBokehMicroVogel[16] = {
+    float2(0.164762f, 0.064059f), float2(-0.135479f, -0.274583f),
+    float2(-0.110484f, 0.379530f), float2(0.399733f, -0.242824f),
+    float2(-0.520203f, -0.103145f), float2(0.347038f, 0.472562f),
+    float2(0.068831f, -0.633650f), float2(-0.514290f, 0.451946f),
+    float2(0.728713f, 0.015061f), float2(-0.557304f, -0.532130f),
+    float2(0.054133f, 0.808282f), float2(0.529621f, -0.662005f),
+    float2(-0.873367f, 0.135939f), float2(0.764686f, 0.508926f),
+    float2(-0.228087f, -0.924244f), float2(-0.471600f, 0.863912f)
+};
+
+// Stage 9B-Fix-3 full-resolution composite with a seamless near-focus handoff:
+//   * |CoC| <= params.x (0.5 px): native sharp full-resolution pixel.
+//   * params.x < |CoC| <= params.z (3.5 / fieldScale): a fast 16-tap full-resolution Vogel
+//     micro-disc gather (radius = |CoC| / 2) with strict depth rejection of closer pixels
+//     (`tapCoc < centerCoc - tol` using the monotonic signed CoC as a depth proxy) so the
+//     near-focus zone never hard-switches from 0.5 px to a 3×-downsampled field.
+//   * params.z < |CoC|: smoothstep into the reduced-resolution field bokeh, whose physical
+//     blur radius matches the micro-disc radius across the handoff band params.y..params.z
+//     (1.5 / fieldScale .. 3.5 / fieldScale, e.g. 4.4 px .. 10.3 px at the 6000 px cap).
 kernel void bokehFieldCompositeKernel(
-    texture2d<float, access::read> fullRGB [[texture(0)]],
+    texture2d<float, access::read> fullRGBRead [[texture(0)]],
     texture2d<float, access::read> fieldBokeh [[texture(1)]],
     texture2d<float, access::read> fullCoc [[texture(2)]],
     constant BlurUniforms& u [[buffer(0)]],
     texture2d<float, access::write> compositeOut [[texture(3)]],
+    texture2d<float, access::sample> fullRGBSample [[texture(4)]],
+    constant uint2& band [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint fullW = u.image.x;
     uint fullH = u.image.y;
     uint fieldW = u.image.z;
     uint fieldH = u.image.w;
-    if (gid.x >= fullW || gid.y >= fullH) {
+    uint px = gid.x;
+    uint gy = gid.y + band.x;
+    if (px >= fullW || gid.y >= band.y || gy >= fullH) {
         return;
     }
-    float3 sharp = max(fullRGB.read(gid).rgb, float3(0.0f));
+    uint2 coord = uint2(px, gy);
+    float3 sharp = max(fullRGBRead.read(coord).rgb, float3(0.0f));
     if (!isfinite(sharp.x) || !isfinite(sharp.y) || !isfinite(sharp.z)) {
         sharp = float3(0.0f);
     }
-    float sx = (float(gid.x) + 0.5f) * float(max(fieldW, 1u)) / float(max(fullW, 1u)) - 0.5f;
-    float sy = (float(gid.y) + 0.5f) * float(max(fieldH, 1u)) / float(max(fullH, 1u)) - 0.5f;
+    float sx = (float(px) + 0.5f) * float(max(fieldW, 1u)) / float(max(fullW, 1u)) - 0.5f;
+    float sy = (float(gy) + 0.5f) * float(max(fieldH, 1u)) / float(max(fullH, 1u)) - 0.5f;
     float3 blurred = max(psfBilinearRead(fieldBokeh, float2(sx, sy)).rgb, float3(0.0f));
     if (!isfinite(blurred.x) || !isfinite(blurred.y) || !isfinite(blurred.z)) {
         blurred = sharp;
     }
-    float cocMag = fabs(fullCoc.read(gid).r);
-    if (!isfinite(cocMag)) {
-        cocMag = 0.0f;
+    float centerCoc = fullCoc.read(coord).r;
+    if (!isfinite(centerCoc)) {
+        centerCoc = 0.0f;
     }
+    float cocMag = clamp(fabs(centerCoc), 0.0f, 1.0e6f);
     float low = max(u.params.x, 0.0f);
-    float high = max(u.params.y, low + 1e-4f);
-    float t = clamp((cocMag - low) / (high - low), 0.0f, 1.0f);
-    t = t * t * (3.0f - 2.0f * t);
-    float3 result = mix(sharp, blurred, t);
+    float handoffMin = max(u.params.y, low + 1e-4f);
+    float handoffMax = max(u.params.z, handoffMin + 1e-4f);
+
+    float tField = psfSmoothstep(handoffMin, handoffMax, cocMag);
+    float3 nearMixed = sharp;
+    if (cocMag > low && tField < 0.999f) {
+        float microHigh = max(low * 2.0f, low + 0.25f);
+        float tMicro = psfSmoothstep(low, microHigh, cocMag);
+        float radiusPx = max(0.5f * cocMag, 0.5f);
+        float depthTolerance = max(0.35f, 0.25f * cocMag);
+        int wInt = int(max(fullW, 1u));
+        int hInt = int(max(fullH, 1u));
+        constexpr sampler fullLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 acc = float3(0.0f);
+        float accepted = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            float ox = kBokehMicroVogel[k].x * radiusPx;
+            float oy = kBokehMicroVogel[k].y * radiusPx;
+            float fx = float(px) + ox;
+            float fy = float(gy) + oy;
+            int tapX = clamp(int(floor(fx + 0.5f)), 0, wInt - 1);
+            int tapY = clamp(int(floor(fy + 0.5f)), 0, hInt - 1);
+            float tapCoc = fullCoc.read(uint2(uint(tapX), uint(tapY))).r;
+            if (!isfinite(tapCoc)) {
+                tapCoc = 0.0f;
+            }
+            // Strict depth rejection: the signed CoC is monotonic in disparity around focus, so a
+            // tap whose CoC is farther negative is a closer surface occluding this pixel. For a
+            // foreground pixel (centerCoc < 0) also reject farther background taps so background
+            // radiance can never bleed into a near-focus foreground silhouette.
+            if (tapCoc < centerCoc - depthTolerance ||
+                (centerCoc < 0.0f && tapCoc > centerCoc + depthTolerance)) {
+                continue;
+            }
+            float2 uv = float2((fx + 0.5f) / float(wInt), (fy + 0.5f) / float(hInt));
+            float3 tap = max(fullRGBSample.sample(fullLinear, uv).rgb, float3(0.0f));
+            if (!isfinite(tap.x) || !isfinite(tap.y) || !isfinite(tap.z)) {
+                continue;
+            }
+            acc += tap;
+            accepted += 1.0f;
+        }
+        float3 micro = accepted > 0.5f ? (acc / accepted) : sharp;
+        nearMixed = mix(sharp, micro, tMicro);
+    }
+    float3 result = mix(nearMixed, blurred, tField);
     if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) {
         result = sharp;
     }
-    compositeOut.write(float4(max(result, float3(0.0f)), 1.0f), gid);
+    compositeOut.write(float4(max(result, float3(0.0f)), 1.0f), coord);
 }

@@ -131,6 +131,36 @@ actor CoCAndTileEngine {
     static let bilateralSigmaS = 2.0 / 1.5
     static let bilateralSigmaR = 0.22
     static let bilateralEps = 1e-4
+    /// Soft-knee hyperbolic CoC asymptote as a fraction of the working frame's long edge
+    /// (~4%: 240 px at 4000×6000, 180 px at 4500×3000).
+    static let softMaxCoCFraction = 0.04
+
+    /// Gentle focus-plane deadzone in pixels (0.01 px on tiny working frames, ≤ 0.5 px at 24 MP).
+    nonisolated static func focusDeadzonePx(shortEdge: Double) -> Double {
+        min(max(shortEdge * 0.0001, 0.01), 0.5)
+    }
+
+    /// Pure Swift mirror of `cocSignedKernel`'s deadzone + soft-knee hyperbolic compression:
+    ///
+    ///     linearPx = raw physical signed CoC in pixels (linear in signed disparity)
+    ///     m        = max(|linearPx| - deadzone, 0)
+    ///     output   = sign(linearPx) * softMax * tanh(m / softMax)
+    ///
+    /// Monotonic, C0-continuous at the deadzone knee (smooth above it), and asymptotically capped at `softMaxPx` instead of
+    /// hard-clipping (so close-focus foreground blur eases into the ceiling down a soft knee).
+    nonisolated static func softKneeCoCPx(
+        linearPx: Double,
+        softMaxPx: Double,
+        deadzonePx: Double
+    ) -> Double {
+        guard linearPx.isFinite, softMaxPx.isFinite, softMaxPx > 0, deadzonePx.isFinite else {
+            return 0.0
+        }
+        let magnitude = max(abs(linearPx) - max(deadzonePx, 0.0), 0.0)
+        let compressed = softMaxPx * tanh(magnitude / softMaxPx)
+        guard compressed.isFinite else { return 0.0 }
+        return linearPx < 0 ? -compressed : compressed
+    }
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -237,17 +267,20 @@ actor CoCAndTileEngine {
             throw CoCAndTileError.invalidInput("Invalid aperture for lens \(lens.id).")
         }
         let physicalAperture = request.aperture ?? lens.physicalMinAperture
-        // Stage 9A.2: resolution-scaled physical CoC clamp. `width`/`height` are the ACTIVE
-        // working texture (e.g. 768x1024 interactive preview, never an unscaled sensor width).
-        // Default ceiling = 12% of the short edge as a diameter, so the blur radius (CoC / 2)
-        // can never exceed 6% of the frame's short edge. Explicit request overrides stay
-        // honoured for diagnostics; the production pipeline re-applies the same physical cap.
+        // Stage 9B-Fix-3: continuous distance falloff calibration. The signed CoC stays linear in
+        // the focus-relative disparity `(z - z_f) / z = z_f * (1/z_f - 1/z)`, then passes a gentle
+        // focus-plane deadzone and a soft-knee hyperbolic-tangent compression whose asymptote is
+        // ~4% of the frame's long edge instead of a runaway hard clamp (256 px at close focus).
+        // Mid-ground objects (e.g. laptop at 0.7 m) stay clearly distinct from far background
+        // (monitor at 1.2 m) and a close macro focus no longer cliff-drops into a single blob.
+        let longEdge = Double(max(width, height))
         let shortEdge = Double(min(width, height))
-        let defaultMaxCoCPx = min(max(shortEdge * 0.12, 2.0), 256.0)
+        let defaultSoftMaxCoCPx = max(longEdge * Self.softMaxCoCFraction, 2.0)
         let maxCoCPx = max(
-            request.maxCoCPx ?? defaultMaxCoCPx,
+            request.maxCoCPx ?? defaultSoftMaxCoCPx,
             1.0
         )
+        let deadzonePx = Self.focusDeadzonePx(shortEdge: shortEdge)
         let tapX = request.focusTapX ?? (width / 2)
         let tapY = request.focusTapY ?? (height / 2)
         let searchRadiusTiles = max(
@@ -289,7 +322,7 @@ actor CoCAndTileEngine {
                     Float(Self.bilateralSigmaS),
                     Float(Self.bilateralSigmaR),
                     Float(Self.bilateralEps),
-                    0
+                    Float(deadzonePx)
                 ),
                 extra: SIMD4<UInt32>(
                     UInt32(searchRadiusTiles),
