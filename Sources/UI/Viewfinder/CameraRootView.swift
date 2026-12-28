@@ -29,7 +29,8 @@ struct CameraRootView: View {
     @State private var darkroomLaunch = AppState.DarkroomLaunch(
         sessionId: nil,
         previewJPEGData: nil,
-        pendingCaptureSequence: nil
+        pendingCaptureSequence: nil,
+        snapshot: nil
     )
     @State private var isDarkroomPresented = false
     @State private var isFilmStudioPresented = false
@@ -89,10 +90,20 @@ struct CameraRootView: View {
                 initialSessionId: darkroomLaunch.sessionId,
                 initialPreviewJPEGData: darkroomLaunch.previewJPEGData,
                 pendingCaptureSequence: darkroomLaunch.pendingCaptureSequence,
+                initialLaunchSnapshot: darkroomLaunch.snapshot,
                 resolvePendingSession: { sequence in
                     await appState.waitForCaptureSession(sequence: sequence)
                 }
             )
+        }
+        .onChange(of: isDarkroomPresented) { _, presented in
+            // Pause the live AVCaptureSession behind the full-screen editor (camera indicator off,
+            // ANE/GPU free for Depth Pro 2 + Cinema Full) and resume it cleanly on dismiss.
+            if presented {
+                appState.suspendCameraForDarkroom()
+            } else {
+                appState.resumeCameraFromDarkroom()
+            }
         }
         .fullScreenCover(isPresented: $isFilmStudioPresented) {
             FilmStudioSheet(appState: appState)

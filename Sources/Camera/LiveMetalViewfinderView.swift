@@ -84,9 +84,10 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         private var pinchStartFocalLength: Double?
         private var lastReportedAngle: CGFloat = 0
         private var didReportRotation = false
-        private var lutKey: LiveFilmLUTKey?
-        private var lutTask: Task<Void, Never>?
-        private var lastPresentedGeneration: Int = -1
+        var lutKey: LiveFilmLUTKey?
+        var lutTask: Task<Void, Never>?
+        var lastPresentedGeneration: Int = -1
+        private var frameGeneration = 0
 
         init(parent: LiveMetalViewfinderView) {
             self.parent = parent
@@ -101,14 +102,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             syncPresentedCallback()
             refreshFilmLUT(for: parent.configuration)
             view.delegate = self
-            frameTask?.cancel()
-            frameTask = Task { @MainActor [weak self] in
-                for await frame in broker.frames() {
-                    guard !Task.isCancelled, let self else { return }
-                    self.renderer?.update(frame: frame)
-                    self.view?.draw()
-                }
-            }
+            startFrameTaskIfNeeded()
             resolveRotationIfNeeded(for: view)
         }
 
@@ -121,7 +115,31 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             if view.delegate == nil {
                 view.delegate = self
             }
+            // `CameraActor.stop()` finishes the broker streams (background stop, Darkroom
+            // presentation) — re-open the frame stream once the session has restarted.
+            startFrameTaskIfNeeded()
             resolveRotationIfNeeded(for: view)
+        }
+
+        /// Opens the broker frame stream when it is not currently being consumed. The loop exits
+        /// when `LiveFrameBroker.finishStreams()` ends the stream (camera stopped) and is restarted
+        /// on the next `update` after the capture session resumes.
+        private func startFrameTaskIfNeeded() {
+            guard frameTask == nil else { return }
+            frameGeneration &+= 1
+            let generation = frameGeneration
+            frameTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let broker = self.parent.broker
+                for await frame in broker.frames() {
+                    guard !Task.isCancelled else { break }
+                    self.renderer?.update(frame: frame)
+                    self.view?.draw()
+                }
+                if self.frameGeneration == generation {
+                    self.frameTask = nil
+                }
+            }
         }
 
         /// Wires the renderer's first-drawable-presented callback and re-arms it whenever a new
@@ -138,6 +156,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         }
 
         func stop() {
+            frameGeneration &+= 1
             frameTask?.cancel()
             frameTask = nil
             lutTask?.cancel()

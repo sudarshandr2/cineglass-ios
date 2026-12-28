@@ -169,3 +169,45 @@ These rules exist to prevent compounding errors, local over-engineering, and low
 - Primary workflow definitions live in `.opencode/agents/`: `orchestrator`, `engine-worker`, `ui-worker`, and `verifier`.
 - Run `orchestrator` for slice execution; dispatch `engine-worker` and `ui-worker` in parallel **only** when a slice splits cleanly across disjoint folders (`Sources/Camera|Depth|FilmEngine|OpticalEngine|Pipeline|Storage` vs. `Sources/UI`).
 - Always run the read-only `verifier` subagent before committing or pushing to `main`, and fix every `BLOCKED` defect first.
+
+---
+
+## 11. Local Windows Build & Wireless Deploy (`Metal Developer Tools` + WSL2 `xtool`)
+
+A local-only pipeline compiles, signs, and deploys `CineGlass` without waiting on GitHub Actions macOS runners. **`project.yml`, XcodeGen, `.github/workflows/*`, and all app Swift/Metal sources remain untouched — Xcode CI is still owned by `project.yml`.**
+
+### Files (local-only; not used by CI)
+- `Package.swift` — swift-tools-version 6.0, iOS 18.0, Swift 6 mode, single `.library` product `CineGlass` (required by `xtool`), `App/` + `Sources/` sources; excludes `Sources/*/Shaders` (Metal compiled separately) and `App/Assets.xcassets` / `App/Info.plist` (delivered via `xtool.yml`).
+- `xtool.yml` — `version: 1`, `bundleID: com.cineglass.local` (free-team provisioning prefixes the final ID with `XTL-<TeamID>.`), `product: CineGlass`, `infoPath`, `iconPath` (the 1024×1024 PNG from the asset catalog), `entitlementsPath`, and root `resources` (`Resources/LensProfiles/`, `Resources/FilmStocks/`, `build/metal/default.metallib`).
+- `CineGlass.local-Info.plist` — concrete mirror of `App/Info.plist` (no `$(...)` build-setting placeholders, which xtool does not expand; empty `UILaunchScreen` because `.xcassets` is not compiled locally — no `actool`).
+- `CineGlass.local.entitlements` — local-only; requests `com.apple.developer.kernel.increased-memory-limit`. Note: free-team provisioning for Team `N35L87Z4BD` returns a profile without that entitlement, so the signed app currently gets only standard free-team entitlements. `com.apple.developer.kernel.extended-virtual-addressing` is not supported by xtool's entitlement catalog and is omitted locally (the CI workflow entitlements are unchanged).
+- `Scripts/build-local-windows.ps1` — PowerShell 5.1 pipeline: `metal.exe`/`metallib.exe` → `build/metal/default.metallib` (`-target air64-apple-ios<project.yml deployment target> -ffast-math -Werror`, Windows host-only sysroot/SDKSettings warnings suppressed), WSL distro auto-detection (user `lovely`, swiftly PATH, `xtool auth status` logged in + `swift sdk list` contains `darwin`; `-Distro` override), rsync into `~/cineglass-local-build` (preserves `.build/`), build + sign, copy to `build/local-ipa/CineGlass-local.ipa`, print size + SHA-256, then `pymobiledevice3 apps install --mobdev2 "build\local-ipa\CineGlass-local.ipa"` unless `-SkipDeploy`.
+  - **Default signing (no `-P12Path`):** `xtool dev build -c <release|debug> --sign --ipa` (free-team / personal-team fallback).
+  - **Optional `zsign` signing (`-P12Path` + `-ProvisionPath` [+ `-P12Password`]):** builds the unsigned IPA with `xtool dev build -c <config> --ipa` (no `--sign`), derives the target bundle ID + entitlements from the `.mobileprovision` (requires `com.apple.developer.kernel.increased-memory-limit`, preserves `extended-virtual-addressing` when the profile grants it), signs inside WSL with `zsign -k <p12> -p <password> -m <profile> -e <entitlements> -b <bundleID> -o <out.ipa>`, verifies the signed IPA embeds the exact profile and has `com.apple.developer.kernel.increased-memory-limit` in its Mach-O code-signature entitlements, then copies it to `build/local-ipa/CineGlass-local.ipa`. Passwords are passed to WSL over stdin only — never argv, logs, or files (env vars `CINEGLASS_P12_PATH`, `CINEGLASS_PROVISION_PATH`, `CINEGLASS_P12_PASSWORD` are supported as parameter fallbacks). Requires `zsign` on PATH in WSL (not committed to the repo).
+
+### Usage
+```powershell
+# Build + sign local IPA only (xtool --sign fallback; verify pipeline)
+.\scripts\build-local-windows.ps1 -Configuration Release -SkipDeploy
+
+# Build + sign + wireless install (pymobiledevice3 --mobdev2)
+.\scripts\build-local-windows.ps1 -Configuration Release
+
+# Optional zsign signing with your own .p12 + .mobileprovision (placeholder paths only;
+# never commit cert files, profiles, or passwords — they live outside the repo)
+.\scripts\build-local-windows.ps1 -Configuration Release -SkipDeploy `
+  -P12Path "C:\path\to\signing-cert.p12" `
+  -ProvisionPath "C:\path\to\profile.mobileprovision" `
+  -P12Password "<password>"
+# or rely on CINEGLASS_P12_PATH / CINEGLASS_PROVISION_PATH / CINEGLASS_P12_PASSWORD env vars
+
+# Optional: wipe WSL SwiftPM cache (~/cineglass-local-build/.build) / force a distro
+.\scripts\build-local-windows.ps1 -Clean -Distro Ubuntu
+```
+
+### Local signing prerequisites / notes
+- First signed build requires the iPhone UDID to be registered on the Apple ID team (`xtool` free-team iOS development profiles fail with HTTP 409 when the team has zero registered iOS devices). Once registered, `xtool dev build --sign --ipa` re-signs offline of any device connection. Free-team provisioning also caps the device at 3 free-profile apps.
+- First signed build may prompt to revoke old free-team development certificates; the script auto-confirms only when stdin is not an interactive TTY.
+- `zsign` path: `zsign` must be installed in the detected WSL distro (`zsign --version`, e.g. built from `https://github.com/zhlynn/zsign.git`). When the provisioning profile's `application-identifier` is a concrete app ID (not a wildcard), `zsign -b` rewrites `CFBundleIdentifier` to that profile-compatible bundle ID; the script aborts if the profile does not grant `com.apple.developer.kernel.increased-memory-limit` or if post-sign verification fails.
+- `pymobiledevice3 apps install --mobdev2` requires the iPhone paired + Wi-Fi connections enabled (`pymobiledevice3 lockdown wifi-connections --udid <udid>` = `EnableWifiConnections: true`) and reachable on the same network.
+- `build/metal/`, `build/local-ipa/`, `.build/`, `.xtool-tmp/`, `xtool/`, certs/profiles, and `.p12` files are git-ignored.

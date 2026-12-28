@@ -1,0 +1,26 @@
+# xtool.yml — local-only WSL2 unsigned→signed .ipa configuration for CineGlass.
+# Used exclusively by `Scripts/build-local-windows.ps1`; CI (`project.yml`) is untouched.
+version: 1
+
+# Personal-team friendly local bundle ID (xtool additionally prefixes free-team IDs).
+bundleID: com.cineglass.local
+product: CineGlass
+
+# Local-only Info.plist mirror of App/Info.plist with Concrete values (no $(...)
+# Xcode build-setting placeholders, which xtool does not expand).
+infoPath: CineGlass.local-Info.plist
+
+# 1024x1024 PNG from the asset catalog (xtool copies it to the .app root; no actool run).
+iconPath: App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+
+# Local-only entitlements (com.apple.developer.kernel.increased-memory-limit only;
+# extended-virtual-addressing is unsupported by xtool provisioning and omitted locally).
+entitlementsPath: CineGlass.local.entitlements
+
+# Copied into the .app root, matching the Xcode resource layout:
+#   - default.metallib -> device.makeDefaultLibrary() / makeDefaultLibrary(bundle: .main)
+#   - LensProfiles/ and FilmStocks/ folders -> Bundle.main.url(forResource:subdirectory:)
+resources:
+  - Resources/LensProfiles
+  - Resources/FilmStocks
+  - build/metal/default.metallib

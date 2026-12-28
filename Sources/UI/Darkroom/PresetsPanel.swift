@@ -122,7 +122,11 @@ struct PresetsPanel: View {
         let stock = stockProfile(id: look.stockId)
         let lensStyle = LensBarrelStyle.style(for: lens)
         let stockStyle = FilmCanisterStyle.style(for: stock)
-        let isActive = darkroom.selectedLensId == look.lensId && darkroom.selectedFilmStockId == look.stockId
+        let apertureMatches = look.aperture.map { abs(darkroom.aperture - $0) <= 0.051 } ?? true
+        let isActive = darkroom.selectedLensId == look.lensId
+            && darkroom.selectedFilmStockId == look.stockId
+            && darkroom.pipelineMode == look.pipelineMode
+            && apertureMatches
         let caption = "\(lensStyle.shortName) · \(stock?.resolvedShortCode ?? stockStyle.stockTitle)"
         return Button {
             apply(look)
@@ -147,7 +151,11 @@ struct PresetsPanel: View {
         let stock = stockProfile(id: recipe.filmStockId)
         let lensStyle = LensBarrelStyle.style(for: lens)
         let stockStyle = FilmCanisterStyle.style(for: stock)
-        let isActive = darkroom.selectedLensId == recipe.lensId && darkroom.selectedFilmStockId == recipe.filmStockId
+        let apertureMatches = abs(darkroom.aperture - recipe.aperture) <= 0.051
+        let isActive = darkroom.selectedLensId == recipe.lensId
+            && darkroom.selectedFilmStockId == recipe.filmStockId
+            && darkroom.pipelineMode == recipe.pipelineMode
+            && apertureMatches
         let caption = "\(lensStyle.shortName) · \(stock?.resolvedShortCode ?? stockStyle.stockTitle)"
         return ZStack(alignment: .bottomTrailing) {
             Button {

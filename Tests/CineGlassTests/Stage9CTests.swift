@@ -411,6 +411,88 @@ struct Stage9CTests {
         #expect(CameraPermissionGate.photosLabel(.authorized) == "authorized")
     }
 
+    // MARK: - 5. RAW decode transfer / black-level parity
+
+    @Test("RAW decode resolves scene-linear vs display-referred fallback and linearizes exactly once (no double gamma)")
+    func rawDecodeTransferAndBlackLevelParity() {
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0, localToneMapSupported: true) == .sceneLinear)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0.02, localToneMapSupported: false) == .sceneLinear)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 1, localToneMapAmount: 0, localToneMapSupported: true) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0.5, localToneMapSupported: true) == .displayReferredInverseSRGB)
+
+        // Headroom decode scale: -3 EV decode restored with an exact x8 linear gain.
+        #expect(abs(RawDemosaic.linearScale(forAppliedExposureStops: -3) - 8.0) < 1e-6)
+        #expect(RawDemosaic.linearScale(forAppliedExposureStops: 0) == 1.0)
+
+        // Scene-linear branch: 0.0225 (mid-gray decoded 3 stops dark) -> 0.18 after restore.
+        var linearBits = [RawDemosaic.halfBits(0.0225), RawDemosaic.halfBits(0.0225), RawDemosaic.halfBits(0.0225), 0]
+        let linearHealth = RawDemosaic.convertDecodedHalfFloatRGBAInPlace(
+            &linearBits,
+            pixelCount: 1,
+            transfer: .sceneLinear,
+            linearScale: 8.0
+        )
+        let restoredR = Float(Float16(bitPattern: linearBits[0]))
+        #expect(abs(restoredR - 0.18) < 1e-3, "restored mid-gray \(restoredR)")
+        #expect(linearHealth.nonFiniteCount == 0)
+
+        // Display-referred branch: sRGB 0.45 -> 0.170645 linear (exact inverse EOTF once).
+        var displayBits = [RawDemosaic.halfBits(0.45), RawDemosaic.halfBits(0.45), RawDemosaic.halfBits(0.45), 0]
+        RawDemosaic.convertDecodedHalfFloatRGBAInPlace(&displayBits, pixelCount: 1, transfer: .displayReferredInverseSRGB)
+        let linearized = Float(Float16(bitPattern: displayBits[0]))
+        #expect(abs(linearized - RawDemosaic.srgbEOTF(0.45)) < 2e-3, "linearized \(linearized)")
+        #expect(abs(linearized - 0.170645) < 2e-3)
+        // Display black (0.0) stays true zero: no lifted display-black pedestal.
+        var blackBits = [RawDemosaic.halfBits(0.0), RawDemosaic.halfBits(0.0), RawDemosaic.halfBits(0.0), 0]
+        RawDemosaic.convertDecodedHalfFloatRGBAInPlace(&blackBits, pixelCount: 1, transfer: .displayReferredInverseSRGB)
+        #expect(blackBits[0] == 0 && blackBits[1] == 0 && blackBits[2] == 0)
+        // White anchors to 1.0 linear.
+        var whiteBits = [RawDemosaic.halfBits(1.0), RawDemosaic.halfBits(1.0), RawDemosaic.halfBits(1.0), 0]
+        RawDemosaic.convertDecodedHalfFloatRGBAInPlace(&whiteBits, pixelCount: 1, transfer: .displayReferredInverseSRGB)
+        #expect(abs(Float(Float16(bitPattern: whiteBits[0])) - 1.0) < 1e-3)
+    }
+
+    // MARK: - 6. Darkroom launch snapshot preserves the captured look
+
+    @Test("Darkroom launch snapshot preserves captured lens, 500T stock, 3:2 aspect and Film Lab without preset override")
+    @MainActor
+    func darkroomLaunchSnapshotPreservesCaptureLook() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CineGlassStage9CLaunch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DarkroomSessionStore(rootDirectory: root.appendingPathComponent("sessions"), maxSessions: 4)
+        let presets = PresetStore(rootDirectory: root.appendingPathComponent("presets"))
+        let state = DarkroomState(sessionStore: store, presetStore: presets, coordinator: nil)
+
+        let snapshot = DarkroomLaunchSnapshot(
+            lensId: "leica_q_28_f17",
+            aperture: 1.7,
+            filmStockId: "vision3_500t_2383",
+            pipelineMode: .cinemaFull,
+            aspectRatio: .ratio3x2,
+            filmLab: FilmLabSettings(),
+            exportOrientation: .portrait,
+            targetFocalLengthMm: 28,
+            physicalCameraBaseFocalMm: 28,
+            cropZoomFactor: 1.0,
+            lensNativeGuide: "3:2"
+        )
+        state.applyLaunchSnapshot(snapshot)
+
+        #expect(state.selectedLensId == "leica_q_28_f17")
+        #expect(abs(state.aperture - 1.7) < 1e-6)
+        #expect(state.selectedFilmStockId == "vision3_500t_2383")
+        #expect(state.selectedFilmStockId != "cinestill_800t", "must not open on Tungsten Noir 800T")
+        #expect(state.selectedFilmStock?.printCurveLabel == "2383")
+        #expect(state.pipelineMode == .cinemaFull)
+        #expect(state.selectedAspectRatio == .ratio3x2)
+        #expect(state.exportOrientation == .portrait)
+        #expect(state.activeTab == .film)
+        #expect(state.renderSignature.filmStockId == "vision3_500t_2383")
+        #expect(state.renderSignature.aspectRatio == .ratio3x2)
+        #expect(state.renderSignature.lensId == "leica_q_28_f17")
+    }
+
     private static func milliseconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
         let components = start.duration(to: end).components
         return Double(components.seconds) * 1_000.0 + Double(components.attoseconds) / 1_000_000_000_000_000.0

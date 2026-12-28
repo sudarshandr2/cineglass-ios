@@ -5,10 +5,17 @@ CineGlass.xcodeproj/
 
 # Build products & archives
 build/
+build/metal/
+build/local-ipa/
 DerivedData/
 *.xcarchive
 *.ipa
 *.xcresult
+
+# Local Windows (Metal Developer Tools + WSL2 xtool) build artifacts
+.build/
+.xtool-tmp/
+xtool/
 
 # Xcode user state
 xcuserdata/

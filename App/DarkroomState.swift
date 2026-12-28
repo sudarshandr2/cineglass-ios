@@ -3,6 +3,26 @@ import Foundation
 import Observation
 import UIKit
 
+/// Exact capture-time look and framing snapshot passed from `AppState.makeDarkroomLaunch()`.
+///
+/// The Darkroom must open on the capture's **actual** lens, aperture, film stock, pipeline mode,
+/// aspect ratio and Film Lab overrides — never on constructor defaults or a signature preset —
+/// even while the background capture job is still persisting its session record. The persisted
+/// `DarkroomSessionRecord` remains authoritative once loaded.
+struct DarkroomLaunchSnapshot: Sendable, Equatable {
+    let lensId: String
+    let aperture: Double
+    let filmStockId: String
+    let pipelineMode: PipelineMode
+    let aspectRatio: AspectRatioOption
+    let filmLab: FilmLabSettings
+    let exportOrientation: CameraInterfaceOrientation
+    let targetFocalLengthMm: Double
+    let physicalCameraBaseFocalMm: Double
+    let cropZoomFactor: Double
+    let lensNativeGuide: String
+}
+
 /// MainActor coordinator for the Stage 7 Darkroom editor.
 ///
 /// Owns the non-destructive edit parameters of the open session (lens, virtual aperture,
@@ -150,7 +170,8 @@ final class DarkroomState {
     var errorMessage: String?
     var noticeMessage: String?
     var isCompareEnabled = false
-    var activeTab: DarkroomTab = .presets
+    /// Opens on the captured film look (stock / Film Lab), not the signature-preset grid.
+    var activeTab: DarkroomTab = .film
 
     // MARK: - Internal state
 
@@ -170,6 +191,9 @@ final class DarkroomState {
     @ObservationIgnored private var sceneIlluminantKelvinOverride: Double?
     @ObservationIgnored private var lastPersistedSignature: RenderSignature?
     @ObservationIgnored private var lastPersistedSessionId: UUID?
+    /// Capture snapshot applied at launch until the persisted session record takes over.
+    @ObservationIgnored private var launchSnapshot: DarkroomLaunchSnapshot?
+    @ObservationIgnored private var previewGradeGeneration = 0
 
     init(
         lenses: [LensProfile]? = nil,
@@ -225,7 +249,9 @@ final class DarkroomState {
             ?? filmStocks.first { $0.id == selectedFilmStockId }
     }
 
-    var hasActiveSession: Bool { activeSessionId != nil || pendingCapturePreviewImage != nil }
+    var hasActiveSession: Bool {
+        activeSessionId != nil || pendingCapturePreviewImage != nil || isAwaitingCaptureSession
+    }
 
     var apertureRange: ClosedRange<Double> {
         CameraControlState.apertureRange(for: selectedLens)
@@ -279,12 +305,14 @@ final class DarkroomState {
 
     // MARK: - Lifecycle
 
-    /// Loads the library + recipes, starts the model installer observer, and opens
-    /// `initialSessionId` when provided (e.g. the capture that was just saved).
+    /// Loads the library + recipes, starts the model installer observer, applies the capture
+    /// launch snapshot (exact lens / aperture / film stock / pipeline / aspect / Film Lab), and
+    /// opens `initialSessionId` when provided (e.g. the capture that was just saved).
     func start(
         initialSessionId: UUID? = nil,
         initialPreviewJPEGData: Data? = nil,
         pendingCaptureSequence: Int? = nil,
+        launchSnapshot: DarkroomLaunchSnapshot? = nil,
         resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
     ) async {
         if !hasStarted {
@@ -302,6 +330,11 @@ final class DarkroomState {
             depthRuntime = await estimator.runtimeSnapshot()
             await refreshLibrary()
         }
+        // Capture look/framing is visible immediately (pending preview, completed session, or
+        // before the record lands). The persisted session record stays authoritative below.
+        if let launchSnapshot {
+            applyLaunchSnapshot(launchSnapshot)
+        }
         if let initialSessionId, sessions.contains(where: { $0.id == initialSessionId }) {
             pendingSessionPollTask?.cancel()
             pendingSessionPollTask = nil
@@ -314,18 +347,81 @@ final class DarkroomState {
         // rendering — show the already upright, pre-framed quick preview (same FramingGeometry
         // as the viewfinder / capture) instead of flashing a library empty state, then hand off
         // to that EXACT capture's completed session via its synchronous sequence token.
-        if let initialPreviewJPEGData, let image = UIImage(data: initialPreviewJPEGData) {
-            pendingCapturePreviewImage = image
+        if initialPreviewJPEGData != nil || pendingCaptureSequence != nil {
             isAwaitingCaptureSession = true
-            sourcePreviewImage = image
-            renderedImage = image
-            if image.size.height > 0 {
-                imageAspectRatio = image.size.width / image.size.height
+            if let initialPreviewJPEGData, let image = UIImage(data: initialPreviewJPEGData) {
+                pendingCapturePreviewImage = image
+                sourcePreviewImage = image
+                renderedImage = image
+                if image.size.height > 0 {
+                    imageAspectRatio = image.size.width / image.size.height
+                }
+                gradePendingQuickPreview(from: initialPreviewJPEGData, with: launchSnapshot)
             }
             beginPendingCaptureSessionHandoff(
                 sequence: pendingCaptureSequence,
                 resolve: resolvePendingSession
             )
+        }
+    }
+
+    /// Applies the exact capture-time look and framing (no preset is ever auto-applied).
+    func applyLaunchSnapshot(_ snapshot: DarkroomLaunchSnapshot) {
+        launchSnapshot = snapshot
+        selectedLensId = snapshot.lensId
+        let savedLens = lenses.first(where: { $0.id == snapshot.lensId })
+            ?? lensCatalog.first(where: { $0.id == snapshot.lensId })
+            ?? lenses.first
+        let range = CameraControlState.apertureRange(for: savedLens)
+        aperture = min(max(snapshot.aperture, range.lowerBound), range.upperBound)
+        selectedFilmStockId = snapshot.filmStockId
+        pipelineMode = snapshot.pipelineMode
+        selectedAspectRatio = snapshot.aspectRatio
+        exportOrientation = snapshot.exportOrientation
+        applyLabSettings(snapshot.filmLab)
+        if renderedImage == nil, let aspect = snapshotDisplayAspect(snapshot) {
+            imageAspectRatio = CGFloat(aspect)
+        }
+        lastPersistedSignature = nil
+    }
+
+    /// Display aspect (width ÷ height in the capture orientation) of a launch snapshot's framing.
+    private func snapshotDisplayAspect(_ snapshot: DarkroomLaunchSnapshot) -> Double? {
+        let landscape = AspectCropper.resolvedLandscapeAspectRatio(
+            option: snapshot.aspectRatio,
+            lensNativeGuide: snapshot.lensNativeGuide
+        )
+        guard landscape.isFinite, landscape > 0.05 else { return nil }
+        return AspectCropper.isPortrait(snapshot.exportOrientation) ? 1.0 / landscape : landscape
+    }
+
+    /// Grades the ungraded `.speed` companion quick preview with the captured stock's live 33³
+    /// Film V2 LUT (same look as the Metal viewfinder) while the capture render finishes.
+    private func gradePendingQuickPreview(from rawPreview: Data?, with snapshot: DarkroomLaunchSnapshot?) {
+        guard let snapshot,
+              let rawPreview,
+              let stock = filmCatalog.first(where: { $0.id == snapshot.filmStockId })
+                ?? filmStocks.first(where: { $0.id == snapshot.filmStockId }) else {
+            return
+        }
+        let overrides = snapshot.filmLab.toOverrides()
+        previewGradeGeneration += 1
+        let generation = previewGradeGeneration
+        Task { [weak self] in
+            let graded = await LiveFilmLUTBaker.shared.grade(
+                jpegData: rawPreview,
+                stock: stock,
+                overrides: overrides
+            )
+            guard let self, !Task.isCancelled, generation == self.previewGradeGeneration else { return }
+            guard self.activeSessionId == nil,
+                  self.isAwaitingCaptureSession,
+                  let graded, let image = UIImage(data: graded) else { return }
+            self.pendingCapturePreviewImage = image
+            self.sourcePreviewImage = image
+            if self.renderedImage != nil {
+                self.renderedImage = image
+            }
         }
     }
 
@@ -460,10 +556,14 @@ final class DarkroomState {
         lastPersistedSignature = nil
         lastPersistedSessionId = nil
         selectedAspectRatio = .native
+        launchSnapshot = nil
+        previewGradeGeneration += 1
     }
 
     private func applyLoadedSession(_ loaded: LoadedDarkroomSession) {
         let record = loaded.record
+        launchSnapshot = nil
+        previewGradeGeneration += 1
         pendingSessionPollTask?.cancel()
         pendingSessionPollTask = nil
         pendingCapturePreviewImage = nil
@@ -562,7 +662,12 @@ final class DarkroomState {
             fullPixelWidth = source.sourceWidth
             fullPixelHeight = source.sourceHeight
             if source.sourceWidth > 0, source.sourceHeight > 0 {
-                imageAspectRatio = CGFloat(source.sourceWidth) / CGFloat(source.sourceHeight)
+                // The canvas opens on the upright, cropped working frame (e.g. 3:2) — not the
+                // raw 4:3 sensor frame — until the interactive preview reports its exact size.
+                imageAspectRatio = croppedDisplayAspect(
+                    sourceWidth: source.sourceWidth,
+                    sourceHeight: source.sourceHeight
+                )
             }
             schedulePreview(debounceMilliseconds: 0)
         } catch {
@@ -1329,12 +1434,19 @@ final class DarkroomState {
     /// `cropZoomFactor` and the canonical `max(1, targetFocal / physicalBase)` derivation from the
     /// record's persisted focal pair — a capture can never open uncropped (Stage 9B-Fix-1B2).
     private var capturedCropZoomFactor: Double {
-        guard let record = activeRecord else { return 1.0 }
+        if let record = activeRecord {
+            let canonical = AspectCropper.cropZoomFactor(
+                targetFocalLengthMm: record.targetFocalLengthMm,
+                physicalBaseFocalMm: record.physicalCameraBaseFocalMm
+            )
+            return max(max(1.0, record.cropZoomFactor), canonical)
+        }
+        guard let snapshot = launchSnapshot else { return 1.0 }
         let canonical = AspectCropper.cropZoomFactor(
-            targetFocalLengthMm: record.targetFocalLengthMm,
-            physicalBaseFocalMm: record.physicalCameraBaseFocalMm
+            targetFocalLengthMm: snapshot.targetFocalLengthMm,
+            physicalBaseFocalMm: snapshot.physicalCameraBaseFocalMm
         )
-        return max(max(1.0, record.cropZoomFactor), canonical)
+        return max(max(1.0, snapshot.cropZoomFactor), canonical)
     }
 
     /// Native aspect guide of the lens the session was CAPTURED with. `.native` working aspect
@@ -1347,7 +1459,32 @@ final class DarkroomState {
             ?? lenses.first(where: { $0.id == capturedID }) {
             return lens.aspectRatioGuide
         }
+        if let guide = launchSnapshot?.lensNativeGuide, !guide.isEmpty {
+            return guide
+        }
         return selectedLens?.aspectRatioGuide ?? "3:2"
+    }
+
+    /// Display aspect (width ÷ height) of the upright cropped working frame for the open session.
+    private func croppedDisplayAspect(sourceWidth: Int, sourceHeight: Int) -> CGFloat {
+        let guide = capturedLensNativeGuide
+        let aspect = AspectCropper.resolvedLandscapeAspectRatio(
+            option: selectedAspectRatio,
+            lensNativeGuide: guide
+        )
+        let geometry = AspectCropper.captureCropGeometry(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            orientation: exportOrientation,
+            aspectLandscapeRatio: aspect,
+            lensNativeGuide: guide,
+            cropZoomFactor: capturedCropZoomFactor
+        )
+        let value = Double(geometry.outputWidth) / Double(max(geometry.outputHeight, 1))
+        guard value.isFinite, value > 0 else {
+            return CGFloat(sourceWidth) / CGFloat(max(sourceHeight, 1))
+        }
+        return CGFloat(value)
     }
 
     /// Builds a `CapturedFramePayload` from the active session's original bytes with metadata

@@ -15,6 +15,10 @@ struct LiveFrameTextures: @unchecked Sendable {
     let cbcrImage: CVMetalTexture
     let yTexture: MTLTexture
     let cbcrTexture: MTLTexture
+    /// `true` when the pixel buffer is full-range Y'CbCr (0–255); `false` for video-range
+    /// (Y' 16–235 / CbCr 16–240). The live shader must decode with the buffer's real range —
+    /// treating a video-range frame as full-range lifts blacks (~6 % grey) and clips whites.
+    let isFullRange: Bool
     /// Luma plane dimensions (landscape sensor orientation).
     let width: Int
     let height: Int
@@ -308,6 +312,7 @@ final class LiveFrameBroker: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             cbcrImage: cbcrImage,
             yTexture: yTexture,
             cbcrTexture: cbcrTexture,
+            isFullRange: format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             width: lumaWidth,
             height: lumaHeight,
             timestamp: timestamp,

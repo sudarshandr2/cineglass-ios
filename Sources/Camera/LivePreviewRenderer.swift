@@ -173,7 +173,7 @@ final class LivePreviewRenderer {
             drawableHeight: outHeight,
             sourceWidth: frame.width,
             sourceHeight: frame.height,
-            fullRange: true
+            fullRange: frame.isFullRange
         )
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         guard let compute = commandBuffer.makeComputeCommandEncoder() else { return false }
@@ -218,7 +218,10 @@ final class LivePreviewRenderer {
         render.endEncoding()
         if !didScheduleFirstPresented {
             didScheduleFirstPresented = true
-            if let metalDrawable = drawable as? any MTLDrawable {
+            // Erase to `Any` before the conditional cast so both toolchains that statically
+            // know `CAMetalDrawable: MTLDrawable` (redundant-cast warning) and those that need
+            // the runtime bridge compile warning-free.
+            if let metalDrawable = (drawable as Any) as? any MTLDrawable {
                 metalDrawable.addPresentedHandler { [weak self] _ in
                     Task { @MainActor [weak self] in
                         self?.onFirstFramePresented?()

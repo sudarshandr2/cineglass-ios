@@ -1,6 +1,9 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Metal
 import simd
+import UniformTypeIdentifiers
 
 /// 33×33×33 3D LUT payload baked on the CPU from the real Film V2 stock math and stored as
 /// interleaved IEEE-754 half-float RGBA texels (`x = red` fastest, then green, then blue).
@@ -545,6 +548,135 @@ struct LiveFilmLUTKey: Hashable, Sendable {
         self.negativeFade = overrides.negativeFadeOverride ?? stock.negativeFade.enabled
         self.printFade = overrides.printFadeOverride ?? stock.printFade.enabled
         self.dimension = dimension
+    }
+}
+
+/// Grades a display-encoded sRGB image with the live viewfinder 33³ Film V2 LUT on the CPU.
+///
+/// The quick preview generated from the `.speed` capture companion is **ungraded** Apple output;
+/// the live viewfinder shows the selected film stock through this exact LUT. Applying the cached
+/// LUT to the quick preview makes the Darkroom's first frame (while the full Cinema Full render is
+/// still running) match the viewfinder look instead of the flat companion image.
+extension LiveFilmLUTBaker {
+    /// Applies the stock's baked live film LUT to JPEG bytes and returns JPEG bytes.
+    func grade(
+        jpegData: Data,
+        stock: FilmStockProfile,
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        quality: Double = 0.85
+    ) -> Data? {
+        let lut = bake(stock: stock, overrides: overrides)
+        guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        return Self.applyLUT(lut, to: image, quality: quality)
+    }
+
+    /// Trilinear 3D LUT grade of a `CGImage` in display sRGB (CPU, off-MainActor).
+    nonisolated static func applyLUT(_ data: LiveFilmLUTData, to image: CGImage, quality: Double = 0.85) -> Data? {
+        let n = data.dimension
+        guard n >= 2, data.halfBits.count == n * n * n * 4 else { return nil }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let rowBytes = RawDemosaic.alignedRowBytes(width: width, bytesPerPixel: 4)
+        var canvas = [UInt8](repeating: 0, count: rowBytes * height)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+        let drew: Bool = canvas.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let context = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: rowBytes,
+                      space: sRGB,
+                      bitmapInfo: bitmapInfo.rawValue
+                  ) else { return false }
+            context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drew else { return nil }
+        var table = [Float](repeating: 0, count: n * n * n * 4)
+        for index in table.indices {
+            table[index] = Float(Float16(bitPattern: data.halfBits[index]))
+        }
+        let maxIndex = n - 1
+        let scale = Float(maxIndex)
+        func texel(_ r: Int, _ g: Int, _ b: Int) -> Int {
+            ((b * n + g) * n + r) * 4
+        }
+        var out = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let srcRow = y * rowBytes
+            for x in 0..<width {
+                let s = srcRow + x * 4
+                let t = (y * width + x) * 4
+                let fr = min(max(Float(canvas[s]) / 255.0, 0), 1) * scale
+                let fg = min(max(Float(canvas[s + 1]) / 255.0, 0), 1) * scale
+                let fb = min(max(Float(canvas[s + 2]) / 255.0, 0), 1) * scale
+                let r0 = min(Int(fr.rounded(.down)), maxIndex - 1)
+                let g0 = min(Int(fg.rounded(.down)), maxIndex - 1)
+                let b0 = min(Int(fb.rounded(.down)), maxIndex - 1)
+                let dr = fr - Float(r0)
+                let dg = fg - Float(g0)
+                let db = fb - Float(b0)
+                let r1 = r0 + 1, g1 = g0 + 1, b1 = b0 + 1
+                for channel in 0..<3 {
+                    let c000 = table[texel(r0, g0, b0) + channel]
+                    let c100 = table[texel(r1, g0, b0) + channel]
+                    let c010 = table[texel(r0, g1, b0) + channel]
+                    let c110 = table[texel(r1, g1, b0) + channel]
+                    let c001 = table[texel(r0, g0, b1) + channel]
+                    let c101 = table[texel(r1, g0, b1) + channel]
+                    let c011 = table[texel(r0, g1, b1) + channel]
+                    let c111 = table[texel(r1, g1, b1) + channel]
+                    let c00 = c000 + (c100 - c000) * dr
+                    let c10 = c010 + (c110 - c010) * dr
+                    let c01 = c001 + (c101 - c001) * dr
+                    let c11 = c011 + (c111 - c011) * dr
+                    let c0 = c00 + (c10 - c00) * dg
+                    let c1 = c01 + (c11 - c01) * dg
+                    let value = c0 + (c1 - c0) * db
+                    out[t + channel] = UInt8(clamping: Int((min(max(value, 0), 1) * 255.0).rounded()))
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(out) as CFData) else { return nil }
+        let outInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+        guard let graded = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: sRGB,
+            bitmapInfo: outInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(
+            destination,
+            graded,
+            [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
     }
 }
 

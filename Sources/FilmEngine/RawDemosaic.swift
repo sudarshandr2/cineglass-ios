@@ -23,19 +23,63 @@ enum RawDemosaicError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Transfer function actually produced by a `CIRAWFilter` decode.
+///
+/// The Film V2 pipeline consumes **scene-linear** light (mid-gray ≈ 0.18). Apple's RAW filter
+/// only produces that response when every look control is neutralized (`boostAmount = 0`,
+/// `localToneMapAmount = 0`). When a control cannot be neutralized (newer `CIRAWFilterImpl`
+/// revisions can omit SDK-declared selectors, which the selector-guarded configuration would
+/// otherwise skip silently), the filter falls back to its default **display-referred SDR**
+/// rendering (sRGB-encoded). Treating those display-encoded samples as scene-linear is a double
+/// gamma that lifts blacks into milky grey, flattens contrast and desaturates color. This enum
+/// makes the transfer explicit so the inverse sRGB EOTF is applied exactly once.
+enum RawDecodeTransfer: String, Sendable, Equatable {
+    /// Neutral look controls verified: Core Image output is scene-linear light.
+    case sceneLinear
+    /// Look controls could not all be neutralized: output is display-referred (sRGB-encoded)
+    /// and must be linearized with the exact inverse sRGB EOTF.
+    case displayReferredInverseSRGB
+}
+
+/// Read-back report of the neutral `CIRAWFilter` configuration actually applied by the OS.
+struct NeutralFilterReport: Sendable, Equatable {
+    /// Effective global tone-curve amount after configuration (`0` = linear response).
+    let boostAmount: Float
+    /// Effective local tone-map amount after configuration (`0` = disabled).
+    let localToneMapAmount: Float
+    /// Whether the filter supports local tone mapping at all (`false` for single-frame Bayer RAW).
+    let localToneMapSupported: Bool
+    /// Exposure stops actually applied by the filter (negative headroom decode, or `0`).
+    let appliedExposureStops: Float
+    /// Baseline exposure read back from the filter (as-shot DNG value, preserved).
+    let appliedBaselineExposure: Float
+    /// Transfer function of the rendered output.
+    let transfer: RawDecodeTransfer
+    /// Linear scale that restores the headroom decode back to physical scene units.
+    let linearScale: Float
+}
+
 /// Film V2 Step 1 — RAW demosaic / linear sRGB input decode.
 ///
-/// Stage 9A P0 forensic hardening:
+/// Stage 9A P0 forensic hardening (Stage 9C-Fix parity pass):
 /// * **Neutral `CIRAWFilter`**: every look/tone/NR/sharpening control is explicitly switched off
 ///   (`boost`, `boostShadow`, `localToneMap`, `contrast`, `detail`, luminance/chroma NR, gamut
-///   mapping, EDR) and baseline exposure / shadow bias / exposure are zeroed so Apple ProRAW and
-///   Bayer DNG decode to **scene-linear** light where a neutral mid-gray lands near `0.18`, never
-///   as a display-referred Smart HDR image with values above `1.0`. As-shot white balance (the
-///   camera's neutral chromaticity) is preserved unless the caller supplies a valid override.
+///   mapping, EDR) and shadow bias / exposure are zeroed so Apple ProRAW and Bayer DNG decode to
+///   **scene-linear** light where a neutral mid-gray lands near `0.18`, never as a display-referred
+///   Smart HDR image with values above `1.0`. The DNG's as-shot `BaselineExposure` is preserved
+///   (zeroing it decodes the scene dark and pushes the film auto-exposure to lift the noise floor),
+///   and the decode runs `-3 EV` dark so highlights above the filter's `1.0` output cap survive,
+///   restored with an exact `×8` linear gain after readback. As-shot white balance is preserved
+///   unless a valid override is supplied.
+/// * **Verified transfer function**: the applied `boost` / local tone-map values are read back and
+///   logged. If the OS revision could not neutralize the look controls, the decoder knows the
+///   output is Apple's display-referred SDR rendering, renders into an sRGB destination and applies
+///   the exact inverse sRGB EOTF **once** — no double gamma and no lifted display-black pedestal.
 /// * **Explicit IEEE-754 half-float packing**: RAW pixels are rendered by Core Image into a
-///   tightly packed `RGBAh` bitmap, sanitized (non-finite / negative → 0, clamped to the linear
-///   headroom bound), and uploaded with `bytesPerRow = width × 8` into an `rgba16Float` texture —
-///   `Float32` or raw `UInt16` bits are never copied into a half-float texture.
+///   tightly packed `RGBAh` bitmap, converted/linearized, sanitized (non-finite / negative → 0,
+///   clamped to the linear headroom bound), and uploaded with `bytesPerRow = width × 8` into an
+///   `rgba16Float` texture — `Float32` or raw `UInt16` bits are never copied into a half-float
+///   texture.
 /// * **HEIF / JPEG fallback**: orientation is baked through ImageIO, the image is drawn into an
 ///   sRGB context with an explicitly aligned `bytesPerRow`, each row is read with that stride, and
 ///   the exact inverse sRGB EOTF converts display-encoded values back into `[0, 1]` linear light.
@@ -45,6 +89,12 @@ enum RawDemosaic {
     static let maximumLinearRadiance: Float = 64.0
     /// Luma above which a pixel counts as "clipped" for the RAW decode health check.
     static let clippedLumaThreshold: Float = 4.0
+    /// Highlight headroom decoded dark by `CIRAWFilter` before restoring in linear light.
+    ///
+    /// `CIRAWFilter` caps its output at `1.0` when EDR is disabled; decoding `-3 EV` keeps
+    /// highlights up to 8× scene white intact, then the exact `2^3` linear gain is restored
+    /// after readback so the 2383 print curve receives unclipped scene-linear highlights.
+    static let decodeHeadroomStops: Float = 3.0
 
     /// Linear exposure health of a decoded RAW frame (used to reject pathological decodes).
     struct LinearExposureHealth: Sendable, Equatable {
@@ -111,6 +161,14 @@ enum RawDemosaic {
     }
 
     /// Strictly neutral `CIRAWFilter` demosaic plus a pixel-exposure health report.
+    ///
+    /// The rendered output is always converted to **scene-linear** light exactly once:
+    /// * neutral look controls verified (`boost = 0`, `localToneMap = 0`) → Core Image is
+    ///   rendered into a linear sRGB destination and the `-3 EV` headroom decode is restored
+    ///   with an exact `×8` linear gain (no clipping at 1.0, no gamma change);
+    /// * look controls could not be neutralized → Core Image's default display-referred SDR
+    ///   rendering is rendered into an sRGB destination and converted with the exact inverse
+    ///   sRGB EOTF (no double gamma, no milky black pedestal).
     static func demosaicRAWWithHealth(
         data: Data,
         device: MTLDevice,
@@ -119,14 +177,15 @@ enum RawDemosaic {
     ) throws -> (texture: MTLTexture, health: LinearExposureHealth) {
         // Render inside an autoreleasepool so CIRAWFilter / CIImage / CIContext ObjC temporaries
         // (and their full-resolution intermediate buffers) release before the Metal upload.
-        var rendered: (bits: [UInt16], width: Int, height: Int) = try autoreleasepool {
+        var rendered: (bits: [UInt16], width: Int, height: Int, report: NeutralFilterReport) = try autoreleasepool {
             guard let filter = CIRAWFilter(imageData: data) else {
                 throw RawDemosaicError.rawFilterUnavailable
             }
-            configureNeutralFilter(
+            let report = configureNeutralFilter(
                 filter,
                 neutralChromaticity: neutralChromaticity,
-                orientationOverride: orientationOverride
+                orientationOverride: orientationOverride,
+                headroomStops: decodeHeadroomStops
             )
 
             guard let outputImage = filter.outputImage else {
@@ -138,7 +197,10 @@ enum RawDemosaic {
             guard width > 0, height > 0 else {
                 throw RawDemosaicError.rawFilterUnavailable
             }
-            guard let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB) else {
+            let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)
+            let displaySpace = CGColorSpace(name: CGColorSpace.sRGB)
+            guard let workingSpace = linearSpace,
+                  let destinationSpace = report.transfer == .sceneLinear ? linearSpace : displaySpace else {
                 throw RawDemosaicError.renderFailed
             }
             var halfBits = [UInt16](repeating: 0, count: width * height * 4)
@@ -146,8 +208,8 @@ enum RawDemosaic {
                 by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
             )
             let options: [CIContextOption: Any] = [
-                .workingColorSpace: linearSpace,
-                .outputColorSpace: linearSpace,
+                .workingColorSpace: workingSpace,
+                .outputColorSpace: workingSpace,
                 .cacheIntermediates: false
             ]
             let context = CIContext(mtlDevice: device, options: options)
@@ -160,19 +222,25 @@ enum RawDemosaic {
                     rowBytes: width * 4 * MemoryLayout<UInt16>.stride,
                     bounds: bounds,
                     format: .RGBAh,
-                    colorSpace: linearSpace
+                    colorSpace: destinationSpace
                 )
                 return true
             }
             guard didRender else {
                 throw RawDemosaicError.renderFailed
             }
-            return (halfBits, width, height)
+            return (halfBits, width, height, report)
         }
-        let health = sanitizeHalfFloatRGBAInPlace(
+        let health = convertDecodedHalfFloatRGBAInPlace(
             &rendered.bits,
             pixelCount: rendered.width * rendered.height,
+            transfer: rendered.report.transfer,
+            linearScale: rendered.report.linearScale,
             maximumLinearValue: maximumLinearRadiance
+        )
+        AppSessionLogger.shared.log(
+            .capture,
+            "raw:decode \(rendered.width)x\(rendered.height) transfer=\(rendered.report.transfer.rawValue) boost=\(String(format: "%.3f", rendered.report.boostAmount)) ltm=\(String(format: "%.3f", rendered.report.localToneMapAmount)) ltmSupported=\(rendered.report.localToneMapSupported) exposure=\(String(format: "%.2f", rendered.report.appliedExposureStops)) scale=\(String(format: "%.2f", rendered.report.linearScale)) baseline=\(String(format: "%.3f", rendered.report.appliedBaselineExposure)) meanLuma=\(String(format: "%.4f", health.meanLuma)) clipped=\(String(format: "%.3f", health.clippedFraction))"
         )
         let texture = try makeHalfFloatTexture(
             bits: rendered.bits,
@@ -183,28 +251,48 @@ enum RawDemosaic {
         return (texture, health)
     }
 
-    /// Applies the canonical linear ProRAW / Bayer RAW recipe (WWDC21 "Capture and process ProRAW"):
-    /// zero baseline exposure, shadow bias, boost, local tone map, contrast, detail, noise
-    /// reduction, EDR and gamut mapping. The camera's as-shot neutral chromaticity is preserved.
+    /// Applies the canonical linear ProRAW / Bayer RAW recipe and reports the controls that were
+    /// actually applied by the OS (WWDC21 "Capture and process ProRAW" + the real-device Bayer
+    /// recipe):
+    /// * zero `boost`, `boostShadow`, `localToneMap`, `contrast`, `detail`, sharpness, noise
+    ///   reduction, EDR and gamut mapping, with the camera's as-shot neutral chromaticity kept;
+    /// * **as-shot `BaselineExposure` preserved** — zeroing it discards the DNG's exposure plan and
+    ///   decodes the scene dark, forcing the film auto-exposure to over-lift sensor noise/black;
+    /// * optional `headroomStops` dark decode (`exposure = -stops`) so highlights above 1.0
+    ///   survive `CIRAWFilter`'s output cap, restored exactly in linear light after readback.
     ///
     /// Every optional setter is guarded with `responds(to:)` because Core Image's
     /// `CIRAWFilterImpl` on newer iOS releases does not implement every SDK-declared property
     /// (`setDraftModeEnabled:` throws an unrecognized-selector exception on iOS 27).
+    /// The returned `NeutralFilterReport` reads back the effective values so the caller can
+    /// choose between scene-linear pass-through and the inverse-sRGB linearization fallback.
+    @discardableResult
     static func configureNeutralFilter(
         _ filter: CIRAWFilter,
         neutralChromaticity: CGPoint? = nil,
-        orientationOverride: CGImagePropertyOrientation? = nil
-    ) {
+        orientationOverride: CGImagePropertyOrientation? = nil,
+        headroomStops: Float = 0
+    ) -> NeutralFilterReport {
         let rawFilter = filter
-        func apply(_ selector: String, _ body: () -> Void) {
-            guard (rawFilter as NSObject).responds(to: NSSelectorFromString(selector)) else { return }
-            body()
+        let object = rawFilter as NSObject
+        func responds(_ selector: String) -> Bool {
+            object.responds(to: NSSelectorFromString(selector))
         }
+        @discardableResult
+        func apply(_ selector: String, _ body: () -> Void) -> Bool {
+            guard responds(selector) else { return false }
+            body()
+            return true
+        }
+        func readBoost() -> Float? { responds("boostAmount") ? rawFilter.boostAmount : nil }
+        func readLocalToneMap() -> Float? { responds("localToneMapAmount") ? rawFilter.localToneMapAmount : nil }
+        func readExposure() -> Float? { responds("exposure") ? rawFilter.exposure : nil }
+        func readBaseline() -> Float? { responds("baselineExposure") ? rawFilter.baselineExposure : nil }
+
         // Draft mode is not needed for a one-shot capture and is absent on newer CIRAWFilterImpl.
         apply("setDraftModeEnabled:") { rawFilter.isDraftModeEnabled = false }
-        // Exposure & tone controls: all neutral ⇒ linear scene response (mid-gray ≈ 0.18).
-        apply("setBaselineExposure:") { rawFilter.baselineExposure = 0 }
-        apply("setExposure:") { rawFilter.exposure = 0 }
+        // Look & tone controls: neutralize everything Apple's SDR rendering applies.
+        // BaselineExposure stays as captured from the DNG (do NOT force it to 0).
         apply("setShadowBias:") { rawFilter.shadowBias = 0 }
         apply("setBoostAmount:") { rawFilter.boostAmount = 0 }
         apply("setBoostShadowAmount:") { rawFilter.boostShadowAmount = 0 }
@@ -226,10 +314,6 @@ enum RawDemosaic {
         if let orientationOverride {
             apply("setOrientation:") { rawFilter.orientation = orientationOverride }
         }
-        // Highlight recovery (enabled by default in CIRAWFilter) reconstructs over-exposed
-        // channels from neighboring data and avoids magenta sensor-clip artifacts, so it is left
-        // at its default: the explicit `isHighlightRecoveryEnabled` toggle only exists in newer
-        // SDKs and is intentionally not referenced here so the iOS 18 SDK builds cleanly.
         // White balance: keep the camera's as-shot neutral unless a valid override is supplied.
         if let neutralChromaticity,
            neutralChromaticity.x.isFinite, neutralChromaticity.y.isFinite,
@@ -237,6 +321,55 @@ enum RawDemosaic {
            neutralChromaticity.y > 0.05, neutralChromaticity.y < 0.95 {
             apply("setNeutralChromaticity:") { rawFilter.neutralChromaticity = neutralChromaticity }
         }
+
+        // Read back the effective look state. A missing getter falls back to what we just applied
+        // (or the Apple default when the setter was unavailable too).
+        let setBoost = responds("setBoostAmount:")
+        let setLocalToneMap = responds("setLocalToneMapAmount:")
+        let boost = readBoost() ?? (setBoost ? 0 : 1)
+        let localToneMapSupported = responds("localToneMapAmount") || responds("setLocalToneMapAmount:")
+        let localToneMap = readLocalToneMap() ?? (setLocalToneMap ? 0 : 1)
+        let transfer = resolveDecodeTransfer(
+            boostAmount: boost,
+            localToneMapAmount: localToneMap,
+            localToneMapSupported: localToneMapSupported
+        )
+        // Only the verified scene-linear branch decodes dark for highlight headroom; the
+        // display-referred fallback keeps exposure at 0 (its SDR curve already maps [0, 1]).
+        let headroom = transfer == .sceneLinear ? max(headroomStops.isFinite ? headroomStops : 0, 0) : 0
+        let desiredExposure: Float = headroom > 0 ? -headroom : 0
+        let setExposure = apply("setExposure:") { rawFilter.exposure = desiredExposure }
+        let appliedExposure = readExposure() ?? (setExposure ? desiredExposure : 0)
+        let baseline = readBaseline() ?? 0
+        return NeutralFilterReport(
+            boostAmount: boost,
+            localToneMapAmount: localToneMap,
+            localToneMapSupported: localToneMapSupported,
+            appliedExposureStops: appliedExposure,
+            appliedBaselineExposure: baseline,
+            transfer: transfer,
+            linearScale: linearScale(forAppliedExposureStops: appliedExposure)
+        )
+    }
+
+    /// Decides whether a `CIRAWFilter` decode is scene-linear or fell back to Apple's
+    /// display-referred SDR rendering. Pure so the policy is testable on every platform.
+    static func resolveDecodeTransfer(
+        boostAmount: Float,
+        localToneMapAmount: Float,
+        localToneMapSupported: Bool
+    ) -> RawDecodeTransfer {
+        let boostNeutral = boostAmount.isFinite && abs(boostAmount) <= 0.01
+        let localToneNeutral = !localToneMapSupported
+            || (localToneMapAmount.isFinite && abs(localToneMapAmount) <= 0.01)
+        return boostNeutral && localToneNeutral ? .sceneLinear : .displayReferredInverseSRGB
+    }
+
+    /// Exact linear gain that cancels an applied dark exposure decode (`2^-stops`).
+    static func linearScale(forAppliedExposureStops stops: Float) -> Float {
+        guard stops.isFinite, abs(stops) > 1e-6 else { return 1 }
+        let scale = pow(2.0, Double(-stops))
+        return scale.isFinite ? Float(min(max(scale, 1e-4), 64.0)) : 1
     }
 
     // MARK: - Half-float conversion & sanitizing
@@ -281,6 +414,75 @@ enum RawDemosaic {
                 }
                 bits[offset + channel] = Float16(sanitized).bitPattern
                 rgb[channel] = sanitized
+            }
+            bits[offset + 3] = oneBits
+            let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+            lumaSum += Double(luma)
+            if luma > clippedLumaThreshold {
+                clippedCount += 1
+            }
+        }
+        let count = Double(pixelCount)
+        return LinearExposureHealth(
+            pixelCount: pixelCount,
+            meanLuma: Float(lumaSum / count),
+            clippedFraction: Float(Double(clippedCount) / count),
+            nonFiniteCount: nonFiniteCount
+        )
+    }
+
+    /// Converts decoded half-float RGBA samples into sanitized **scene-linear** half bits and
+    /// reports exposure health.
+    ///
+    /// * `.sceneLinear`: samples are already linear light; multiply by `linearScale` (undoes the
+    ///   `-3 EV` headroom decode) and clamp.
+    /// * `.displayReferredInverseSRGB`: samples are display-encoded sRGB; apply the exact inverse
+    ///   sRGB EOTF (+ highlight-shoulder inversion above 1.0) exactly once so the film pipeline
+    ///   never sees a double gamma or lifted display-black pedestal.
+    @discardableResult
+    static func convertDecodedHalfFloatRGBAInPlace(
+        _ bits: inout [UInt16],
+        pixelCount: Int,
+        transfer: RawDecodeTransfer,
+        linearScale: Float = 1,
+        maximumLinearValue: Float = RawDemosaic.maximumLinearRadiance
+    ) -> LinearExposureHealth {
+        guard pixelCount > 0, bits.count >= pixelCount * 4 else {
+            return LinearExposureHealth(pixelCount: 0, meanLuma: 0, clippedFraction: 0, nonFiniteCount: 0)
+        }
+        let ceiling = max(maximumLinearValue, 1.0)
+        let scale = linearScale.isFinite && linearScale > 0 ? linearScale : 1
+        var lumaSum: Double = 0
+        var clippedCount = 0
+        var nonFiniteCount = 0
+        let oneBits = Float16(1.0).bitPattern
+        for index in 0..<pixelCount {
+            let offset = index * 4
+            var rgb = SIMD3<Float>(0, 0, 0)
+            for channel in 0..<3 {
+                let raw = bits[offset + channel]
+                if raw == 0 || raw == 0x8000 {
+                    bits[offset + channel] = 0
+                    continue
+                }
+                let value = Float(Float16(bitPattern: raw))
+                var linear: Float
+                if value.isFinite {
+                    switch transfer {
+                    case .sceneLinear:
+                        linear = value * scale
+                    case .displayReferredInverseSRGB:
+                        let encoded = min(max(value, 0), 100)
+                        let decoded = srgbEOTFExtended(encoded)
+                        linear = (decoded > 1.0 ? invertHighlightShoulder(decoded) : decoded) * scale
+                    }
+                    linear = min(max(linear, 0), ceiling)
+                } else {
+                    linear = value > 0 ? ceiling : 0
+                    nonFiniteCount += 1
+                }
+                bits[offset + channel] = Float16(linear).bitPattern
+                rgb[channel] = linear
             }
             bits[offset + 3] = oneBits
             let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z

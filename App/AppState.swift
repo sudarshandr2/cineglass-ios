@@ -1,9 +1,11 @@
 import CoreGraphics
 import CoreMedia
 import Foundation
+import ImageIO
 import Observation
 import os
 import UIKit
+import UniformTypeIdentifiers
 
 /// MainActor coordinator for the CineGlass viewfinder.
 ///
@@ -117,13 +119,20 @@ final class AppState {
     @ObservationIgnored private var focusToken = 0
     @ObservationIgnored private var lensSwitchGeneration = 0
     @ObservationIgnored private var isCameraSuspended = false
-    /// Stage 9C serial background capture queue (max concurrency 1, disk-spilled payloads).
+    /// Stage 9C background capture queue (max concurrency 1, disk-spilled payloads).
     @ObservationIgnored private let captureJobQueue = CaptureJobQueue()
     @ObservationIgnored private var didConfigureCaptureQueue = false
     @ObservationIgnored private var latestCaptureSequence = 0
     @ObservationIgnored private var lastCompletedCaptureSequence = 0
     @ObservationIgnored private var failedCaptureSequences: Set<Int> = []
     @ObservationIgnored private var completedCaptureSessions: [Int: UUID] = [:]
+    /// Sequence whose quick preview currently populates `lastQuickPreviewJPEGData` (guards
+    /// against pairing an in-flight capture with a stale preview from an earlier shot).
+    @ObservationIgnored private var lastQuickPreviewSequence: Int?
+    /// Exact capture-time look/framing of the newest shot for the Darkroom launch handoff.
+    @ObservationIgnored private var latestLaunchSnapshot: (sequence: Int, snapshot: DarkroomLaunchSnapshot)?
+    /// `true` while the full-screen Darkroom editor is presented (camera session paused).
+    @ObservationIgnored private var isDarkroomPresented = false
     @ObservationIgnored private var shutterGeneration = 0
     @ObservationIgnored private var resolutionSwitchGeneration = 0
     @ObservationIgnored private var captureBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -271,22 +280,74 @@ final class AppState {
     }
 
     /// Launch metadata for the Darkroom cover: opens the most recently completed capture, or an
-    /// upright pre-framed quick preview of the in-flight capture when tapped immediately.
+    /// upright pre-framed quick preview of the in-flight capture when tapped immediately. Always
+    /// carries the exact capture look/framing snapshot so the editor never opens on defaults or a
+    /// stale earlier session while a new capture is in flight.
     struct DarkroomLaunch: Equatable {
         let sessionId: UUID?
         let previewJPEGData: Data?
         let pendingCaptureSequence: Int?
+        let snapshot: DarkroomLaunchSnapshot?
     }
 
     func makeDarkroomLaunch() -> DarkroomLaunch {
-        if latestCaptureSequence > lastCompletedCaptureSequence, let preview = lastQuickPreviewJPEGData {
+        let snapshotForLatest = latestLaunchSnapshot?.sequence == latestCaptureSequence
+            ? latestLaunchSnapshot?.snapshot
+            : nil
+        // A capture is in flight (shutter fired, session not persisted yet): ALWAYS wait for that
+        // exact sequence — never fall back to `lastCaptureSessionId` (the previous photo).
+        if latestCaptureSequence > lastCompletedCaptureSequence {
+            let preview = lastQuickPreviewSequence == latestCaptureSequence ? lastQuickPreviewJPEGData : nil
             return DarkroomLaunch(
                 sessionId: nil,
                 previewJPEGData: preview,
-                pendingCaptureSequence: latestCaptureSequence
+                pendingCaptureSequence: latestCaptureSequence,
+                snapshot: snapshotForLatest
             )
         }
-        return DarkroomLaunch(sessionId: lastCaptureSessionId, previewJPEGData: nil, pendingCaptureSequence: nil)
+        return DarkroomLaunch(
+            sessionId: lastCaptureSessionId,
+            previewJPEGData: nil,
+            pendingCaptureSequence: nil,
+            snapshot: snapshotForLatest
+        )
+    }
+
+    /// Pauses the live capture stack while the full-screen Darkroom is presented: stops the
+    /// `AVCaptureSession` (camera indicator off, frame broker streams finished), telemetry and
+    /// histogram polling, leaving Depth Pro 2 + the Metal render engines free to run.
+    func suspendCameraForDarkroom() {
+        guard !isDarkroomPresented else { return }
+        isDarkroomPresented = true
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        histogramTask?.cancel()
+        histogramTask = nil
+        if hasStarted {
+            isCameraSuspended = true
+        }
+        let camera = self.camera
+        cameraStopTask = Task { [weak self] in
+            await camera.stop()
+            guard let self else { return }
+            AppSessionLogger.shared.log(.camera, "camera:paused reason=darkroom", flushImmediately: true)
+            self.previewSessionGeneration &+= 1
+        }
+    }
+
+    /// Resumes the capture session when the Darkroom is dismissed (unless the app is backgrounded).
+    func resumeCameraFromDarkroom() {
+        guard isDarkroomPresented else { return }
+        isDarkroomPresented = false
+        guard isCameraSuspended, !isAppInBackground, hasStarted, !isStartInFlight else { return }
+        isCameraSuspended = false
+        isStartInFlight = true
+        isCameraStarting = true
+        let pendingStop = cameraStopTask
+        Task { [weak self] in
+            _ = await pendingStop?.value
+            await self?.resumeCameraAfterBackground()
+        }
     }
 
     /// Waits until the capture job for `sequence` finishes persisting its session (or fails /
@@ -443,10 +504,12 @@ final class AppState {
     }
 
     /// `scenePhase == .active`: guarded restart after a background stop. Never duplicates a
-    /// concurrent startup; waits for any in-flight background stop first.
+    /// concurrent startup; waits for any in-flight background stop first. While the full-screen
+    /// Darkroom is presented the capture session stays paused (it resumes on editor dismissal).
     func enterForeground() {
         isAppInBackground = false
         guard isCameraSuspended else { return }
+        if isDarkroomPresented { return }
         isCameraSuspended = false
         guard hasStarted, !isStartInFlight else { return }
         isStartInFlight = true
@@ -1867,6 +1930,7 @@ final class AppState {
         // A newer shutter press supersedes the previous capture's quick preview until its own
         // upright pre-framed preview has been decoded below.
         lastQuickPreviewJPEGData = nil
+        lastQuickPreviewSequence = nil
         // Snapshot the canonical framing ONCE for this shot: the render request and the persisted
         // Darkroom session share these exact values on every capture mode.
         let framing = currentCaptureFraming()
@@ -1881,6 +1945,22 @@ final class AppState {
         let pipelineModeSnapshot = pipelineMode
         latestCaptureSequence += 1
         let captureSequence = latestCaptureSequence
+        latestLaunchSnapshot = (
+            sequence: captureSequence,
+            snapshot: DarkroomLaunchSnapshot(
+                lensId: lensSnapshot?.id ?? controlState.lensID,
+                aperture: apertureSnapshot,
+                filmStockId: stockSnapshot?.id ?? legacyStockSnapshot.rawValue,
+                pipelineMode: pipelineModeSnapshot,
+                aspectRatio: framing.aspectRatio,
+                filmLab: FilmLabSettings(overridesSnapshot),
+                exportOrientation: framing.orientation,
+                targetFocalLengthMm: framing.targetFocalLengthMm,
+                physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
+                cropZoomFactor: framing.cropZoomFactor,
+                lensNativeGuide: framing.lensNativeGuide
+            )
+        )
         ActionBreadcrumb.write("capture:prepare")
         AppSessionLogger.shared.log(
             .capture,
@@ -1939,6 +2019,7 @@ final class AppState {
                     if let quickPreview {
                         lastThumbnailData = quickPreview
                         lastQuickPreviewJPEGData = quickPreview
+                        lastQuickPreviewSequence = captureSequence
                     }
                 }
                 let context = CaptureJobContext(
@@ -2354,7 +2435,15 @@ final class AppState {
             thumbnailData: result.encodedData ?? context.quickPreviewJPEGData
         )
         tracker.mark("save")
-        await persistCaptureSession(payload: payload, depthMap: result.depthMap, context: context)
+        // Persist the GRADED render as the session preview (not the ungraded `.speed` companion
+        // quick preview) so reopening the Darkroom opens on the exact film look.
+        let renderedPreview = Self.previewJPEGData(from: result.cgImage)
+        await persistCaptureSession(
+            payload: payload,
+            depthMap: result.depthMap,
+            context: context,
+            renderedPreviewJPEGData: renderedPreview
+        )
         await jobProgress(0.90)
         await saveCaptureToPhotos(
             encodedData: result.encodedData,
@@ -2387,6 +2476,70 @@ final class AppState {
         )
     }
 
+    /// Downscales a rendered `CGImage` into a compact sRGB JPEG for the Darkroom session preview
+    /// (`preview.jpg`) — the graded film look that opens the editor.
+    nonisolated static func previewJPEGData(
+        from image: CGImage,
+        maxPixelSize: CGFloat = 2048,
+        quality: CGFloat = 0.82
+    ) -> Data? {
+        let sourceWidth = max(image.width, 1)
+        let sourceHeight = max(image.height, 1)
+        let longEdge = CGFloat(max(sourceWidth, sourceHeight))
+        let scale = longEdge > maxPixelSize ? maxPixelSize / longEdge : 1.0
+        let targetWidth = max(Int((CGFloat(sourceWidth) * scale).rounded()), 1)
+        let targetHeight = max(Int((CGFloat(sourceHeight) * scale).rounded()), 1)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var bytes = [UInt8](repeating: 255, count: targetWidth * targetHeight * 4)
+        let info = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+        let drew: Bool = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let context = CGContext(
+                      data: base,
+                      width: targetWidth,
+                      height: targetHeight,
+                      bitsPerComponent: 8,
+                      bytesPerRow: targetWidth * 4,
+                      space: space,
+                      bitmapInfo: info.rawValue
+                  ) else { return false }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            return true
+        }
+        guard drew,
+              let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let scaled = CGImage(
+                  width: targetWidth,
+                  height: targetHeight,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: targetWidth * 4,
+                  space: space,
+                  bitmapInfo: info,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(
+            destination,
+            scaled,
+            [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
     /// Persists the capture into the non-destructive Darkroom session store (RAW DNG / companion
     /// HEIF, cached `MetricDepthMap`, rendered preview, and active lens / film parameters) so the
     /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` and the Darkroom library
@@ -2397,7 +2550,8 @@ final class AppState {
     private func persistCaptureSession(
         payload: CapturedFramePayload,
         depthMap: MetricDepthMap?,
-        context: CaptureJobContext
+        context: CaptureJobContext,
+        renderedPreviewJPEGData: Data? = nil
     ) async {
         defer {
             lastCompletedCaptureSequence = max(lastCompletedCaptureSequence, context.sequence)
@@ -2406,6 +2560,7 @@ final class AppState {
         let lensID = context.lens?.id ?? payload.metadata.lensID
         let stockID = context.stock?.id ?? context.legacyStock.rawValue
         let overrides = context.filmOverrides
+        let previewData = renderedPreviewJPEGData ?? context.quickPreviewJPEGData
         let focusMeters = context.manualFocusDistanceMeters
         let depthTelemetry: DepthSessionTelemetry?
         if let depthMap {
@@ -2418,7 +2573,7 @@ final class AppState {
             let record = try await sessionStore.saveCaptureSession(
                 payload: payload,
                 depthMap: depthMap,
-                previewJPEGData: context.quickPreviewJPEGData,
+                previewJPEGData: previewData,
                 lensId: lensID,
                 aperture: context.aperture,
                 focusPoint: nil,

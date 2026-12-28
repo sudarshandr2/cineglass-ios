@@ -19,6 +19,8 @@ struct DarkroomEditorView: View {
     let initialPreviewJPEGData: Data?
     /// Exact capture sequence token for the pending quick preview (targets the right session).
     let pendingCaptureSequence: Int?
+    /// Exact capture look/framing snapshot (lens, aperture, film stock, pipeline, aspect, Film Lab).
+    let initialLaunchSnapshot: DarkroomLaunchSnapshot?
     /// Waits for that sequence's persisted session (or nil on failure/timeout).
     let resolvePendingSession: (@MainActor (Int) async -> UUID?)?
 
@@ -36,11 +38,13 @@ struct DarkroomEditorView: View {
         initialSessionId: UUID? = nil,
         initialPreviewJPEGData: Data? = nil,
         pendingCaptureSequence: Int? = nil,
+        initialLaunchSnapshot: DarkroomLaunchSnapshot? = nil,
         resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
     ) {
         self.initialSessionId = initialSessionId
         self.initialPreviewJPEGData = initialPreviewJPEGData
         self.pendingCaptureSequence = pendingCaptureSequence
+        self.initialLaunchSnapshot = initialLaunchSnapshot
         self.resolvePendingSession = resolvePendingSession
     }
 
@@ -103,6 +107,7 @@ struct DarkroomEditorView: View {
                 initialSessionId: initialSessionId,
                 initialPreviewJPEGData: initialPreviewJPEGData,
                 pendingCaptureSequence: pendingCaptureSequence,
+                launchSnapshot: initialLaunchSnapshot,
                 resolvePendingSession: resolvePendingSession
             )
         }
