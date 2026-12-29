@@ -648,8 +648,9 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
     }
 
-    /// Apple's demo preprocessing: aspect-fill scale (`max(W/w, H/h)`) with a centered crop of the
-    /// region `[x0, x1) × [y0, y1)` onto the model's H×W frame.
+    /// Apple's legacy demo preprocessing: aspect-fill scale (`max(W/w, H/h)`) with a centered
+    /// crop of the region `[x0, x1) × [y0, y1)` onto the model's H×W frame. Kept for offline
+    /// geometry parity tests; the live estimator packs upright with aspect-preserving padding.
     nonisolated static func aspectFillCrop(
         x0: Int,
         y0: Int,
@@ -665,6 +666,52 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             y1: y1,
             modelWidth: modelWidth,
             modelHeight: modelHeight
+        )
+    }
+
+    /// Upright, aspect-preserving canvas fit (never rotates a portrait 90°, never stretches).
+    nonisolated static func canvasFit(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        modelWidth: Int,
+        modelHeight: Int
+    ) -> DepthModelCanvasFit {
+        DepthPro2MetricMath.canvasFit(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            modelWidth: modelWidth,
+            modelHeight: modelHeight
+        )
+    }
+
+    /// Focal length in pixels of the model's `W×H` canvas for an upright aspect-preserving fit.
+    nonisolated static func canvasModelFocalLengthPx(
+        effectiveFocalLength35mm: Double,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        modelWidth: Int,
+        modelHeight: Int
+    ) -> Double {
+        DepthPro2MetricMath.canvasModelFocalLengthPx(
+            effectiveFocalLength35mm: effectiveFocalLength35mm,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            modelWidth: modelWidth,
+            modelHeight: modelHeight
+        )
+    }
+
+    nonisolated static func resampleUnpaddedDepth(
+        output: ModelDepthOutput,
+        fit: DepthModelCanvasFit,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> [Double] {
+        DepthPro2MetricMath.resampleUnpaddedDepth(
+            output: output,
+            fit: fit,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
         )
     }
 
@@ -695,7 +742,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
         do {
             let result = try await runModelPipeline(input: input, qualityMode: qualityMode)
-            return result.map
+            return applyVisionPersonFusionIfNeeded(result: result, input: input)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -805,28 +852,35 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             flushImmediately: true
         )
 
-        // --- Stage 1: global metric baseline (multi-res float16, fresh MLState) ----
-        let globalCrop = Self.aspectFillCrop(
-            x0: 0,
-            y0: 0,
-            x1: input.width,
-            y1: input.height,
+        // --- Stage 1: global metric baseline (upright, padded, display-sRGB, fresh MLState) ----
+        let globalFit = Self.canvasFit(
+            sourceWidth: input.width,
+            sourceHeight: input.height,
             modelWidth: modelWidth,
             modelHeight: modelHeight
         )
-        let globalHalf = Self.modelInputHalf(
+        let globalHalf = Self.depthPro2InputHalf(
             sourceRGB,
             width: input.width,
             height: input.height,
-            crop: globalCrop,
+            regionX0: 0,
+            regionY0: 0,
+            regionWidth: input.width,
+            regionHeight: input.height,
+            fit: globalFit
+        )
+        let globalFocalPx = Self.canvasModelFocalLengthPx(
+            effectiveFocalLength35mm: equivalentFocalMM,
+            sourceWidth: input.width,
+            sourceHeight: input.height,
             modelWidth: modelWidth,
             modelHeight: modelHeight
         )
-        let globalFocalPx = Self.modelFocalLengthPx(
-            equivalentFocalLength35mm: equivalentFocalMM,
-            sourceWidth: input.width,
-            cropWidthPx: globalCrop.width,
-            modelWidth: modelWidth
+        let globalRange = Self.halfRange(globalHalf)
+        AppSessionLogger.shared.log(
+            .depth,
+            "depth:input src=\(input.width)x\(input.height) model=\(modelWidth)x\(modelHeight) active=\(globalFit.activeWidth)x\(globalFit.activeHeight) rotated=false srgb=true range=0..1 min=\(String(format: "%.3f", globalRange.min)) max=\(String(format: "%.3f", globalRange.max)) focal35mm=\(String(format: "%.2f", equivalentFocalMM)) fPx=\(String(format: "%.2f", globalFocalPx))",
+            flushImmediately: true
         )
         runtime.loadState = .inferring(tier: activeTier, function: function, step: "Global baseline")
         publishRuntime()
@@ -845,13 +899,9 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
         let workingWidth = max(Int((Double(input.width) * workingScale).rounded()), 1)
         let workingHeight = max(Int((Double(input.height) * workingScale).rounded()), 1)
-        let globalDepthWorking = Self.resampleDepthMeters(
+        let globalDepthWorking = Self.resampleUnpaddedDepth(
             output: globalOutput,
-            crop: globalCrop,
-            regionX0: 0,
-            regionY0: 0,
-            regionWidth: Double(input.width),
-            regionHeight: Double(input.height),
+            fit: globalFit,
             targetWidth: workingWidth,
             targetHeight: workingHeight
         )
@@ -899,29 +949,28 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
                 step: "Tile \(tileIndex + 1)/\(regions.count)"
             )
             publishRuntime()
-            // Each tile is its own independent prediction: aspect-fill crop, fresh MLState.
-            let crop = Self.aspectFillCrop(
-                x0: region.x0,
-                y0: region.y0,
-                x1: region.x1,
-                y1: region.y1,
+            // Each tile is its own independent prediction: upright aspect-preserving fit, fresh MLState.
+            let regionWidth = max(region.x1 - region.x0, 1)
+            let regionHeight = max(region.y1 - region.y0, 1)
+            let tileFit = Self.canvasFit(
+                sourceWidth: regionWidth,
+                sourceHeight: regionHeight,
                 modelWidth: modelWidth,
                 modelHeight: modelHeight
             )
-            let tileHalf = Self.modelInputHalf(
+            let tileHalf = Self.depthPro2InputHalf(
                 sourceRGB,
                 width: input.width,
                 height: input.height,
-                crop: crop,
-                modelWidth: modelWidth,
-                modelHeight: modelHeight
+                regionX0: region.x0,
+                regionY0: region.y0,
+                regionWidth: regionWidth,
+                regionHeight: regionHeight,
+                fit: tileFit
             )
-            let tileFocalPx = Self.modelFocalLengthPx(
-                equivalentFocalLength35mm: equivalentFocalMM,
-                sourceWidth: input.width,
-                cropWidthPx: crop.width,
-                modelWidth: modelWidth
-            )
+            let fullPixelFocalPx = (equivalentFocalMM / 36.0)
+                * Double(max(max(input.width, 1), max(input.height, 1)))
+            let tileFocalPx = max(fullPixelFocalPx * tileFit.scale, 1.0)
             let tileOutput = try await predictOnWorker(
                 model: loadedModel.model,
                 inputRGBHalf: tileHalf,
@@ -951,13 +1000,9 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let tileHeight = wy1 - wy0
             guard tileWidth > 0, tileHeight > 0 else { continue }
 
-            var tileDepth = Self.resampleDepthMeters(
+            var tileDepth = Self.resampleUnpaddedDepth(
                 output: tileOutput,
-                crop: crop,
-                regionX0: Double(region.x0),
-                regionY0: Double(region.y0),
-                regionWidth: Double(region.x1 - region.x0),
-                regionHeight: Double(region.y1 - region.y0),
+                fit: tileFit,
                 targetWidth: tileWidth,
                 targetHeight: tileHeight
             )
@@ -1052,6 +1097,77 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             function: function,
             loadMs: loadMs,
             inferenceStart: inferenceStart
+        )
+    }
+
+    // MARK: - Hybrid Depth Pro 2 + Apple Vision person/hair matting
+
+    /// Applies Apple Vision person/hair matting + in-mask depth repair to a fresh Depth Pro 2
+    /// map (Darkroom edit & export depth estimation) when the Settings → Edit Depth toggle is on.
+    /// Logs `depth:vision-matte enabled=... persons=... coveragePct=... repairedPct=...
+    /// faceDepthM=... elapsedMs=...` for every attempt.
+    private func applyVisionPersonFusionIfNeeded(
+        result: ModelInferenceResult,
+        input: DepthEstimationInput
+    ) -> MetricDepthMap {
+        let map = result.map
+        guard map.source == .depthPro2Global || map.source == .depthPro2Tiled else {
+            return map
+        }
+        let enabled = VisionPersonDepthFusion.isVisionPersonMattingEnabled()
+        guard enabled else {
+            AppSessionLogger.shared.log(
+                .depth,
+                "depth:vision-matte enabled=false persons=0 coveragePct=0.0 repairedPct=0.0 faceDepthM=none elapsedMs=0",
+                flushImmediately: true
+            )
+            return map
+        }
+        guard input.width > 0, input.height > 0,
+              let rgb = input.rgbLinear,
+              rgb.count >= input.width * input.height * 3 else {
+            AppSessionLogger.shared.log(
+                .depth,
+                level: .warning,
+                "depth:vision-matte enabled=true persons=0 coveragePct=0.0 repairedPct=0.0 faceDepthM=none elapsedMs=0 reason=no-rgb",
+                flushImmediately: true
+            )
+            return map
+        }
+        let depthMeters: [Double] = map.inverseDepth.map { value in
+            guard value.isFinite, value > 1e-6 else { return 0 }
+            return 1.0 / Double(value)
+        }
+        let summary = VisionPersonDepthFusion.enhance(
+            depthMeters: depthMeters,
+            width: map.width,
+            height: map.height,
+            rgbLinear: rgb,
+            rgbWidth: input.width,
+            rgbHeight: input.height
+        )
+        let coveragePct = String(format: "%.1f", summary.coverage * 100.0)
+        let repairedPct = String(format: "%.1f", summary.repairedFraction * 100.0)
+        let faceText = summary.faceDepthMeters.map { String(format: "%.2f", $0) } ?? "none"
+        AppSessionLogger.shared.log(
+            .depth,
+            "depth:vision-matte enabled=true persons=\(summary.personCount) coveragePct=\(coveragePct) repairedPct=\(repairedPct) faceDepthM=\(faceText) elapsedMs=\(Int(summary.elapsedMilliseconds.rounded()))",
+            flushImmediately: true
+        )
+        guard let fusedDepth = summary.depthMeters else { return map }
+        var inverse = [Float](repeating: 0, count: map.width * map.height)
+        for index in 0..<min(fusedDepth.count, inverse.count) {
+            let depth = fusedDepth[index]
+            guard depth.isFinite, depth > 0 else { continue }
+            inverse[index] = Float(min(max(1.0 / depth, 1e-4), 20.0))
+        }
+        return MetricDepthMap(
+            width: map.width,
+            height: map.height,
+            inverseDepth: inverse,
+            focalLengthPx: map.focalLengthPx,
+            source: map.source,
+            personMatte: summary.matte
         )
     }
 
@@ -1211,7 +1327,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         )
     }
 
-    private static func milliseconds(
+    nonisolated static func milliseconds(
         from start: ContinuousClock.Instant,
         to end: ContinuousClock.Instant
     ) -> Double {
@@ -1536,9 +1652,15 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         let provider = try MLDictionaryFeatureProvider(
             dictionary: [inputName: MLFeatureValue(multiArray: array)]
         )
+        // Fresh `MLState` for every FOV prediction (zero temporal state bleed between photos).
+        let state: MLState? = model.makeState()
         let prediction: MLFeatureProvider
         do {
-            prediction = try model.prediction(from: provider)
+            if let state {
+                prediction = try model.prediction(from: provider, using: state)
+            } else {
+                prediction = try model.prediction(from: provider)
+            }
         } catch {
             throw DepthEstimationError.inferenceFailed(error.localizedDescription)
         }
@@ -1563,10 +1685,114 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         return (horizontal, vertical)
     }
 
-    // MARK: - Model input preparation (Apple aspect-fill + float16 NCHW)
+    // MARK: - Model input preparation (upright padded display-sRGB + float16 NCHW)
+
+    /// Neutral mid-grey fill (`0.5` in sRGB `[0, 1]`) for inactive padded canvas sidebars.
+    static let depthInputPaddingSRGB: Float = 0.5
+
+    /// Packs a source region upright into the model's `W×H` canvas:
+    /// * keeps the source orientation (never rotates a portrait 90° sideways);
+    /// * fits the region inside the canvas isotropically (no anisotropic stretch);
+    /// * pads inactive sidebars with neutral mid-grey `0.5` in sRGB `[0, 1]` (a portrait crop
+    ///   fills only ~37 % of the 16:9 canvas; edge-column smearing bled skin/wall into 63 % of
+    ///   the frame and biased the global depth prior);
+    /// * converts scene-linear RGB to **display-referred sRGB in `[0, 1]`** via the exact sRGB
+    ///   OETF — Apple's `depthpro2-*_w4.mlpackage` `frame` input expects float16 RGB in
+    ///   `[0, 1]`, never `[-1, 1]`.
+    nonisolated static func depthPro2InputHalf(
+        _ sourceRGB: [Float],
+        width: Int,
+        height: Int,
+        regionX0: Int,
+        regionY0: Int,
+        regionWidth: Int,
+        regionHeight: Int,
+        fit: DepthModelCanvasFit
+    ) -> [Float16] {
+        let modelWidth = max(fit.modelWidth, 1)
+        let modelHeight = max(fit.modelHeight, 1)
+        let area = max(modelWidth * modelHeight * 3, 0)
+        let padding = Float16(depthInputPaddingSRGB)
+        guard width > 0, height > 0, regionWidth > 0, regionHeight > 0,
+              regionX0 >= 0, regionY0 >= 0,
+              regionX0 + regionWidth <= width, regionY0 + regionHeight <= height,
+              sourceRGB.count >= width * height * 3,
+              fit.scale.isFinite, fit.scale > 0 else {
+            return [Float16](repeating: padding, count: area)
+        }
+        // Display-referred sRGB in [0, 1] prepared once for the whole source.
+        var display = [Float](repeating: 0, count: width * height * 3)
+        let sourceCount = width * height * 3
+        for index in 0..<min(sourceCount, sourceRGB.count) {
+            let srgb = srgbEncodeLinear(sourceRGB[index])
+            display[index] = min(max(srgb, 0), 1)
+        }
+        let scale = fit.scale
+        let activeOriginX = (Double(modelWidth) - Double(regionWidth) * scale) * 0.5
+        let activeOriginY = (Double(modelHeight) - Double(regionHeight) * scale) * 0.5
+        let regionMaxX = regionX0 + regionWidth - 1
+        let regionMaxY = regionY0 + regionHeight - 1
+        let activeSpanX = Double(regionWidth)
+        let activeSpanY = Double(regionHeight)
+        var output = [Float16](repeating: padding, count: area)
+        for y in 0..<modelHeight {
+            let canvasY = Double(y) + 0.5
+            let uY = (canvasY - activeOriginY) / scale
+            if uY < 0 || uY > activeSpanY {
+                continue
+            }
+            let rawY = Double(regionY0) + uY - 0.5
+            let sourceY = min(max(rawY, Double(regionY0)), Double(regionMaxY))
+            let y0 = min(max(Int(floor(sourceY)), regionY0), regionMaxY)
+            let y1 = min(y0 + 1, regionMaxY)
+            let fy = Float(sourceY - Double(y0))
+            for x in 0..<modelWidth {
+                let canvasX = Double(x) + 0.5
+                let uX = (canvasX - activeOriginX) / scale
+                if uX < 0 || uX > activeSpanX {
+                    continue
+                }
+                let rawX = Double(regionX0) + uX - 0.5
+                let sourceX = min(max(rawX, Double(regionX0)), Double(regionMaxX))
+                let x0 = min(max(Int(floor(sourceX)), regionX0), regionMaxX)
+                let x1 = min(x0 + 1, regionMaxX)
+                let fx = Float(sourceX - Double(x0))
+                let i00 = (y0 * width + x0) * 3
+                let i10 = (y0 * width + x1) * 3
+                let i01 = (y1 * width + x0) * 3
+                let i11 = (y1 * width + x1) * 3
+                let outIndex = (y * modelWidth + x) * 3
+                let w00 = (1 - fx) * (1 - fy)
+                let w10 = fx * (1 - fy)
+                let w01 = (1 - fx) * fy
+                let w11 = fx * fy
+                for channel in 0..<3 {
+                    let value = display[i00 + channel] * w00
+                        + display[i10 + channel] * w10
+                        + display[i01 + channel] * w01
+                        + display[i11 + channel] * w11
+                    output[outIndex + channel] = Float16(min(max(value, 0), 1))
+                }
+            }
+        }
+        return output
+    }
+
+    /// Min/max of a float16 RGB tensor (used for the `depth:input` range telemetry).
+    nonisolated static func halfRange(_ values: [Float16]) -> (min: Float, max: Float) {
+        var minimum: Float = 1.0
+        var maximum: Float = 0.0
+        for value in values {
+            let sample = Float(value)
+            if sample < minimum { minimum = sample }
+            if sample > maximum { maximum = sample }
+        }
+        return values.isEmpty ? (0, 0) : (minimum, maximum)
+    }
 
     /// Crops the aspect-fill region out of `sourceRGB` and resamples it to the model's H×W frame,
-    /// returning row-major RGB float16 values in `[0, 1]`.
+    /// returning row-major RGB float16 values in `[0, 1]`. Retained for the shared FOV head and
+    /// legacy geometry helpers; the depth path uses `depthPro2InputHalf`.
     static func modelInputHalf(
         _ sourceRGB: [Float],
         width: Int,
@@ -1738,7 +1964,10 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let inv = 1.0 / value
             inverse[index] = Float(min(max(inv, 1e-4), 20.0))
         }
-        let focalLengthPx = max((equivalentFocalMM / 36.0) * Double(max(width, 1)), 1.0)
+        let focalLengthPx = max(
+            (equivalentFocalMM / 36.0) * Double(max(max(width, 1), max(height, 1))),
+            1.0
+        )
         return MetricDepthMap(
             width: width,
             height: height,
@@ -1778,7 +2007,9 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
             let targetHeight = imageConstraint.pixelsHigh > 0
                 ? imageConstraint.pixelsHigh
                 : inputHeight
-            let rgbFloat = inputRGBHalf.map { Float($0) }
+            // Image-typed models consume display-referred sRGB pixels in [0, 1]; the tensor is
+            // already packed in that exact range by `depthPro2InputHalf`.
+            let rgbFloat = inputRGBHalf.map { min(max(Float($0), 0.0), 1.0) }
             let resized = (targetWidth == inputWidth && targetHeight == inputHeight)
                 ? rgbFloat
                 : Self.resizeRGB(
@@ -1862,7 +2093,8 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         inputWidth: Int,
         inputHeight: Int
     ) throws {
-        // Fast path for Apple Depth Pro 2 `frame`: rank-4 NCHW (1, 3, H, W), RGB in [0, 1].
+        // Fast path for Apple Depth Pro 2 `frame`: rank-4 NCHW (1, 3, H, W), display-referred sRGB
+        // packed in [0, 1] by `depthPro2InputHalf` (model contract: float16 RGB in [0, 1]).
         if shape.count == 4, shape[1] == 3, shape[2] > 0, shape[3] > 0,
            array.dataType == .float16 || array.dataType == .float32 {
             let targetHeight = shape[2]

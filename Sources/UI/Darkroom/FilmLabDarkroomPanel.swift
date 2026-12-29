@@ -64,6 +64,8 @@ struct FilmLabDarkroomPanel: View {
                             Color.clear
                                 .frame(width: sideInset, height: 1)
                                 .id("film-lab-strip-leading")
+                            noneFilmCard
+                                .id(CameraNoneSelection.id)
                             ForEach(darkroom.filmCatalog) { stock in
                                 stockCard(stock)
                                     .id(stock.id)
@@ -122,9 +124,45 @@ struct FilmLabDarkroomPanel: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
+    /// Explicit `Film: None` in Darkroom — clean neutral output (no LUT/emulsion/grain/halation).
+    private var noneFilmCard: some View {
+        let isSelected = darkroom.isFilmNoneSelected
+        return Button {
+            darkroom.selectFilmStockNone()
+        } label: {
+            VStack(spacing: 1) {
+                Image(systemName: "circle.slash")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(height: 42)
+                Text(CameraNoneSelection.displayName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+            .frame(width: cellWidth, height: cardHeight)
+            .background(
+                isSelected ? Color.white.opacity(0.10) : Color.white.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.12),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Film None, clean neutral output")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
     private func scrollToSelected(_ reader: ScrollViewProxy, animated: Bool) {
-        let activeID = darkroom.selectedFilmStockId
-        guard darkroom.filmCatalog.contains(where: { $0.id == activeID }) else { return }
+        let activeID = darkroom.selectedFilmStockId.isEmpty ? CameraNoneSelection.id : darkroom.selectedFilmStockId
+        guard activeID == CameraNoneSelection.id || darkroom.filmCatalog.contains(where: { $0.id == activeID }) else { return }
         if animated {
             withAnimation(
                 reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.32, bounce: 0.08)

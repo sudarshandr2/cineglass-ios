@@ -16,7 +16,7 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
     /// Raw landscape sensor aspect ratio (4:3 on iPhone) for crop-aware tap-to-focus mapping.
     var sensorLandscapeAspectRatio: Double = 4.0 / 3.0
     let currentFocalLength35mm: Double
-    let onTapToFocusAtPoint: @MainActor (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void
+    let onTapToFocusAtPoint: @MainActor (LiveTapFocusMapping, CGPoint, Float?) -> Void
     let onPinchFocalLength: @MainActor (Double) -> Void
     var onRotationAngleResolved: (@MainActor (CGFloat) -> Void)? = nil
     /// Increments on every successful camera session start / foreground resume so the renderer
@@ -24,6 +24,8 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
     var previewSessionGeneration: Int = 0
     /// Fires once per session start after the first Metal drawable presents.
     var onFirstFramePresented: (@MainActor () -> Void)? = nil
+    /// Live View Depth Experiment Lab coordinator (depth texture + bokeh/heatmap mode).
+    var liveDepth: LiveDepthCoordinator? = nil
 
     /// `true` when Metal is available (every iPhone; also the iOS Simulator host GPU).
     static var isSupported: Bool {
@@ -110,6 +112,8 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             self.parent = parent
             self.view = view
             renderer?.update(configuration: parent.configuration)
+            renderer?.updateLiveFocusDistance(parent.configuration.liveDepthFocusDistanceMeters)
+            parent.liveDepth?.updateOpticalContext(focalLength35mm: Double(parent.configuration.liveDepthFocalLengthMm))
             syncPresentedCallback()
             refreshFilmLUT(for: parent.configuration)
             if view.delegate == nil {
@@ -198,6 +202,16 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             MainActor.assumeIsolated {
                 resolveRotationIfNeeded(for: view)
                 guard let renderer = self.renderer else { return }
+                if let liveDepth = self.parent.liveDepth {
+                    let snapshot = liveDepth.renderSnapshot()
+                    renderer.updateLiveDepth(
+                        texture: snapshot.texture,
+                        isEnabled: snapshot.isEnabled && parent.configuration.lensActive,
+                        visualization: snapshot.visualization
+                    )
+                } else {
+                    renderer.updateLiveDepth(texture: nil, isEnabled: false, visualization: .bokeh)
+                }
                 _ = renderer.render(into: view)
             }
         }
@@ -207,14 +221,11 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view as? MTKView, view.bounds.width > 0, view.bounds.height > 0 else { return }
             let location = gesture.location(in: view)
-            let viewNormalized = CGPoint(
-                x: min(max(location.x / view.bounds.width, 0), 1),
-                y: min(max(location.y / view.bounds.height, 0), 1)
-            )
             // The renderer's viewport is the drawable (pixels) and the frame textures are the raw
             // sensor pixel dimensions, so the tap is inverted through the exact same centered
-            // pipeline the fragment shader runs (`LivePreviewUniforms.sensorNormalizedPoint`):
-            // centered aspect-fit -> centered focal/aspect crop -> centered orientation rotation.
+            // pipeline the fragment shader runs (`LivePreviewUniforms.tapFocusMapping`):
+            // centered aspect-fit -> centered focal/aspect crop -> centered orientation rotation,
+            // yielding both the AVFoundation device point and the live depth UV.
             let drawable = view.drawableSize.width > 0 && view.drawableSize.height > 0
                 ? view.drawableSize
                 : CGSize(width: view.bounds.width * view.contentScaleFactor, height: view.bounds.height * view.contentScaleFactor)
@@ -223,15 +234,22 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             let sensorAspect = parent.broker.latestFrameLandscapeAspectRatio ?? parent.resolvedSensorLandscapeAspectRatio
             let sensorWidth = 4000
             let sensorHeight = max(Int((Double(sensorWidth) / max(sensorAspect, 0.05)).rounded()), 1)
-            guard let sensorPoint = LivePreviewUniforms.sensorNormalizedPoint(
-                forViewNormalized: viewNormalized,
+            guard let mapping = LivePreviewUniforms.tapFocusMapping(
+                forViewPoint: location,
+                viewSize: view.bounds.size,
                 configuration: parent.configuration,
                 drawableWidth: max(Int(drawable.width.rounded()), 1),
                 drawableHeight: max(Int(drawable.height.rounded()), 1),
                 sensorWidth: sensorWidth,
                 sensorHeight: sensorHeight
             ) else { return }
-            parent.onTapToFocusAtPoint(sensorPoint, location)
+            // Sample the active live depth texture at the exact mapped preview UV and shift the
+            // live bokeh focus plane immediately before the hardware AF round-trip completes.
+            let liveDepthMeters = parent.liveDepth?.sampleDepthMeters(atNormalizedSensorPoint: mapping.depthNormalizedPoint)
+            if let liveDepthMeters {
+                renderer?.updateLiveFocusDistance(liveDepthMeters)
+            }
+            parent.onTapToFocusAtPoint(mapping, location, liveDepthMeters)
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {

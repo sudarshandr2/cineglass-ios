@@ -18,16 +18,28 @@ struct MetricDepthMap: Sendable, Equatable {
     let height: Int
     /// Row-major inverse metric depth in `1 / meters`.
     let inverseDepth: [Float]
-    /// Focal length in pixels for this map's resolution (`f_eq / 36 * width`).
+    /// Focal length in pixels for this map's resolution (`f_eq / 36 * reference edge`: long edge
+    /// for the upright Depth Pro 2 estimator, width for the legacy native fallback).
     let focalLengthPx: Double
     let source: DepthSource
+    /// Continuous `[0, 1]` Vision person alpha matte at this map's resolution when hybrid
+    /// Depth Pro 2 + Apple Vision person/hair matting ran (`nil` for cached / non-person maps).
+    let personMatte: VisionPersonMatte?
 
-    init(width: Int, height: Int, inverseDepth: [Float], focalLengthPx: Double, source: DepthSource) {
+    init(
+        width: Int,
+        height: Int,
+        inverseDepth: [Float],
+        focalLengthPx: Double,
+        source: DepthSource,
+        personMatte: VisionPersonMatte? = nil
+    ) {
         self.width = width
         self.height = height
         self.inverseDepth = inverseDepth
         self.focalLengthPx = focalLengthPx
         self.source = source
+        self.personMatte = personMatte
     }
 
     var pixelCount: Int { max(width * height, 0) }

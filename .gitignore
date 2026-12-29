@@ -30,5 +30,11 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+# Signing credentials, keys & local secrets (never commit)
 *.p12
 *.mobileprovision
+*.cer
+*.p8
+*.key
+*.pem
+.env*

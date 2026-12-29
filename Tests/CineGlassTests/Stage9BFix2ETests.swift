@@ -106,7 +106,7 @@ struct Stage9BFix2ETests {
         ) == nil)
     }
 
-    @Test("RAW + rendered pairing requires identical dimensions and falls back to standalone primary plus its own RAW asset")
+    @Test("RAW + rendered pairing requires identical dimensions; unpaired RAW stays in the CineGlass vault (no second Photos tile)")
     func pairedSaveStrategyAndFallback() throws {
         let dims = PhotoKitPixelDimensions(width: 4032, height: 3024)
         let cropped = PhotoKitPixelDimensions(width: 4000, height: 6000)
@@ -145,7 +145,8 @@ struct Stage9BFix2ETests {
         ))
 
         // Cropped rendered HEIC + header-only RAW DNG (no provable parity): rendered stays the
-        // standalone primary `.photo`; RAW is queued as its own `.photo` asset, never `.alternatePhoto`.
+        // single primary `.photo`; RAW is never attached as `.alternatePhoto` and never saved as a
+        // second standalone Photos tile (it remains in the CineGlass vault via standaloneSecondary).
         let plan = try #require(PhotoKitSaver.savePlan(
             encodedData: Self.heicMagic,
             rawDNGData: Self.rawDNGHeader,
@@ -161,26 +162,25 @@ struct Stage9BFix2ETests {
         #expect(secondary.uniformTypeIdentifier == UTType.dng.identifier)
         #expect(secondary.originalFilename.hasSuffix(".dng"))
 
-        let fallbackResources = plan.unpairedFallbackResources
-        #expect(fallbackResources.count == 2)
-        #expect(fallbackResources.allSatisfy { $0.kind == .photo })
-        #expect(fallbackResources[0].data == Self.heicMagic)
-        #expect(fallbackResources[1].data == Self.rawDNGHeader)
+        // The saver creates ONE Photos asset per shutter press; an unpaired RAW stays in the
+        // CineGlass vault and is never saved as a second standalone Photos tile.
 
-        // Explicit ProRAW-primary capture keeps the DNG primary; companion HEIC is standalone.
+        // Canonical PhotoKit order: the processed HEIC is ALWAYS the `.photo` primary, even for
+        // ProRAW Max captures (`rawIsPrimary` never promotes the DNG over HEIC).
         let proRAW = try #require(PhotoKitSaver.savePlan(
             encodedData: Self.heicMagic,
             rawDNGData: Self.rawDNGHeader,
             rawIsPrimary: true
         ))
-        #expect(proRAW.primary?.data == Self.rawDNGHeader)
-        #expect(proRAW.primary?.uniformTypeIdentifier == UTType.dng.identifier)
-        #expect(proRAW.primary?.originalFilename.hasSuffix(".dng") == true)
+        #expect(proRAW.primary?.data == Self.heicMagic)
+        #expect(proRAW.primary?.uniformTypeIdentifier == UTType.heic.identifier)
+        #expect(proRAW.primary?.originalFilename.hasSuffix(".heic") == true)
         #expect(proRAW.alternateResources.isEmpty)
-        #expect(proRAW.standaloneSecondary?.data == Self.heicMagic)
+        #expect(proRAW.standaloneSecondary?.data == Self.rawDNGHeader)
 
-        // A genuinely paired plan still converts both resources to standalone `.photo` assets
-        // (rendered/primary first) for the automatic PHPhotosError 3300 fallback.
+        // A genuinely paired plan keeps canonical `.photo` + `.alternatePhoto` order in ONE
+        // PHAssetCreationRequest; the 3300 fallback retries the `.photo` base alone (never a
+        // second standalone RAW tile).
         let primarySpec = PhotoKitResourceSpec(
             kind: .photo,
             data: Self.heicMagic,
@@ -195,11 +195,9 @@ struct Stage9BFix2ETests {
         )
         let paired = PhotoKitSavePlan(primary: primarySpec, alternate: alternateSpec, standaloneSecondary: nil)
         #expect(paired.isPaired)
-        let pairedFallback = paired.unpairedFallbackResources
-        #expect(pairedFallback.count == 2)
-        #expect(pairedFallback.allSatisfy { $0.kind == .photo })
-        #expect(pairedFallback[0].data == Self.heicMagic)
-        #expect(pairedFallback[1].data == Self.rawDNGHeader)
+        #expect(paired.resources.count == 2)
+        #expect(paired.resources[0].kind == .photo)
+        #expect(paired.resources[1].kind == .alternatePhoto)
 
         // PHPhotosError 3300 diagnostic formatting carries domain / code / underlying / userInfo keys.
         let underlying = NSError(

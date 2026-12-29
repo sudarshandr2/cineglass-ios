@@ -5,13 +5,14 @@ import SwiftUI
 ///
 /// 1. Scrollable physical hardware focal-stop strip (`13 · 24 · 28 · 35 · 48 · 100 · 200`)
 ///    with the glowing amber active ring + compact Cinema Glass pill (`Q 28` / `HC 80`).
-/// 2. `RAW` badge · unified `ISO | S | EV | WB` telemetry capsule · `AF`/`MF` bracket button.
+/// 2. Floating `A/M` manual toggle · unified `ISO | S | EV | WB` telemetry capsule · `AF`/`MF`
+///    bracket button.
 /// 3. Last-capture thumbnail · Optics drawer · 72 pt crimson cinema shutter · Grid/Reset ·
 ///    golden Film Reel.
 struct PortraitBottomDeck: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
-    let onOpenDarkroom: () -> Void
+    let onOpenGallery: () -> Void
     let onOpenFilmStudio: () -> Void
 
     var body: some View {
@@ -22,12 +23,8 @@ struct PortraitBottomDeck: View {
             CinemaGlassPill(appState: appState)
                 .viewfinderPlacement(layout.cinemaGlassPill)
 
-            RAWBadgePill(
-                isRAWEnabled: appState.isRAWEnabled,
-                isRAWAvailable: appState.telemetry.rawAvailable,
-                onTap: { appState.toggleRAW() }
-            )
-            .viewfinderPlacement(layout.rawBadge)
+            AutoManualToggle(appState: appState)
+                .viewfinderPlacement(layout.manualModeButton)
 
             TelemetryCapsule(appState: appState)
                 .viewfinderPlacement(layout.telemetryCapsule)
@@ -44,7 +41,7 @@ struct PortraitBottomDeck: View {
                 pendingCount: appState.captureQueuePendingCount,
                 progress: appState.captureQueueProgress,
                 diameter: layout.thumbnailButton.width,
-                action: onOpenDarkroom
+                action: onOpenGallery
             )
             .viewfinderPlacement(layout.thumbnailButton)
 

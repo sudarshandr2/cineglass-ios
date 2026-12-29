@@ -16,6 +16,9 @@ final class ModelInstallerModel {
 
     /// Latest lifecycle state published by the downloader actor.
     private(set) var assetState: ModelAssetState = .notInstalled
+    /// Tier whose package download/compile is currently in flight (`nil` when idle or during
+    /// non-tier work such as the compact live model or FOV head install).
+    private(set) var downloadingTier: DepthPro2ModelTier?
     /// Editable URL of the `.zip` archive (GitHub Release asset or custom mirror).
     var downloadURLString: String = ModelInstallerSettings.default.downloadURLString
     /// Editable optional SHA-256 digest (empty = skip verification).
@@ -30,6 +33,15 @@ final class ModelInstallerModel {
     private(set) var installedTiers: [DepthPro2ModelTier] = []
     /// `true` when the single shared `depthpro2-fov_512x896` head is compiled on disk.
     private(set) var isFOVModelInstalled = false
+    /// `true` when the dedicated compact `depthpro2-s-compact_w4.mlmodelc` slot is installed.
+    private(set) var isCompactLiveModelInstalled = false
+    /// Editable HTTPS URL for the Compact Live Model (persisted in UserDefaults).
+    var compactModelURLString: String = LiveDepthExperimentSettings.loadCompactModelURL()
+    private(set) var isInstallingCompact = false
+    private(set) var compactDownloadProgress: Double?
+    private(set) var liveDepthBlockedMode: LiveDepthApproach?
+    private(set) var liveDepthBlockedReason: LiveDepthBlockReason?
+    private(set) var pendingLiveDepthActivation: LiveDepthApproach?
     /// Resolution function the estimator runs for Interactive Preview (`.standard`).
     private(set) var activeResolutionLabel: String = DepthPro2ResolutionFunction.res640x360.label
     /// Resolution function the estimator runs for Full Export (`.ultraExport`).
@@ -45,8 +57,6 @@ final class ModelInstallerModel {
     private(set) var lastError: String?
     private(set) var infoMessage: String?
     private(set) var hasStarted = false
-    /// `true` when the values in the fields differ from what is persisted / last loaded.
-    private(set) var hasUnsavedFieldEdits = false
 
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var runtimeTask: Task<Void, Never>?
@@ -66,15 +76,51 @@ final class ModelInstallerModel {
         let recommended = DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
         self.recommendedTier = recommended
         self.selectedTier = recommended
-        self.activeResolutionLabel = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+        self.activeResolutionLabel = Self.resolvedResolutionLabel(
             tier: recommended,
-            qualityMode: .standard
-        ).label
-        self.exportResolutionLabel = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+            qualityMode: .standard,
+            preference: .auto,
+            physicalMemoryBytes: physicalMemoryBytes
+        )
+        self.exportResolutionLabel = Self.resolvedResolutionLabel(
             tier: recommended,
-            qualityMode: .ultraExport
+            qualityMode: .ultraExport,
+            preference: .auto,
+            physicalMemoryBytes: physicalMemoryBytes
+        )
+    }
+
+    /// Bucket the estimator will actually resolve on this device right now — including the live
+    /// available-memory step-down (not just the static physical-RAM budget).
+    private static func resolvedFunction(
+        tier: DepthPro2ModelTier,
+        qualityMode: DepthPro2QualityMode,
+        preference: DepthPro2ResolutionPreference,
+        physicalMemoryBytes: UInt64
+    ) -> DepthPro2ResolutionFunction {
+        let memory = MemoryBudgetMonitor.current()
+        return DepthPro2TierPolicy.resolvedFunction(
+            tier: tier,
+            qualityMode: qualityMode,
+            preference: preference,
+            physicalMemoryBytes: physicalMemoryBytes,
+            availableBytes: memory.availableBytes,
+            memoryTier: memory.tier
+        )
+    }
+
+    /// Label for `resolvedFunction(...)`.
+    private static func resolvedResolutionLabel(
+        tier: DepthPro2ModelTier,
+        qualityMode: DepthPro2QualityMode,
+        preference: DepthPro2ResolutionPreference,
+        physicalMemoryBytes: UInt64
+    ) -> String {
+        resolvedFunction(
+            tier: tier,
+            qualityMode: qualityMode,
+            preference: preference,
+            physicalMemoryBytes: physicalMemoryBytes
         ).label
     }
 
@@ -96,66 +142,52 @@ final class ModelInstallerModel {
         return installedTiers.first
     }
 
-    /// `Depth Pro 2 B Ready`, `Downloading 42%`, `Verifying SHA-256`, `Compiling CoreML`, …
+    /// Friendly tier name used by the Settings checklist and engine status copy.
+    private func friendlyTierName(_ tier: DepthPro2ModelTier) -> String {
+        switch tier {
+        case .s: "Light"
+        case .b: "Pro"
+        case .l: "Ultra"
+        case .h: "Max"
+        }
+    }
+
+    /// `Pro ready`, `Downloading 42%`, `Verifying model`, `Preparing model`, …
     var statusTitle: String {
         switch assetState {
         case .notInstalled:
             if let fallback = fallbackInstalledTier {
-                return "\(selectedTier.shortName) Not Installed · Using Installed \(fallback.shortName)"
+                return "\(friendlyTierName(selectedTier)) not installed · \(friendlyTierName(fallback)) active"
             }
-            return "Not Installed · Using AVDepthData Fallback"
+            return "Depth engine not installed"
         case .downloading(let progress):
             return "Downloading \(Self.percentText(progress))"
         case .verifying:
-            return "Verifying SHA-256"
+            return "Verifying model"
         case .compiling:
-            return "Compiling CoreML"
+            return "Preparing model"
         case .ready:
-            return "Depth Pro 2 \(selectedTier.shortName) Ready"
+            return "\(friendlyTierName(selectedTier)) depth engine ready"
         case .failed:
-            return "Install Failed"
-        }
-    }
-
-    var statusDetail: String {
-        switch assetState {
-        case .notInstalled:
-            if let fallback = fallbackInstalledTier {
-                return "\(selectedTier.packageDirectoryName) (\(selectedTier.packageSizeLabel)) is not installed yet. Depth inference automatically falls back to the installed \(fallback.packageDirectoryName) (\(fallback.packageSizeLabel)); download \(selectedTier.shortName) to switch."
-            }
-            return "Depth Pro 2 (\(selectedTier.packageDirectoryName), \(selectedTier.packageSizeLabel)) is optional. Without it CineGlass stays fully usable offline with native AVDepthData or a smooth metric-plane fallback."
-        case .downloading:
-            return "Fetching \(selectedTier.packageDirectoryName) from apple/DepthPro2-coreml on Hugging Face"
-        case .verifying:
-            return "Hashing the downloaded files"
-        case .compiling:
-            return "MLModel.compileModel · \(activeResolutionLabel) · CPU+GPU"
-        case .ready:
-            return "\(selectedTier.modelID) · \(activeResolutionLabel) preview / \(exportResolutionLabel) export · CPU+GPU · fresh MLState per pass"
-        case .failed(let message):
-            return message
+            return "Install failed"
         }
     }
 
     /// Active tier + preview resolution + backend (`S · 640×360 · GPU`) shown on the runtime card.
     var runtimePlanSummary: String {
-        let memoryTier = MemoryBudgetMonitor.current().tier
-        let plannedFunction = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+        let memory = MemoryBudgetMonitor.current()
+        let plannedFunction = DepthPro2TierPolicy.resolvedFunction(
             tier: selectedTier,
             qualityMode: .standard,
-            memoryTier: memoryTier,
-            preference: selectedResolutionPreference
+            preference: selectedResolutionPreference,
+            physicalMemoryBytes: physicalMemoryBytes,
+            availableBytes: memory.availableBytes,
+            memoryTier: memory.tier
         )
         return depthRuntime.summary(fallbackTier: selectedTier, fallbackFunction: plannedFunction)
     }
 
-    /// Live badge title (`Loaded in RAM` / `Unloaded` / `Loading…` / `Inferring…` / `Failed`).
-    var runtimeBadgeTitle: String {
-        depthRuntime.loadState.badgeTitle
-    }
-
-    /// Self-test summary line shown in amber after a successful run.
+    /// Self-test summary line shown in the Advanced engine card after a successful run.
     var selfTestSummary: String? {
         selfTestResult?.summary
     }
@@ -163,21 +195,6 @@ final class ModelInstallerModel {
     /// `true` when an `MLModel` is reported resident and can be unloaded without deleting weights.
     var canUnloadModelFromRAM: Bool {
         depthRuntime.loadState.isResident
-    }
-
-    /// Short label for compact badges in the Darkroom top bar.
-    var compactBadge: String {
-        switch assetState {
-        case .notInstalled:
-            if let fallback = fallbackInstalledTier {
-                return "\(fallback.shortName) ACTIVE"
-            }
-            return "FALLBACK"
-        case .downloading: return "MODEL ↓"
-        case .verifying, .compiling: return "MODEL …"
-        case .ready: return "DEPTH PRO 2"
-        case .failed: return "MODEL !"
-        }
     }
 
     /// Progress bar fraction while downloading (whole pipeline for verifying / compiling).
@@ -192,23 +209,6 @@ final class ModelInstallerModel {
         }
     }
 
-    /// `true` when the currently selected tier's compiled model exists on disk.
-    var isSelectedTierInstalled: Bool {
-        installedTiers.contains(selectedTier)
-    }
-
-    /// Primary button title (`Download B (188 MB)` / `Reinstall …` / progress title).
-    var primaryButtonTitle: String {
-        if isBusy {
-            return statusTitle.uppercased()
-        }
-        let name = "Depth Pro 2 \(selectedTier.shortName)"
-        if isSelectedTierInstalled {
-            return "Reinstall \(name) (\(selectedTier.packageSizeLabel) · Apple CoreML)"
-        }
-        return "Download \(name) (\(selectedTier.packageSizeLabel) · Apple CoreML)"
-    }
-
     // MARK: - Lifecycle
 
     /// Loads persisted installer fields, subscribes to downloader state transitions, restores the
@@ -221,7 +221,6 @@ final class ModelInstallerModel {
                 downloadURLString = settings.downloadURLString
                 sha256Hex = settings.sha256Hex
                 hasLoadedFields = true
-                hasUnsavedFieldEdits = false
             }
             recommendedTier = await downloader.recommendedTier()
             selectedTier = await downloader.currentTier()
@@ -240,15 +239,200 @@ final class ModelInstallerModel {
             runtimeTask = Task { [weak self] in
                 for await snapshot in runtimeStream {
                     guard !Task.isCancelled, let self else { break }
-                    self.depthRuntime = snapshot
+                    self.applyRuntimeSnapshot(snapshot)
                 }
             }
         }
         _ = await downloader.refreshActiveTierState()
         installedTiers = await downloader.installedTiers()
         isFOVModelInstalled = await downloader.isFOVModelInstalled()
+        isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
         refreshResolutionLabel()
-        depthRuntime = await estimator.runtimeSnapshot()
+        applyRuntimeSnapshot(await estimator.runtimeSnapshot())
+    }
+
+    // MARK: - Live View Depth Experiment Lab (strict no-fallback)
+
+    /// `true` when the compact model URL field holds a syntactically valid HTTPS URL.
+    var isCompactModelURLValid: Bool {
+        compactModelURLValidationMessage == nil
+    }
+
+    var compactModelURLValidationMessage: String? {
+        let trimmed = compactModelURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "Enter an https:// .zip URL for the Compact Live Model."
+        }
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            return "URL must be a valid https:// address."
+        }
+        guard url.pathExtension.lowercased() == "zip" else {
+            return "URL must point to a .zip archive."
+        }
+        return nil
+    }
+
+    /// Persists the compact live model URL in UserDefaults.
+    func saveCompactModelURL() {
+        LiveDepthExperimentSettings.saveCompactModelURL(compactModelURLString)
+    }
+
+    /// Requests a Live View Depth approach through the strict no-fallback policy. The coordinator
+    /// never activates a substitute model/source; missing models record a prompt reason here and
+    /// show the exact alert text in Settings.
+    func requestLiveDepthMode(_ approach: LiveDepthApproach) async {
+        installedTiers = await downloader.installedTiers()
+        isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+        isFOVModelInstalled = await downloader.isFOVModelInstalled()
+        let coordinator = LiveDepthCoordinator.shared
+        let decision = coordinator.requestMode(
+            approach,
+            isSInstalled: installedTiers.contains(.s),
+            isCompactInstalled: isCompactLiveModelInstalled,
+            hardwareDeviceAvailable: CameraActor.hardwareDepthDeviceAvailable(),
+            hardwareFormatCompatible: coordinator.hardwareFormatCompatible
+        )
+        switch decision {
+        case .blocked(let blockedApproach, let reason):
+            lastError = nil
+            if reason.isHUDNoticeOnly {
+                liveDepthBlockedMode = nil
+                liveDepthBlockedReason = nil
+                pendingLiveDepthActivation = nil
+            } else {
+                liveDepthBlockedMode = blockedApproach
+                liveDepthBlockedReason = reason
+                pendingLiveDepthActivation = blockedApproach
+            }
+        case .activate, .off:
+            liveDepthBlockedMode = nil
+            liveDepthBlockedReason = nil
+            pendingLiveDepthActivation = nil
+        }
+    }
+
+    /// Dismisses the blocked prompt presentation while preserving the pending activation so the
+    /// alert's Download / Import action can complete and activate the requested approach.
+    func dismissLiveDepthBlockedPromptPresentation() {
+        liveDepthBlockedMode = nil
+        liveDepthBlockedReason = nil
+        LiveDepthCoordinator.shared.dismissBlockedPrompt()
+    }
+
+    /// Cancel on the blocked prompt: dismisses the alert and reverts the pending selection.
+    func cancelLiveDepthBlockedPrompt() {
+        liveDepthBlockedMode = nil
+        liveDepthBlockedReason = nil
+        pendingLiveDepthActivation = nil
+        LiveDepthCoordinator.shared.dismissBlockedPrompt()
+    }
+
+    /// "Download Depth Pro 2 S" on the Approach 1 blocked alert (activates Approach 1 on success).
+    func downloadPendingLiveDepthModel() async {
+        guard let approach = pendingLiveDepthActivation else { return }
+        switch approach {
+        case .depthPro2S:
+            liveDepthBlockedMode = nil
+            liveDepthBlockedReason = nil
+            await downloadStockSForLiveDepth()
+        case .compactDepthPro2S:
+            liveDepthBlockedMode = nil
+            liveDepthBlockedReason = nil
+            await downloadCompactLiveModelFromURL()
+        case .hardwareDepth, .off:
+            cancelLiveDepthBlockedPrompt()
+        }
+    }
+
+    /// Downloads stock `depthpro2-s_w4.mlpackage` into its compiled slot for Approach 1 without
+    /// changing the user's persisted Edit/Export active tier (e.g. B/L/H+ stays selected).
+    private func downloadStockSForLiveDepth() async {
+        guard !isBusy else { return }
+        lastError = nil
+        infoMessage = nil
+        downloadingTier = .s
+        defer { downloadingTier = nil }
+        let previousTier = await downloader.currentTier()
+        do {
+            _ = try await downloader.installFromHuggingFace(tier: .s)
+            if previousTier != .s {
+                _ = await downloader.selectTier(previousTier)
+            }
+            installedTiers = await downloader.installedTiers()
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+            infoMessage = "Installed the Light depth engine for AI Depth. The active Depth Engine stays \(friendlyTierName(previousTier))."
+            if installedTiers.contains(.s), pendingLiveDepthActivation == .depthPro2S {
+                pendingLiveDepthActivation = nil
+                await requestLiveDepthMode(.depthPro2S)
+            }
+        } catch {
+            let message = Self.friendlyErrorMessage(error)
+            lastError = message
+            installedTiers = await downloader.installedTiers()
+        }
+    }
+
+    /// Downloads the compact live model from the persisted HTTPS URL into its dedicated slot.
+    func downloadCompactLiveModelFromURL() async {
+        guard !isBusy else { return }
+        lastError = nil
+        infoMessage = nil
+        let trimmed = compactModelURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        LiveDepthExperimentSettings.saveCompactModelURL(trimmed)
+        if let validation = compactModelURLValidationMessage {
+            lastError = validation
+            return
+        }
+        isInstallingCompact = true
+        compactDownloadProgress = 0
+        defer {
+            isInstallingCompact = false
+            compactDownloadProgress = nil
+        }
+        do {
+            _ = try await downloader.installCompactLiveModel(downloadURLString: trimmed)
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+            installedTiers = await downloader.installedTiers()
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            infoMessage = "Installed the Compact Live Model for AI Fast."
+            if pendingLiveDepthActivation == .compactDepthPro2S {
+                pendingLiveDepthActivation = nil
+                await requestLiveDepthMode(.compactDepthPro2S)
+            }
+        } catch {
+            let message = Self.friendlyErrorMessage(error)
+            lastError = message
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+        }
+    }
+
+    /// Imports a local `.zip` / `.mlpackage` / `.mlmodelc` from Files into the compact live slot,
+    /// then activates Approach 2 when the import came from the blocked Approach 2 prompt.
+    func importCompactLiveModel(_ url: URL) async {
+        guard !isBusy else { return }
+        lastError = nil
+        infoMessage = nil
+        isInstallingCompact = true
+        compactDownloadProgress = nil
+        defer { isInstallingCompact = false }
+        do {
+            _ = try await downloader.installCompactLiveModelFromLocalFile(url)
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+            installedTiers = await downloader.installedTiers()
+            isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            infoMessage = "Imported the Compact Live Model for AI Fast."
+            if pendingLiveDepthActivation == .compactDepthPro2S {
+                pendingLiveDepthActivation = nil
+                await requestLiveDepthMode(.compactDepthPro2S)
+            }
+        } catch {
+            let message = Self.friendlyErrorMessage(error)
+            lastError = message
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+        }
     }
 
     // MARK: - Tier & resolution selection
@@ -289,20 +473,20 @@ final class ModelInstallerModel {
         do {
             let result = try await estimator.runSelfTest()
             selfTestResult = result
-            depthRuntime = await estimator.runtimeSnapshot()
+            applyRuntimeSnapshot(await estimator.runtimeSnapshot())
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = Self.friendlyErrorMessage(error)
             selfTestErrorMessage = message
-            depthRuntime = await estimator.runtimeSnapshot()
+            applyRuntimeSnapshot(await estimator.runtimeSnapshot())
         }
     }
 
     /// Drops the resident `MLModel` from RAM without deleting downloaded weights from disk.
     func unloadModelFromRAM() async {
         await estimator.unloadModel()
-        depthRuntime = await estimator.runtimeSnapshot()
+        applyRuntimeSnapshot(await estimator.runtimeSnapshot())
         selfTestResult = nil
-        infoMessage = "Depth Pro 2 unloaded from RAM. Weights stay on disk and reload lazily next time."
+        infoMessage = "Model unloaded from memory. It reloads automatically when needed."
     }
 
     // MARK: - Actions
@@ -315,13 +499,20 @@ final class ModelInstallerModel {
         lastError = nil
         infoMessage = nil
         let tier = selectedTier
+        downloadingTier = tier
+        defer { downloadingTier = nil }
         do {
             _ = try await downloader.installFromHuggingFace(tier: tier)
-            infoMessage = "Installed \(tier.packageDirectoryName) from Hugging Face. It powers the next depth pass at \(activeResolutionLabel)."
+            infoMessage = "Installed the \(friendlyTierName(tier)) depth engine."
             installedTiers = await downloader.installedTiers()
             isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+            if pendingLiveDepthActivation == .depthPro2S, installedTiers.contains(.s) {
+                pendingLiveDepthActivation = nil
+                await requestLiveDepthMode(.depthPro2S)
+            }
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = Self.friendlyErrorMessage(error)
             lastError = message
             if !isBusy {
                 assetState = .failed(message)
@@ -338,26 +529,14 @@ final class ModelInstallerModel {
         do {
             _ = try await downloader.installFOVFromHuggingFace()
             isFOVModelInstalled = await downloader.isFOVModelInstalled()
-            infoMessage = "Installed shared \(DepthPro2FOVModel.shared.packageDirectoryName). Reused across S / B / L / H+."
+            infoMessage = "Installed Perspective Calibration."
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = Self.friendlyErrorMessage(error)
             lastError = message
             if !isBusy {
                 assetState = .failed(message)
             }
         }
-    }
-
-    /// Title for the shared FOV head CTA.
-    var fovDownloadButtonTitle: String {
-        if isBusy {
-            return statusTitle.uppercased()
-        }
-        let fov = DepthPro2FOVModel.shared
-        if isFOVModelInstalled {
-            return "REINSTALL SHARED FOV HEAD (\(fov.packageSizeLabel))"
-        }
-        return "DOWNLOAD SHARED FOV HEAD (\(fov.packageSizeLabel))"
     }
 
     /// Validates the edited fields, saves them, and runs the URL download → optional SHA-256
@@ -367,6 +546,8 @@ final class ModelInstallerModel {
         lastError = nil
         infoMessage = nil
         let tier = selectedTier
+        downloadingTier = tier
+        defer { downloadingTier = nil }
         let settings = ModelInstallerSettings(downloadURLString: downloadURLString, sha256Hex: sha256Hex)
         do {
             _ = try ModelManifest.depthPro2(
@@ -375,12 +556,11 @@ final class ModelInstallerModel {
                 tier: tier
             )
             await downloader.saveInstallerSettings(settings)
-            hasUnsavedFieldEdits = false
             _ = try await downloader.installFromSettings(settings, tier: tier)
-            infoMessage = "Installed \(tier.packageDirectoryName). It powers the next depth pass."
+            infoMessage = "Installed the \(friendlyTierName(tier)) depth engine."
             installedTiers = await downloader.installedTiers()
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = Self.friendlyErrorMessage(error)
             lastError = message
             if !isBusy {
                 assetState = .failed(message)
@@ -399,13 +579,14 @@ final class ModelInstallerModel {
             refreshResolutionLabel()
             installedTiers = await downloader.installedTiers()
             isFOVModelInstalled = await downloader.isFOVModelInstalled()
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
             if url.lastPathComponent.lowercased().contains("depthpro2-fov") {
-                infoMessage = "Imported and compiled the shared \(DepthPro2FOVModel.shared.packageDirectoryName)."
+                infoMessage = "Imported Perspective Calibration."
             } else {
-                infoMessage = "Imported, compiled, and installed \(selectedTier.packageDirectoryName)."
+                infoMessage = "Imported the \(friendlyTierName(selectedTier)) depth engine."
             }
         } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let message = Self.friendlyErrorMessage(error)
             lastError = message
         }
     }
@@ -418,17 +599,27 @@ final class ModelInstallerModel {
         do {
             try await downloader.deleteAllInstalledModels()
             await estimator.unloadModel()
-            depthRuntime = await estimator.runtimeSnapshot()
+            applyRuntimeSnapshot(await estimator.runtimeSnapshot())
             installedTiers = await downloader.installedTiers()
             isFOVModelInstalled = await downloader.isFOVModelInstalled()
-            infoMessage = "Models removed. CineGlass is using the AVDepthData / metric-plane fallback."
+            isCompactLiveModelInstalled = await downloader.isCompactLiveModelInstalled()
+            pendingLiveDepthActivation = nil
+            liveDepthBlockedMode = nil
+            liveDepthBlockedReason = nil
+            let coordinator = LiveDepthCoordinator.shared
+            if coordinator.mode != .off {
+                _ = coordinator.requestMode(
+                    .off,
+                    isSInstalled: false,
+                    isCompactInstalled: false,
+                    hardwareDeviceAvailable: CameraActor.hardwareDepthDeviceAvailable(),
+                    hardwareFormatCompatible: true
+                )
+            }
+            infoMessage = "Downloaded models removed."
         } catch {
-            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            lastError = Self.friendlyErrorMessage(error)
         }
-    }
-
-    func markFieldsEdited() {
-        hasUnsavedFieldEdits = true
     }
 
     func clearMessages() {
@@ -437,48 +628,123 @@ final class ModelInstallerModel {
     }
 
     /// Short label for the resolution function the estimator runs for Interactive Preview on the
-    /// given tier (honours the persisted Depth Resolution picker).
+    /// given tier (honours the persisted Depth Resolution picker and available-memory fit).
     func resolutionLabel(for tier: DepthPro2ModelTier) -> String {
-        let memoryTier = MemoryBudgetMonitor.current().tier
-        return DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+        Self.resolvedResolutionLabel(
             tier: tier,
             qualityMode: .standard,
-            memoryTier: memoryTier,
-            preference: selectedResolutionPreference
-        ).label
+            preference: selectedResolutionPreference,
+            physicalMemoryBytes: physicalMemoryBytes
+        )
     }
 
     // MARK: - Private
 
     private func refreshResolutionLabel() {
-        let memoryTier = MemoryBudgetMonitor.current().tier
-        activeResolutionLabel = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+        activeResolutionLabel = Self.resolvedResolutionLabel(
             tier: selectedTier,
             qualityMode: .standard,
-            memoryTier: memoryTier,
-            preference: selectedResolutionPreference
-        ).label
-        exportResolutionLabel = DepthPro2TierPolicy.preferredFunction(
-            forPhysicalMemoryBytes: physicalMemoryBytes,
+            preference: selectedResolutionPreference,
+            physicalMemoryBytes: physicalMemoryBytes
+        )
+        exportResolutionLabel = Self.resolvedResolutionLabel(
             tier: selectedTier,
             qualityMode: .ultraExport,
-            memoryTier: memoryTier,
-            preference: selectedResolutionPreference
-        ).label
+            preference: selectedResolutionPreference,
+            physicalMemoryBytes: physicalMemoryBytes
+        )
+    }
+
+    /// Applies one runtime snapshot and keeps the Settings header's buckets synced to the
+    /// bucket the estimator actually resolved (including a live available-memory step-down).
+    private func applyRuntimeSnapshot(_ snapshot: DepthEngineRuntimeSnapshot) {
+        depthRuntime = snapshot
+        refreshResolutionLabel()
+        if let function = snapshot.loadState.function,
+           let tier = snapshot.loadState.tier,
+           tier == selectedTier {
+            // Only reflect a true runtime step-down on the PREVIEW/TARGET header. Never let an
+            // export-resolution pass (e.g. 854×480 after a 640×360 preview) promote PREVIEW.
+            let resolvedPreview = Self.resolvedFunction(
+                tier: selectedTier,
+                qualityMode: .standard,
+                preference: selectedResolutionPreference,
+                physicalMemoryBytes: physicalMemoryBytes
+            )
+            if function.resolutionRank < resolvedPreview.resolutionRank {
+                activeResolutionLabel = function.label
+            }
+        }
     }
 
     private func apply(_ state: ModelAssetState) {
-        assetState = state
         switch state {
         case .failed(let message):
-            lastError = message
+            let friendly = Self.friendlyMessage(message)
+            assetState = .failed(friendly)
+            lastError = friendly
+            if isInstallingCompact { compactDownloadProgress = nil }
         case .ready:
+            assetState = state
             lastError = nil
-        case .notInstalled, .downloading, .verifying, .compiling:
-            break
+            if isInstallingCompact { compactDownloadProgress = 1.0 }
+        case .downloading(let progress):
+            assetState = state
+            if isInstallingCompact { compactDownloadProgress = min(max(progress, 0), 1) }
+        case .verifying, .compiling:
+            assetState = state
+            if isInstallingCompact { compactDownloadProgress = 1.0 }
+        case .notInstalled:
+            assetState = state
         }
+    }
+
+    /// Keeps user-facing Settings banners free of developer jargon while preserving the real
+    /// failure reason (only copy is rewritten; download/install behavior is unchanged).
+    private static func friendlyErrorMessage(_ error: Error) -> String {
+        let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        return friendlyMessage(raw)
+    }
+
+    private static func friendlyMessage(_ raw: String) -> String {
+        var text = raw
+        let replacements: [(String, String)] = [
+            ("Invalid model manifest: Choose a Depth Pro 2 .zip archive or .mlpackage bundle.",
+             "Choose a supported model .zip archive or model file."),
+            ("The .mlpackage bundle is missing its Manifest.json.",
+             "This model file is incomplete."),
+            ("The .mlmodelc bundle is not a compiled CoreML model.",
+             "This model file isn't compatible."),
+            ("CoreML compilation failed:", "Couldn't prepare the model:"),
+            ("Invalid model manifest:", "Couldn't use this file:"),
+            ("Model download failed:", "Download failed:"),
+            ("Hugging Face tree request failed:", "Model catalog request failed:"),
+            ("Unreadable Hugging Face tree response.", "Couldn't read the model catalog."),
+            ("The Hugging Face tree listed no package files.", "The model catalog returned no files."),
+            ("Hugging Face tree", "model catalog"),
+            ("apple/DepthPro2-coreml", "the model catalog"),
+            ("Hugging Face", "the model catalog"),
+            ("CPU+GPU", "GPU"),
+            ("MLState", "model state"),
+            ("res_640x360", "640×360"),
+            ("AVCaptureDepthDataOutput", "hardware depth"),
+            ("Jetsam/OOM", "memory pressure"),
+            ("Application Support/Models/DepthPro2", "on-device storage"),
+            ("Optical23", "optical pipeline"),
+            ("Approach 1", "AI Depth"),
+            ("Approach 2", "AI Fast"),
+            ("Approach 3", "LiDAR"),
+            ("Strict no-fallback", "Strict activation"),
+            ("strict no-fallback", "strict activation"),
+            (".mlpackage", " model file"),
+            (".mlmodelc", " model file"),
+            ("Manifest.json", "model metadata"),
+            ("CoreML", "model")
+        ]
+        for (needle, replacement) in replacements {
+            text = text.replacingOccurrences(of: needle, with: replacement, options: [.caseInsensitive])
+        }
+        return text
     }
 
     private static func percentText(_ progress: Double) -> String {

@@ -124,12 +124,14 @@ struct Stage9BFix1BTests {
         )
         let commandBuffer = try #require(queue.makeCommandBuffer())
         let encoder = try #require(commandBuffer.makeComputeCommandEncoder())
+        let depthDummy = try makeGlowTexture(device: device, width: 1, height: 1)
         encoder.setComputePipelineState(pso)
         encoder.setTexture(yTexture, index: 0)
         encoder.setTexture(cbcrTexture, index: 1)
         encoder.setTexture(glowTexture, index: 2)
         encoder.setTexture(output, index: 3)
         encoder.setTexture(lutTexture, index: 4)
+        encoder.setTexture(depthDummy, index: 5)
         encoder.setBytes(&uniforms, length: MemoryLayout<LivePreviewUniforms>.stride, index: 0)
         let tgWidth = 8
         let tgHeight = 8
@@ -751,14 +753,12 @@ struct Stage9BFix1BTests {
         ))
         #expect(planWithArchive.primaryPhotoData == encoded)
         #expect(planWithArchive.resources.first?.kind == .photo)
-        // Stage 9B-Fix-2E: a cropped rendered HEIC plus full-sensor DNG is NOT paired as
-        // `.alternatePhoto` (mismatched dimensions cause PHPhotosError 3300); the RAW bytes are
-        // queued as their own standalone `.photo` asset instead.
+        // Stage 9B-Fix-2E / 9D-Fix-1: a cropped rendered HEIC plus full-sensor DNG is NOT paired as
+        // `.alternatePhoto` (mismatched dimensions cause PHPhotosError 3300) and is never saved as
+        // a second standalone Photos tile; the RAW bytes remain in the CineGlass vault.
         #expect(planWithArchive.alternateResources.isEmpty)
         #expect(planWithArchive.standaloneSecondary?.data == rawArchive)
         #expect(planWithArchive.standaloneSecondary?.kind == .photo)
-        #expect(planWithArchive.unpairedFallbackResources.count == 2)
-        #expect(planWithArchive.unpairedFallbackResources.allSatisfy { $0.kind == .photo })
         let planNoArchive = try #require(PhotoKitSaver.savePlan(
             encodedData: encoded,
             rawDNGData: nil,
@@ -777,18 +777,19 @@ struct Stage9BFix1BTests {
         #expect(rawPrimaryPlan.resources.first?.kind == .photo)
         #expect(rawPrimaryPlan.alternateResources.isEmpty)
         #expect(rawPrimaryPlan.standaloneSecondary?.data == rawArchive)
-        // Apple ProRAW Max capture explicitly keeps DNG primary; the companion HEIC is saved as
-        // its own standalone `.photo` asset because the unreadable RAW header cannot prove pair parity.
+        // Canonical PhotoKit order: the processed HEIC is always the `.photo` primary, even for
+        // ProRAW Max (`rawIsPrimary` never promotes the DNG over HEIC); the unreadable RAW header
+        // cannot prove pair parity so the DNG is not attached as `.alternatePhoto`.
         let proRAWPlan = try #require(PhotoKitSaver.savePlan(
             encodedData: encoded,
             rawDNGData: rawArchive,
             rawIsPrimary: true
         ))
-        #expect(proRAWPlan.primaryPhotoData == rawArchive)
+        #expect(proRAWPlan.primaryPhotoData == encoded)
         #expect(proRAWPlan.resources.first?.kind == .photo)
         #expect(proRAWPlan.resources.first?.uniformTypeIdentifier != nil)
         #expect(proRAWPlan.alternateResources.isEmpty)
-        #expect(proRAWPlan.standaloneSecondary?.data == encoded)
+        #expect(proRAWPlan.standaloneSecondary?.data == rawArchive)
         #expect(proRAWPlan.standaloneSecondary?.kind == .photo)
 
         // Display P3 conversion preserves dimensions and tags Display P3.

@@ -175,19 +175,45 @@ enum ManualExposureController {
         return (clampedDuration, CMTimeGetSeconds(clampedDuration), clampedISOValue)
     }
 
-    /// Continuous AF / Tap-to-Focus at a normalized device point (keeps continuous AE).
-    static func focusAndExpose(on device: AVCaptureDevice, at devicePoint: CGPoint) throws {
+    /// Tap-to-Focus + Tap-to-Expose at a normalized device point: one-shot `.autoFocus` and
+    /// `.autoExpose` with safe fallbacks to continuous modes when unsupported, plus subject-area
+    /// change monitoring so focus/exposure re-evaluate when the scene changes.
+    @discardableResult
+    static func focusAndExpose(
+        on device: AVCaptureDevice,
+        at devicePoint: CGPoint
+    ) throws -> (afSupported: Bool, aeSupported: Bool) {
         let point = clampedDevicePoint(devicePoint)
+        var afSupported = false
+        var aeSupported = false
         try withLockedConfiguration(on: device) {
-            if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
-                device.focusPointOfInterest = point
-                device.focusMode = .autoFocus
+            if device.isSubjectAreaChangeMonitoringEnabled == false {
+                device.isSubjectAreaChangeMonitoringEnabled = true
             }
-            if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposurePointOfInterest = point
-                device.exposureMode = .continuousAutoExposure
+            if device.isFocusPointOfInterestSupported {
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                    afSupported = true
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .continuousAutoFocus
+                    afSupported = true
+                }
+            }
+            if device.isExposurePointOfInterestSupported {
+                if device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .autoExpose
+                    aeSupported = true
+                } else if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .continuousAutoExposure
+                    aeSupported = true
+                }
             }
         }
+        return (afSupported, aeSupported)
     }
 
     /// Manual focus: locks the lens at a normalized `0...1` lens position.
@@ -209,6 +235,31 @@ enum ManualExposureController {
             if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
+        }
+    }
+
+    /// Locks white balance to the supplied device gains (used to enter Manual mode from the live
+    /// AWB state without a visible color jump), clamped to `[1.0, maxWhiteBalanceGain]`.
+    static func lockWhiteBalanceGains(
+        on device: AVCaptureDevice,
+        gains: AVCaptureDevice.WhiteBalanceGains
+    ) throws {
+        guard device.isWhiteBalanceModeSupported(.locked) else {
+            throw CameraError.unsupportedManualControl("white balance")
+        }
+        let clamped = clampedWhiteBalanceGains(
+            red: gains.redGain,
+            green: gains.greenGain,
+            blue: gains.blueGain,
+            maxGain: device.maxWhiteBalanceGain
+        )
+        let safeGains = AVCaptureDevice.WhiteBalanceGains(
+            redGain: clamped.red,
+            greenGain: clamped.green,
+            blueGain: clamped.blue
+        )
+        try withLockedConfiguration(on: device) {
+            device.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
         }
     }
 

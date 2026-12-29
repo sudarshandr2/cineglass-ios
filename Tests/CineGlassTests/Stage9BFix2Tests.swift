@@ -7,7 +7,7 @@ import UIKit
 /// Stage 9B-Fix-2 verification suite:
 /// 1. Real-Metal RGB-guided depth upsampling tightens a coarse depth edge onto a sharp RGB
 ///    boundary (transition ≤ 2 px) without shifting flat-region metric depth (< 0.01 m).
-/// 2. `MemoryBudgetMonitor` 6000 px (24 MP) export cap on ≥ 10 GB devices + 48MP crop math & strict 12MP defaults
+/// 2. `MemoryBudgetMonitor` 8192 px (48 MP-class) export cap on ≥ 10 GB devices + 48MP crop math & strict 12MP defaults
 ///    for Q3 43 → ~4500×3000 from 8064×6048 (instead of ~2250×1500 from a 12 MP readout).
 /// 3. Depth Pro 2 catalog (S/B/L/H+, 5 resolution presets, shared `depthpro2-fov` head).
 /// 4. Darkroom Depth Map View colormap / focus-band math and the guided-upsample hook defaults.
@@ -159,20 +159,22 @@ struct Stage9BFix2Tests {
 
     // MARK: - 2. 24 MP export cap + 48MP crop math + strict 12MP default
 
-    @Test("MemoryBudgetMonitor caps full export at 6000 px on >=10 GB, 3072 px on 8 GB and 2048 px on <=6 GB")
+    @Test("MemoryBudgetMonitor caps full export at 8192 px on >=10 GB, 3072 px on 8 GB and 2048 px on <=6 GB")
     func fullExportCapPolicy() {
-        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 16_000_000_000) == 6000)
-        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 12_000_000_000) == 6000)
-        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 11_400_000_000) == 6000)
-        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 10_000_000_000) == 6000)
+        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 16_000_000_000) == 8192)
+        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 12_000_000_000) == 8192)
+        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 11_400_000_000) == 8192)
+        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 10_000_000_000) == 8192)
         #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 9_999_999_999) == 3072)
         #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 8_000_000_000) == 3072)
         #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 6_000_000_000) == 2048)
         #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 4_000_000_000) == 2048)
         // MasterRenderCoordinator delegates to the canonical MemoryBudgetMonitor policy.
-        #expect(MasterRenderCoordinator.fullExportWorkingLongEdge(totalPhysicalBytes: 11_400_000_000) == 6000)
+        #expect(MasterRenderCoordinator.fullExportWorkingLongEdge(totalPhysicalBytes: 11_400_000_000) == 8192)
         #expect(MasterRenderCoordinator.fullExportWorkingLongEdge(totalPhysicalBytes: 8_000_000_000) == 3072)
-        #expect(MemoryBudgetMonitor.fullExportHighMemoryLongEdge == 6000)
+        #expect(MemoryBudgetMonitor.fullExportHighMemoryLongEdge == 8192)
+        // Full 48MP 4:3 (6048×8064 = long edge 8064) fits uncapped.
+        #expect(MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: 12_000_000_000) >= 8064)
     }
 
     @Test("48MP crop math yields ~4500x3000 for Q3 43 from 8064x6048 and default resolution stays strict 12MP")
@@ -606,11 +608,12 @@ struct Stage9BFix2Tests {
         let available = await estimator.isModelAvailable
         #expect(!available)
 
-        // Memory-fit: 1280×720 on a 6 GB free budget steps B down to 854×480; a tight budget
-        // rejects even 640×360 H+ (caller falls back to native depth); ample memory keeps it.
+        // Memory-fit: calibrated Tier B (~900 MB @854×480, ~2.4 GB @1280×720) fits a 6 GB free
+        // budget without false step-down; a tight budget rejects even 640×360 H+ (caller falls
+        // back to native depth); ample memory keeps S 1280×720.
         #expect(DepthPro2CoreMLEstimator.memoryFittedFunction(
             .res1280x720, tier: .b, availableBytes: 6_000_000_000
-        ) == .res854x480)
+        ) == .res1280x720)
         #expect(DepthPro2CoreMLEstimator.memoryFittedFunction(
             .res640x360, tier: .h, availableBytes: 300_000_000
         ) == nil)

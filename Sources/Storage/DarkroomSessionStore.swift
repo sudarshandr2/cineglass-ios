@@ -112,7 +112,9 @@ actor DarkroomSessionStore {
         physicalCameraBaseFocalMm: Double? = nil,
         cropZoomFactor: Double = 1.0,
         aspectRatio: AspectRatioOption = .native,
-        captureOrientation: CameraInterfaceOrientation = .portrait
+        captureOrientation: CameraInterfaceOrientation = .portrait,
+        captureMode: CaptureProcessingMode? = nil,
+        cameraMode: CameraMode? = nil
     ) throws -> DarkroomSessionRecord {
         let rawData = payload.rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
         let companionData = payload.heifData.flatMap { $0.isEmpty ? nil : $0 }
@@ -174,6 +176,8 @@ actor DarkroomSessionStore {
                 filmStockId: filmStockId,
                 labTimingOverrides: labTimingOverrides,
                 pipelineMode: pipelineMode,
+                captureMode: captureMode,
+                cameraMode: cameraMode,
                 captureMetadata: payload.metadata,
                 sourceFormat: primaryFormat,
                 companionFormat: companionFormat,
@@ -219,7 +223,10 @@ actor DarkroomSessionStore {
         physicalCameraBaseFocalMm: Double? = nil,
         cropZoomFactor: Double = 1.0,
         aspectRatio: AspectRatioOption = .native,
-        captureOrientation: CameraInterfaceOrientation = .portrait
+        captureOrientation: CameraInterfaceOrientation = .portrait,
+        focusPoint: FocusPointRecord? = nil,
+        captureMode: CaptureProcessingMode? = nil,
+        cameraMode: CameraMode? = nil
     ) throws -> DarkroomSessionRecord {
         guard !imageData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -240,11 +247,13 @@ actor DarkroomSessionStore {
                 createdAt: createdAt,
                 lensId: lensId,
                 aperture: aperture,
-                focusPoint: nil,
+                focusPoint: focusPoint,
                 focusDistanceMeters: metadata.focusDistanceMeters,
                 filmStockId: filmStockId,
                 labTimingOverrides: labTimingOverrides,
                 pipelineMode: pipelineMode,
+                captureMode: captureMode,
+                cameraMode: cameraMode,
                 captureMetadata: metadata,
                 sourceFormat: format,
                 companionFormat: nil,
@@ -341,6 +350,22 @@ actor DarkroomSessionStore {
     }
 
     // MARK: - Query / load
+
+    /// Sidecars currently present in the managed vault for `id`: the untouched master negative
+    /// (`raw.dng`) and the cached metric depth map (`depth.bin`). Used by `PHAdjustmentData`
+    /// restore logging (`vault:load … sidecars=raw+depth|raw|depth|none`).
+    func sidecarAvailability(for id: UUID) -> CineGlassAdjustmentPayload.SidecarAvailability {
+        let sessionDirectory = directory(for: id)
+        guard fileManager.fileExists(atPath: sessionDirectory.path) else { return .none }
+        let hasRaw = fileManager.fileExists(atPath: sessionDirectory.appendingPathComponent("raw.dng").path)
+        let hasDepth = fileManager.fileExists(atPath: sessionDirectory.appendingPathComponent(Self.depthFileName).path)
+        switch (hasRaw, hasDepth) {
+        case (true, true): return .rawAndDepth
+        case (true, false): return .raw
+        case (false, true): return .depth
+        case (false, false): return .none
+        }
+    }
 
     /// Recent sessions ordered by most-recently-used first. Applies the LRU disk cap first.
     func listSessions() throws -> [DarkroomSessionSummary] {
@@ -456,6 +481,46 @@ actor DarkroomSessionStore {
         } catch {
             throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
         }
+    }
+
+    /// Lightweight record-only read of a session's persisted Photos asset link (does not load the
+    /// RAW / companion binaries) — Darkroom export re-checks the link cheaply before choosing the
+    /// in-place `PHContentEditingOutput` edit path.
+    func photosAssetIdentifier(for id: UUID) -> String? {
+        let sessionDirectory = directory(for: id)
+        guard let record = try? readRecord(in: sessionDirectory, id: id) else { return nil }
+        return Self.validatedPhotosAssetIdentifier(record.photosAssetIdentifier)
+    }
+
+    /// Persists the linked Photos asset `localIdentifier` on a session (Slice 9D vault) so
+    /// Darkroom exports re-edit that exact Photos asset in place through `PHContentEditingOutput`
+    /// instead of creating a duplicate library entry. Empty / sentinel (`"unknown"`) identifiers
+    /// are rejected so the record can never feed `assetId=unknown` into a Photos save.
+    @discardableResult
+    func setPhotosAssetIdentifier(id: UUID, assetIdentifier: String) throws -> DarkroomSessionRecord {
+        guard let validated = Self.validatedPhotosAssetIdentifier(assetIdentifier) else {
+            throw DarkroomSessionStoreError.storageFailed("Invalid Photos asset identifier.")
+        }
+        let directory = directory(for: id)
+        var record = try loadRecordOrThrow(id: id, in: directory)
+        guard record.photosAssetIdentifier != validated else { return record }
+        record.photosAssetIdentifier = validated
+        record.updatedAt = Date()
+        record.lastAccessedAt = Date()
+        do {
+            try writeRecord(record, in: directory)
+            return record
+        } catch {
+            throw DarkroomSessionStoreError.storageFailed(error.localizedDescription)
+        }
+    }
+
+    /// Trims and rejects empty / sentinel (`"unknown"`) Photos local identifiers.
+    nonisolated static func validatedPhotosAssetIdentifier(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "unknown" else { return nil }
+        return trimmed
     }
 
     /// Legacy Stage 9B sidecar writer (no longer called by app paths; retained for store API

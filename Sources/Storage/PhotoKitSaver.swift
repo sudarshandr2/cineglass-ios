@@ -60,19 +60,20 @@ struct PhotoKitPixelDimensions: Sendable, Equatable {
 
 /// Pure resource plan for one Photos save.
 ///
-/// * `primary` is always a `.photo` resource (the rendered graded image, or the untouched RAW DNG
-///   when the caller explicitly passes `rawIsPrimary: true` such as Apple ProRAW Max capture).
-/// * `alternate` is populated ONLY when the resource pair is strictly PhotoKit-valid (both
-///   containers validated, distinct formats, identical pixel dimensions). Cropped renders paired
-///   with full-sensor DNGs are therefore never sent as `.alternatePhoto`.
-/// * `standaloneSecondary` carries remaining image/RAW bytes that are saved as their own `.photo`
-///   asset so nothing captured is ever lost when pairing is not attempted or rejected.
+/// * `primary` is always the processed `.photo` resource (HEIF / JPEG / PNG), never a DNG when a
+///   processed image exists — Photos rejects a DNG `.photo` + HEIF `.alternatePhoto` pair with
+///   error 3300. A DNG is only `primary` when no processed image bytes exist at all.
+/// * `alternate` is populated when the processed image + DNG pair is strictly PhotoKit-valid
+///   (both containers validated, distinct formats, identical pixel dimensions) and is attached as
+///   `.alternatePhoto` in the SAME `PHAssetCreationRequest` (one unified RAW+HEIF asset).
+/// * `standaloneSecondary` describes the RAW bytes that remain in the CineGlass vault when
+///   PhotoKit pairing is not valid; the saver never creates a second standalone Photos tile.
 struct PhotoKitSavePlan: Sendable, Equatable {
     let primary: PhotoKitResourceSpec?
     let alternate: PhotoKitResourceSpec?
     let standaloneSecondary: PhotoKitResourceSpec?
 
-    /// Resources attached to ONE `PHAssetCreationRequest` (primary + strictly valid alternate).
+    /// Resources attached to ONE `PHAssetCreationRequest` (primary `.photo` + valid `.alternatePhoto`).
     var resources: [PhotoKitResourceSpec] {
         [primary, alternate].compactMap { $0 }
     }
@@ -88,20 +89,6 @@ struct PhotoKitSavePlan: Sendable, Equatable {
     var alternateResources: [PhotoKitResourceSpec] {
         alternate.map { [$0] } ?? []
     }
-
-    /// The RAW DNG / companion resource saved as its own standalone `.photo` asset.
-    var secondaryResource: PhotoKitResourceSpec? {
-        (alternate ?? standaloneSecondary)?.asStandalonePhoto()
-    }
-
-    /// Ordered resources for an unpaired save — each entry is saved as its own `PHAsset` (never
-    /// combined into one request): the rendered primary `.photo` first (never lost), then the RAW
-    /// DNG / companion as its own standalone `.photo` asset.
-    var unpairedFallbackResources: [PhotoKitResourceSpec] {
-        guard let primary else { return [] }
-        let secondary = (alternate ?? standaloneSecondary)?.asStandalonePhoto()
-        return [primary.asStandalonePhoto()] + (secondary.map { [$0] } ?? [])
-    }
 }
 
 /// HEVC-coded HEIF brands that map to `UTType.heic`, generic HEIF brands that map to
@@ -112,38 +99,60 @@ private let photoKitHEICBrands: Set<String> = [
 private let photoKitGenericHEIFBrands: Set<String> = ["mif1", "msf1"]
 private let photoKitAVIFBrands: Set<String> = ["avif", "avis"]
 
+/// Result of inspecting a Photos asset's `PHAdjustmentData` for the CineGlass vault (Slice 9D).
+struct PhotoKitAdjustmentInspection: Sendable, Equatable {
+    let assetIdentifier: String?
+    let decodeResult: CineGlassAdjustmentDecodeResult
+    let sidecars: CineGlassAdjustmentPayload.SidecarAvailability
+}
+
+/// Result of saving or editing a Photos asset: the real Photos `localIdentifier` (never
+/// `"unknown"`) and whether an existing asset was edited in place via `PHContentEditingOutput`.
+struct PhotoKitSaveOutcome: Sendable, Equatable {
+    let assetIdentifier: String
+    let editedExisting: Bool
+    let usedAdjustment: Bool
+}
+
 /// PhotoKit saver + custom cinema EXIF encoder for Film V2 renders.
 ///
 /// Off-MainActor actor: requests add-only Photos authorization, embeds lens/film metadata
 /// (`ExifLensModel`, 35mm focal length, aperture, shutter, ISO, `TIFFSoftware == "CineGlass"`,
 /// structured JSON `ExifUserComment`) and saves the encoded HEIC / JPEG bytes through
 /// `PHAssetCreationRequest` so the embedded EXIF survives intact in Apple Photos.
+///
+/// Slice 9D-Fix-1 canonical two-step PhotoKit edit flow: Step A creates ONE base `PHAsset` per
+/// shutter press (processed HEIF/JPEG as `.photo`, optional DNG as `.alternatePhoto` in the same
+/// `PHAssetCreationRequest`) and persists the real `localIdentifier`; Step B edits that same asset
+/// through `PHContentEditingOutput.renderedContentURL` (JPEG only — HEIC triggers error 3300) with
+/// the compact `CineGlassAdjustmentPayload` as `PHAdjustmentData`, so Apple Photos keeps the
+/// original version ("Revert to Original") and Darkroom re-edits update the SAME asset in place
+/// instead of creating duplicates.
 actor PhotoKitSaver {
     static let shared = PhotoKitSaver()
 
     // MARK: Save
 
-    /// Saves encoded image bytes (HEIC with JPEG fallback) to the Photos library.
-    func save(encodedData: Data) async throws {
+    /// Saves encoded image bytes (HEIC with JPEG fallback) to the Photos library and returns the
+    /// real created `PHAsset` local identifier.
+    @discardableResult
+    func save(encodedData: Data) async throws -> String? {
         try await save(encodedData: encodedData, rawDNGData: nil, rawIsPrimary: false)
     }
 
-    /// Saves a rendered / processed image and, when present, its untouched RAW DNG.
-    ///
-    /// * The rendered `.photo` asset is saved as a valid standalone `PHAsset` by default. RAW
-    ///   bytes are attached as `.alternatePhoto` ONLY when the pair is strictly PhotoKit-valid
-    ///   (validated containers, distinct formats, identical pixel dimensions) — a cropped render
-    ///   paired with a full-sensor DNG is rejected by PhotoKit with `PHPhotosErrorDomain` 3300.
-    /// * If a paired request is still rejected (e.g. error 3300), the rendered `.photo` is saved
-    ///   unpaired first and the RAW DNG / companion is saved as its own `.photo` asset, so a
-    ///   rendered photo is NEVER lost.
-    /// * `rawIsPrimary == true` (Apple ProRAW Max capture): the untouched full-resolution DNG is
-    ///   the primary `.photo` resource and the companion HEIF is only ever an alternate/standalone.
+    /// Saves ONE Photos asset per shutter press from a canonical base resource set:
+    /// * the processed HEIF/JPEG/PNG is always the `.photo` resource (Photos rejects a DNG
+    ///   primary paired with a HEIF `.alternatePhoto` with `PHPhotosErrorDomain` 3300);
+    /// * a valid DNG is attached as `.alternatePhoto` in the SAME `PHAssetCreationRequest` when
+    ///   the pair is strictly PhotoKit-valid (validated containers, distinct formats, identical
+    ///   pixel dimensions), so Photos stores one unified RAW+HEIF asset instead of two tiles;
+    /// * never saves the RAW as a second standalone asset (that split one press into two tiles).
+    /// * `rawIsPrimary` is accepted for source compatibility only: Photos' canonical order always
+    ///   keeps the processed image as `.photo` and the RAW as `.alternatePhoto`.
     /// * Bytes are passed in-memory (`addResource(with:data:options:)`); no temporary file URL is
     ///   ever handed to PhotoKit, so nothing can be moved or deleted prematurely.
-    /// * Only `.addOnly` authorization is requested; no custom album / `PHAssetCollectionChangeRequest`
-    ///   is attempted (album modification requires `.readWrite` and is skipped gracefully).
-    func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws {
+    @discardableResult
+    func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws -> String? {
         guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary),
               let primary = plan.primary,
               !primary.data.isEmpty,
@@ -164,15 +173,8 @@ actor PhotoKitSaver {
         let dims = Self.imagePixelDimensions(for: primary.data)
         let dimsText = dims.map { "\($0.width)x\($0.height)" } ?? "unknown"
         let dngIdentifier = UTType.dng.identifier
-        let rawBytes: Int = {
-            if let secondary = plan.secondaryResource, secondary.uniformTypeIdentifier == dngIdentifier {
-                return secondary.data.count
-            }
-            if primary.uniformTypeIdentifier == dngIdentifier {
-                return primary.data.count
-            }
-            return 0
-        }()
+        let rawBytes = plan.alternate?.data.count
+            ?? ((primary.uniformTypeIdentifier == dngIdentifier) ? primary.data.count : 0)
         AppSessionLogger.shared.log(
             .capture,
             "save:request auth=\(authLabel) photoBytes=\(primary.data.count) uti=\(primaryUTI) dims=\(dimsText) rawBytes=\(rawBytes) paired=\(plan.isPaired) album=false",
@@ -188,56 +190,19 @@ actor PhotoKitSaver {
             throw PhotoKitSaveError.permissionDenied
         }
 
-        let started = ContinuousClock.now
-        if plan.isPaired, let alternate = plan.alternate {
-            do {
-                let assetID = try await Self.performCreation(resources: [primary, alternate])
-                AppSessionLogger.shared.log(
-                    .capture,
-                    "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=none",
-                    flushImmediately: true
-                )
-                return
-            } catch {
-                let nsError = error as NSError
-                AppSessionLogger.shared.log(
-                    .capture,
-                    level: .warning,
-                    "save:paired-failed \(Self.detailedErrorDescription(nsError)) — retrying rendered primary as standalone",
-                    flushImmediately: true
-                )
-            }
-            // Automatic unpaired fallback: rendered/primary `.photo` first, then the RAW DNG /
-            // companion as its own standalone `.photo` asset.
-            do {
-                let assetID = try await Self.performCreation(resources: [primary.asStandalonePhoto()])
-                let secondaryStatus = await Self.saveSecondaryIfPresent(plan.secondaryResource)
-                AppSessionLogger.shared.log(
-                    .capture,
-                    "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=unpaired secondary=\(secondaryStatus)",
-                    flushImmediately: true
-                )
-                return
-            } catch {
-                let nsError = error as NSError
-                AppSessionLogger.shared.log(
-                    .capture,
-                    level: .error,
-                    "save:failed \(Self.detailedErrorDescription(nsError))",
-                    flushImmediately: true
-                )
-                throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
-            }
+        var resources: [PhotoKitResourceSpec] = [primary.asStandalonePhoto()]
+        if let alternate = plan.alternate {
+            resources.append(alternate)
         }
-
+        let started = ContinuousClock.now
         do {
-            let assetID = try await Self.performCreation(resources: [primary])
-            let secondaryStatus = await Self.saveSecondaryIfPresent(plan.secondaryResource)
+            let creation = try await Self.createBaseAsset(resources: resources)
             AppSessionLogger.shared.log(
                 .capture,
-                "save:ok assetId=\(assetID ?? "unknown") elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=none secondary=\(secondaryStatus)",
+                "save:ok assetId=\(creation.identifier) elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=\(creation.usedSingleFallback ? "single" : "none") secondary=none",
                 flushImmediately: true
             )
+            return creation.identifier
         } catch {
             let nsError = error as NSError
             AppSessionLogger.shared.log(
@@ -246,8 +211,545 @@ actor PhotoKitSaver {
                 "save:failed \(Self.detailedErrorDescription(nsError))",
                 flushImmediately: true
             )
+            if let typed = error as? PhotoKitSaveError { throw typed }
             throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
         }
+    }
+
+    // MARK: Slice 9D non-destructive PHAdjustmentData vault
+
+    /// Saves a new capture through Apple's canonical two-step PhotoKit edit flow:
+    ///
+    /// **Step A — one base asset:** a single `PHAssetCreationRequest` stores the processed
+    /// HEIF/JPEG as `.photo` and (when PhotoKit-valid) the untouched DNG as `.alternatePhoto`
+    /// (HEIF first, DNG second — Photos rejects a DNG `.photo` + HEIF `.alternatePhoto` pair with
+    /// `PHPhotosErrorDomain` 3300). The created `placeholderForCreatedAsset.localIdentifier` is
+    /// captured immediately and persisted as the real asset id (never `"unknown"`).
+    ///
+    /// **Step B — non-destructive edit:** the created asset is fetched by that identifier and the
+    /// rendered output is written as **JPEG** to `PHContentEditingOutput.renderedContentURL`
+    /// (PhotoKit rejects HEIC at `renderedContentURL` with error 3300) together with the compact
+    /// `CineGlassAdjustmentPayload` as `PHAdjustmentData`. Photos shows native **Revert to
+    /// Original** and later CineGlass re-edits update this same asset.
+    ///
+    /// `rawIsPrimary` is accepted for source compatibility only; Photos' canonical order always
+    /// places the processed image first and the DNG second. If the edit commit fails after the
+    /// base asset was created, the real asset identifier is still returned (no duplicate asset is
+    /// ever created), so the Darkroom can retry the in-place edit later.
+    @discardableResult
+    func saveWithAdjustment(
+        encodedData: Data?,
+        originalBaseData: Data?,
+        rawDNGData: Data?,
+        rawIsPrimary: Bool,
+        adjustment: CineGlassAdjustmentPayload?
+    ) async throws -> String? {
+        guard let adjustment else {
+            return try await save(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary)
+        }
+        let outcome = try await performAdjustedSave(
+            renderedData: encodedData,
+            originalBaseData: originalBaseData,
+            rawDNGData: rawDNGData,
+            adjustment: adjustment
+        )
+        return outcome.assetIdentifier
+    }
+
+    /// Saves a Darkroom re-edit back to the existing Photos asset it came from through
+    /// `PHContentEditingOutput(contentEditingInput:)` with the rendered output encoded as **JPEG**
+    /// and a fresh `CineGlassAdjustmentPayload` (no duplicate library entry, native Revert to
+    /// Original). Only creates a new adjusted asset when `existingAssetIdentifier` is missing or
+    /// the asset no longer exists in Photos; an in-place edit failure on an existing asset throws
+    /// instead of silently duplicating it.
+    @discardableResult
+    func saveEdit(
+        encodedData: Data,
+        originalBaseData: Data?,
+        rawDNGData: Data? = nil,
+        adjustment: CineGlassAdjustmentPayload,
+        existingAssetIdentifier: String?
+    ) async throws -> PhotoKitSaveOutcome {
+        guard !encodedData.isEmpty else { throw PhotoKitSaveError.encodingFailed }
+        let adjustmentData = try Self.validatedAdjustmentData(adjustment)
+        let sessionLabel = adjustment.sessionID
+        let normalizedExisting: String? = {
+            guard let raw = existingAssetIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty, raw.lowercased() != "unknown" else {
+                return nil
+            }
+            return raw
+        }()
+        if let existingAssetIdentifier = normalizedExisting {
+            let status = await Self.requestReadWriteAuthorization()
+            guard status == .authorized || status == .limited else {
+                AppSessionLogger.shared.log(
+                    .export,
+                    level: .error,
+                    "save:denied auth=\(Self.authorizationLabel(status))",
+                    flushImmediately: true
+                )
+                throw PhotoKitSaveError.permissionDenied
+            }
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [existingAssetIdentifier], options: nil)
+            if fetched.firstObject != nil {
+                let started = ContinuousClock.now
+                do {
+                    let jpegData = try Self.makeEditJPEGData(from: encodedData)
+                    try await Self.performContentEdit(
+                        assetIdentifier: existingAssetIdentifier,
+                        jpegData: jpegData,
+                        adjustmentData: adjustmentData
+                    )
+                    AppSessionLogger.shared.log(
+                        .export,
+                        "save:ok assetId=\(existingAssetIdentifier) elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=none edited=true",
+                        flushImmediately: true
+                    )
+                    AppSessionLogger.shared.log(
+                        .capture,
+                        "vault:save assetId=\(existingAssetIdentifier) sessionId=\(sessionLabel) bytes=\(adjustmentData.count) mode=edited",
+                        flushImmediately: true
+                    )
+                    return PhotoKitSaveOutcome(
+                        assetIdentifier: existingAssetIdentifier,
+                        editedExisting: true,
+                        usedAdjustment: true
+                    )
+                } catch {
+                    let nsError = error as NSError
+                    AppSessionLogger.shared.log(
+                        .export,
+                        level: .error,
+                        "save:edit-failed assetId=\(existingAssetIdentifier) \(Self.detailedErrorDescription(nsError)) — keeping asset unchanged (no duplicate)",
+                        flushImmediately: true
+                    )
+                    if let typed = error as? PhotoKitSaveError { throw typed }
+                    throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
+                }
+            }
+            AppSessionLogger.shared.log(
+                .export,
+                level: .warning,
+                "save:edit-missing assetId=\(existingAssetIdentifier) — creating new adjusted asset",
+                flushImmediately: true
+            )
+        }
+        let outcome = try await performAdjustedSave(
+            renderedData: encodedData,
+            originalBaseData: originalBaseData ?? encodedData,
+            rawDNGData: rawDNGData,
+            adjustment: adjustment
+        )
+        return PhotoKitSaveOutcome(
+            assetIdentifier: outcome.assetIdentifier,
+            editedExisting: false,
+            usedAdjustment: outcome.usedAdjustment
+        )
+    }
+
+    // MARK: Canonical two-step base creation + JPEG content edit
+
+    /// Step A + Step B for a newly created asset: create ONE base asset (processed HEIF/JPEG
+    /// `.photo` + optional DNG `.alternatePhoto`), persist the real local identifier, then commit
+    /// the rendered JPEG + `PHAdjustmentData` as a non-destructive edit on that same asset.
+    private func performAdjustedSave(
+        renderedData: Data?,
+        originalBaseData: Data?,
+        rawDNGData: Data?,
+        adjustment: CineGlassAdjustmentPayload
+    ) async throws -> PhotoKitSaveOutcome {
+        let adjustmentData = try Self.validatedAdjustmentData(adjustment)
+        let sessionLabel = adjustment.sessionID
+        let readWrite = await Self.requestReadWriteAuthorization()
+        let addOnly = await Self.requestAddAuthorization()
+        let canEdit = readWrite == .authorized || readWrite == .limited
+        let canAdd = addOnly == .authorized || addOnly == .limited
+        let authLabel = Self.authorizationLabel(canEdit ? readWrite : addOnly)
+        guard canEdit || canAdd else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:denied auth=\(authLabel)",
+                flushImmediately: true
+            )
+            throw PhotoKitSaveError.permissionDenied
+        }
+
+        let timestamp = Date()
+        let renderedUTI = renderedData.flatMap { $0.isEmpty ? nil : Self.encodedUniformTypeIdentifier(for: $0) }
+        let resources = Self.baseAssetResourcePlan(
+            renderedData: renderedData,
+            originalBaseData: originalBaseData,
+            rawDNGData: rawDNGData,
+            timestamp: timestamp
+        )
+        let rawBytes = resources.first(where: {
+            $0.kind == .alternatePhoto || $0.uniformTypeIdentifier == UTType.dng.identifier
+        })?.data.count ?? 0
+        guard let primary = resources.first else {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:failed PhotoKitSaveError.encodingFailed — no valid HEIC/JPEG/PNG/DNG base resource",
+                flushImmediately: true
+            )
+            throw PhotoKitSaveError.encodingFailed
+        }
+        let dims = Self.imagePixelDimensions(for: primary.data)
+        let dimsText = dims.map { "\($0.width)x\($0.height)" } ?? "unknown"
+        AppSessionLogger.shared.log(
+            .capture,
+            "save:request auth=\(authLabel) photoBytes=\(primary.data.count) uti=\(primary.uniformTypeIdentifier ?? "none") dims=\(dimsText) rawBytes=\(rawBytes) paired=\(resources.count > 1) album=false adjusted=true",
+            flushImmediately: true
+        )
+
+        let started = ContinuousClock.now
+        let creation: (identifier: String, usedSingleFallback: Bool)
+        do {
+            creation = try await Self.createBaseAsset(resources: resources)
+        } catch {
+            let nsError = error as NSError
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .error,
+                "save:failed \(Self.detailedErrorDescription(nsError))",
+                flushImmediately: true
+            )
+            if let typed = error as? PhotoKitSaveError { throw typed }
+            throw PhotoKitSaveError.saveFailed(Self.describeSaveFailure(nsError))
+        }
+        let assetID = creation.identifier
+
+        var edited = false
+        var modeLabel = "base-only"
+        if canEdit, let renderedData, !renderedData.isEmpty, renderedUTI != nil {
+            do {
+                let jpegData = try Self.makeEditJPEGData(from: renderedData)
+                try await Self.performContentEdit(
+                    assetIdentifier: assetID,
+                    jpegData: jpegData,
+                    adjustmentData: adjustmentData
+                )
+                edited = true
+                modeLabel = "adjusted"
+            } catch {
+                let nsError = error as NSError
+                AppSessionLogger.shared.log(
+                    .capture,
+                    level: .warning,
+                    "save:edit-failed assetId=\(assetID) \(Self.detailedErrorDescription(nsError)) — base asset kept (no duplicate)",
+                    flushImmediately: true
+                )
+                modeLabel = "edit-failed"
+            }
+        } else if !canEdit {
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .warning,
+                "save:edit-skipped assetId=\(assetID) auth=\(authLabel) — base asset kept"
+            )
+            modeLabel = "base-only"
+        }
+        AppSessionLogger.shared.log(
+            .capture,
+            "save:ok assetId=\(assetID) elapsedMs=\(Self.elapsedMilliseconds(since: started)) fallback=\(creation.usedSingleFallback ? "single" : "none") edited=\(edited) secondary=none",
+            flushImmediately: true
+        )
+        AppSessionLogger.shared.log(
+            .capture,
+            "vault:save assetId=\(assetID) sessionId=\(sessionLabel) bytes=\(adjustmentData.count) mode=\(modeLabel)",
+            flushImmediately: true
+        )
+        return PhotoKitSaveOutcome(
+            assetIdentifier: assetID,
+            editedExisting: false,
+            usedAdjustment: edited
+        )
+    }
+
+    /// Pure Step A base-resource plan: `.photo` processed HEIF/JPEG/PNG first, optional
+    /// `.alternatePhoto` DNG second (ProRAW Max / Native Film always attempt one unified
+    /// RAW+HEIF `PHAssetCreationRequest`), or a single `.photo` DNG when no processed image exists.
+    /// The RAW alternate goes through the exact same strict pairing gate as `savePlan` (distinct
+    /// formats + identical dimensions): unpaired RAW stays in the CineGlass vault, never a second
+    /// Photos tile and never a mismatched `.alternatePhoto` (PHPhotosErrorDomain 3300).
+    nonisolated static func baseAssetResourcePlan(
+        renderedData: Data?,
+        originalBaseData: Data?,
+        rawDNGData: Data?,
+        timestamp: Date = Date()
+    ) -> [PhotoKitResourceSpec] {
+        let stem = filenameStem(timestamp: timestamp)
+        let renderedUTI = renderedData.flatMap { $0.isEmpty ? nil : encodedUniformTypeIdentifier(for: $0) }
+        // The base `.photo` is always a processed image when one exists: a DNG passed as
+        // `originalBaseData` is never selected as the base over rendered output.
+        let basePhoto: (data: Data, uti: String)? = {
+            if let originalBaseData, !originalBaseData.isEmpty,
+               !isValidDNGContainer(originalBaseData),
+               let uti = encodedUniformTypeIdentifier(for: originalBaseData) {
+                return (originalBaseData, uti)
+            }
+            if let renderedData, !renderedData.isEmpty, let renderedUTI {
+                return (renderedData, renderedUTI)
+            }
+            return nil
+        }()
+        let rawBytes: Data? = {
+            if let rawDNGData, !rawDNGData.isEmpty, isValidDNGContainer(rawDNGData) {
+                return rawDNGData
+            }
+            if let originalBaseData, !originalBaseData.isEmpty, isValidDNGContainer(originalBaseData) {
+                return originalBaseData
+            }
+            return nil
+        }()
+        let rawSpec: PhotoKitResourceSpec? = rawBytes.map { data in
+            PhotoKitResourceSpec(
+                kind: .photo,
+                data: data,
+                uniformTypeIdentifier: UTType.dng.identifier,
+                originalFilename: originalFilename(
+                    stem: stem + "-RAW",
+                    uniformTypeIdentifier: UTType.dng.identifier
+                )
+            )
+        }
+        guard let basePhoto else {
+            return rawSpec.map { [$0] } ?? []
+        }
+        let photoSpec = PhotoKitResourceSpec(
+            kind: .photo,
+            data: basePhoto.data,
+            uniformTypeIdentifier: basePhoto.uti,
+            originalFilename: originalFilename(stem: stem, uniformTypeIdentifier: basePhoto.uti)
+        )
+        guard let rawSpec,
+              let alternate = pairedAlternateSpec(photo: photoSpec, raw: rawSpec) else {
+            return [photoSpec]
+        }
+        return [photoSpec, alternate]
+    }
+
+    /// Returns the validated `.alternatePhoto` DNG spec for a `.photo` base resource, or `nil`
+    /// when PhotoKit pairing is not provably valid (distinct formats, matching dimensions).
+    nonisolated static func pairedAlternateSpec(
+        photo: PhotoKitResourceSpec,
+        raw: PhotoKitResourceSpec
+    ) -> PhotoKitResourceSpec? {
+        guard isPhotoKitPairedSaveValid(
+            primaryUTI: photo.uniformTypeIdentifier,
+            primaryDimensions: imagePixelDimensions(for: photo.data),
+            alternateUTI: raw.uniformTypeIdentifier,
+            alternateDimensions: imagePixelDimensions(for: raw.data)
+        ) else {
+            return nil
+        }
+        return PhotoKitResourceSpec(
+            kind: .alternatePhoto,
+            data: raw.data,
+            uniformTypeIdentifier: raw.uniformTypeIdentifier,
+            originalFilename: raw.originalFilename
+        )
+    }
+
+    /// Step B: fetch the Photos asset, request a content-editing input, write the rendered JPEG
+    /// to `output.renderedContentURL` with the CineGlass `PHAdjustmentData`, and commit the edit.
+    nonisolated private static func performContentEdit(
+        assetIdentifier: String,
+        jpegData: Data,
+        adjustmentData: Data
+    ) async throws {
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
+        guard let asset = fetched.firstObject else {
+            throw PhotoKitSaveError.saveFailed("The linked Photos asset no longer exists.")
+        }
+        let inputBox = try await requestContentEditingInput(for: asset)
+        guard let input = inputBox.value else {
+            throw PhotoKitSaveError.saveFailed("Photos did not provide an editable input for this asset.")
+        }
+        let output = PHContentEditingOutput(contentEditingInput: input)
+        output.adjustmentData = PHAdjustmentData(
+            formatIdentifier: CineGlassAdjustmentPayload.formatIdentifier,
+            formatVersion: CineGlassAdjustmentPayload.formatVersion,
+            data: adjustmentData
+        )
+        try jpegData.write(to: output.renderedContentURL, options: .atomic)
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetChangeRequest(for: asset)
+            request.contentEditingOutput = output
+        }
+    }
+
+    /// Transcodes rendered output bytes (HEIC/HEIF or JPEG) into the **JPEG** payload that
+    /// `PHContentEditingOutput.renderedContentURL` requires (PhotoKit rejects HEIC with 3300).
+    /// Metadata and color profile are preserved through ImageIO.
+    nonisolated static func makeEditJPEGData(from data: Data) throws -> Data {
+        guard !data.isEmpty else { throw PhotoKitSaveError.encodingFailed }
+        if encodedUniformTypeIdentifier(for: data) == UTType.jpeg.identifier {
+            return data
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        let properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        guard let jpeg = encode(
+            image,
+            typeIdentifier: UTType.jpeg.identifier as CFString,
+            properties: properties,
+            quality: 0.95
+        ) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        return jpeg
+    }
+
+    /// Reads the `PHAdjustmentData` recipe for a Photos asset and resolves the vault sidecar
+    /// availability for CineGlass payloads. Never throws: foreign / missing / version-mismatched
+    /// adjustment data returns a typed result so the Darkroom opens a standard non-destructive edit.
+    func inspectAdjustment(
+        forAssetIdentifier identifier: String,
+        sessionStore: DarkroomSessionStore
+    ) async -> PhotoKitAdjustmentInspection {
+        let status = await Self.requestReadWriteAuthorization()
+        guard status == .authorized || status == .limited else {
+            return PhotoKitAdjustmentInspection(assetIdentifier: identifier, decodeResult: .missing, sidecars: .none)
+        }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = fetched.firstObject else {
+            return PhotoKitAdjustmentInspection(assetIdentifier: identifier, decodeResult: .missing, sidecars: .none)
+        }
+        let options = PHContentEditingInputRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.canHandleAdjustmentData = { data in
+            CineGlassAdjustmentCodec.canHandle(
+                formatIdentifier: data.formatIdentifier,
+                formatVersion: data.formatVersion
+            )
+        }
+        let inputBox = await withCheckedContinuation { (continuation: CheckedContinuation<ContentEditingInputBox, Never>) in
+            asset.requestContentEditingInput(with: options) { contentInput, _ in
+                continuation.resume(returning: ContentEditingInputBox(value: contentInput))
+            }
+        }
+        let adjustment = inputBox.value?.adjustmentData
+        let result = CineGlassAdjustmentCodec.decode(
+            formatIdentifier: adjustment?.formatIdentifier,
+            formatVersion: adjustment?.formatVersion,
+            data: adjustment?.data
+        )
+        var sidecars: CineGlassAdjustmentPayload.SidecarAvailability = .none
+        if let payload = result.restoredPayload, let sessionID = UUID(uuidString: payload.sessionID) {
+            sidecars = await sessionStore.sidecarAvailability(for: sessionID)
+        }
+        return PhotoKitAdjustmentInspection(assetIdentifier: identifier, decodeResult: result, sidecars: sidecars)
+    }
+
+    nonisolated private static func validatedAdjustmentData(_ payload: CineGlassAdjustmentPayload) throws -> Data {
+        let data = try CineGlassAdjustmentCodec.encode(payload)
+        guard data.count <= CineGlassAdjustmentPayload.maximumEncodedBytes else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        return data
+    }
+
+    /// Creates ONE base `PHAsset` from the ordered resources (`.photo` processed image first,
+    /// optional `.alternatePhoto` DNG second). If the paired request is rejected by Photos (e.g.
+    /// error 3300), retries with the `.photo` base alone so the shutter press never creates two
+    /// separate Photos tiles. Returns the real `localIdentifier` (never `"unknown"`).
+    nonisolated private static func createBaseAsset(
+        resources: [PhotoKitResourceSpec]
+    ) async throws -> (identifier: String, usedSingleFallback: Bool) {
+        do {
+            let identifier = try await createAsset(resources: resources)
+            return (identifier, false)
+        } catch let error as PhotoKitSaveError {
+            // Identifier validation failure after performChanges does NOT mean no asset was
+            // created — never retry (that would create a duplicate asset).
+            throw error
+        } catch where resources.count > 1 && (error as NSError).domain == PHPhotosErrorDomain {
+            let nsError = error as NSError
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .warning,
+                "save:paired-failed \(detailedErrorDescription(nsError)) — retrying single base asset",
+                flushImmediately: true
+            )
+            let identifier = try await createAsset(resources: Array(resources.prefix(1)))
+            return (identifier, true)
+        } catch {
+            throw error
+        }
+    }
+
+    /// Performs one `PHAssetCreationRequest` with `.photo` added before any `.alternatePhoto`
+    /// resource (canonical PhotoKit RAW+HEIF order) and captures the created asset identifier.
+    nonisolated private static func createAsset(resources: [PhotoKitResourceSpec]) async throws -> String {
+        let box = AssetCreationIdentifierBox()
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            for resource in resources {
+                guard let uti = resource.uniformTypeIdentifier, !uti.isEmpty else { continue }
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = uti
+                options.originalFilename = resource.originalFilename
+                let type: PHAssetResourceType = resource.kind == .alternatePhoto ? .alternatePhoto : .photo
+                request.addResource(with: type, data: resource.data, options: options)
+            }
+            if let identifier = request.placeholderForCreatedAsset?.localIdentifier {
+                box.set(identifier)
+            }
+        }
+        return try validatedAssetIdentifier(box.get())
+    }
+
+    /// Rejects missing, empty or sentinel (`"unknown"`) Photos identifiers so a created asset id
+    /// is always real and persistable on the session record.
+    nonisolated static func validatedAssetIdentifier(_ identifier: String?) throws -> String {
+        guard let identifier else {
+            throw PhotoKitSaveError.saveFailed("Photos did not return a created asset identifier.")
+        }
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "unknown" else {
+            throw PhotoKitSaveError.saveFailed("Photos returned an invalid asset identifier.")
+        }
+        return trimmed
+    }
+
+    nonisolated private static func requestReadWriteAuthorization() async -> PHAuthorizationStatus {
+        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if current != .notDetermined {
+            return current
+        }
+        return await withCheckedContinuation { continuation in
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    nonisolated private static func requestContentEditingInput(for asset: PHAsset) async throws -> ContentEditingInputBox {
+        let options = PHContentEditingInputRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.canHandleAdjustmentData = { data in
+            CineGlassAdjustmentCodec.canHandle(
+                formatIdentifier: data.formatIdentifier,
+                formatVersion: data.formatVersion
+            )
+        }
+        let box = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ContentEditingInputBox, Error>) in
+            asset.requestContentEditingInput(with: options) { input, info in
+                if let input {
+                    continuation.resume(returning: ContentEditingInputBox(value: input))
+                } else {
+                    let message = (info[PHContentEditingInputErrorKey] as? NSError)?.localizedDescription
+                        ?? "Photos did not provide an editable input for this asset."
+                    continuation.resume(throwing: PhotoKitSaveError.saveFailed(message))
+                }
+            }
+        }
+        return box
     }
 
     /// Concise human-readable reason for a rejected Photos save (never opaque): domain + code when
@@ -289,9 +791,13 @@ actor PhotoKitSaver {
     /// Encoded bytes are accepted only when they start with a valid HEIC/HEIF (`ftyp`), JPEG
     /// (`FF D8 FF`) or PNG container header, and RAW bytes only with a valid TIFF/DNG header.
     /// Any such bytes are assigned a UTI and filename extension that match the detected format.
-    /// `.alternatePhoto` pairing is planned only when both resources are valid and have identical
-    /// ImageIO pixel dimensions; otherwise the rendered image stays a standalone `.photo` and the
-    /// RAW/companion becomes `standaloneSecondary` (saved as its own `.photo` asset).
+    ///
+    /// Photos' canonical resource order is always `.photo` = processed image (HEIC/JPEG/PNG) first,
+    /// `.alternatePhoto` = DNG second; a DNG primary with a HEIF `.alternatePhoto` is rejected with
+    /// `PHPhotosErrorDomain` 3300, so `rawIsPrimary` never inverts that order. `.alternatePhoto`
+    /// pairing is planned only when both resources are valid and have identical ImageIO pixel
+    /// dimensions; otherwise the rendered image stays a single standalone `.photo` and the RAW
+    /// is kept out of Photos (`standaloneSecondary` — never saved as a second duplicate tile).
     static func savePlan(
         encodedData: Data?,
         rawDNGData: Data?,
@@ -326,10 +832,8 @@ actor PhotoKitSaver {
 
         let primary: PhotoKitResourceSpec
         let candidateAlternate: PhotoKitResourceSpec?
-        if rawIsPrimary, let rawSpec {
-            primary = rawSpec
-            candidateAlternate = encodedSpec
-        } else if let encodedSpec {
+        if let encodedSpec {
+            // Processed image is ALWAYS `.photo`; `rawIsPrimary` never promotes the DNG over it.
             primary = encodedSpec
             candidateAlternate = rawSpec
         } else if let rawSpec {
@@ -340,18 +844,7 @@ actor PhotoKitSaver {
         }
 
         if let candidateAlternate,
-           isPhotoKitPairedSaveValid(
-               primaryUTI: primary.uniformTypeIdentifier,
-               primaryDimensions: imagePixelDimensions(for: primary.data),
-               alternateUTI: candidateAlternate.uniformTypeIdentifier,
-               alternateDimensions: imagePixelDimensions(for: candidateAlternate.data)
-           ) {
-            let alternate = PhotoKitResourceSpec(
-                kind: .alternatePhoto,
-                data: candidateAlternate.data,
-                uniformTypeIdentifier: candidateAlternate.uniformTypeIdentifier,
-                originalFilename: candidateAlternate.originalFilename
-            )
+           let alternate = pairedAlternateSpec(photo: primary, raw: candidateAlternate) {
             return PhotoKitSavePlan(primary: primary, alternate: alternate, standaloneSecondary: nil)
         }
         return PhotoKitSavePlan(
@@ -484,48 +977,6 @@ actor PhotoKitSaver {
         }
     }
 
-    /// Creates one Photos asset from the given resources in a single `performChanges` block and
-    /// returns its local identifier (for save telemetry).
-    nonisolated private static func performCreation(resources: [PhotoKitResourceSpec]) async throws -> String? {
-        let box = AssetCreationIdentifierBox()
-        try await PHPhotoLibrary.shared().performChanges {
-            let request = PHAssetCreationRequest.forAsset()
-            for resource in resources {
-                guard let uti = resource.uniformTypeIdentifier, !uti.isEmpty else { continue }
-                let options = PHAssetResourceCreationOptions()
-                options.uniformTypeIdentifier = uti
-                options.originalFilename = resource.originalFilename
-                let type: PHAssetResourceType = resource.kind == .alternatePhoto ? .alternatePhoto : .photo
-                request.addResource(with: type, data: resource.data, options: options)
-            }
-            box.set(request.placeholderForCreatedAsset?.localIdentifier)
-        }
-        return box.get()
-    }
-
-    /// Saves the secondary RAW/companion resource as its own `.photo` asset. Best-effort after
-    /// the primary rendered photo is already saved: a secondary failure is logged, never thrown.
-    /// Returns `ok` / `failed` / `none` for the success telemetry line.
-    nonisolated private static func saveSecondaryIfPresent(_ secondary: PhotoKitResourceSpec?) async -> String {
-        guard let secondary, !secondary.data.isEmpty else { return "none" }
-        do {
-            let assetID = try await performCreation(resources: [secondary])
-            AppSessionLogger.shared.log(
-                .capture,
-                "save:secondary-ok assetId=\(assetID ?? "unknown") bytes=\(secondary.data.count) uti=\(secondary.uniformTypeIdentifier ?? "none")"
-            )
-            return "ok"
-        } catch {
-            AppSessionLogger.shared.log(
-                .capture,
-                level: .error,
-                "save:secondary-failed \(detailedErrorDescription(error as NSError))",
-                flushImmediately: true
-            )
-            return "failed"
-        }
-    }
-
     nonisolated private static func filenameStem(timestamp: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -622,6 +1073,26 @@ actor PhotoKitSaver {
             return jpeg
         }
         throw PhotoKitSaveError.encodingFailed
+    }
+
+    /// Encodes an existing `CGImage` (e.g. the Display P3 Darkroom export) as **JPEG** with custom
+    /// EXIF metadata — the only container PhotoKit accepts at `PHContentEditingOutput.renderedContentURL`.
+    nonisolated static func encodeJPEGWithMetadata(
+        _ image: CGImage,
+        metadata: CaptureMetadata,
+        filmTag: FilmExifTag,
+        quality: Double = 0.95
+    ) throws -> Data {
+        let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        guard let jpeg = encode(
+            image,
+            typeIdentifier: UTType.jpeg.identifier as CFString,
+            properties: properties,
+            quality: quality
+        ) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        return jpeg
     }
 
     /// Color-managed conversion of an sRGB-rendered `CGImage` into a Display P3 `CGImage`
@@ -902,3 +1373,15 @@ private final class AssetCreationIdentifierBox: @unchecked Sendable {
         return value
     }
 }
+
+/// Transfer box for the non-Sendable `PHContentEditingInput` delivered from a Photos completion
+/// handler back into the saver actor (cleanup / edit path only).
+private final class ContentEditingInputBox: @unchecked Sendable {
+    let value: PHContentEditingInput?
+
+    init(value: PHContentEditingInput?) {
+        self.value = value
+    }
+}
+
+

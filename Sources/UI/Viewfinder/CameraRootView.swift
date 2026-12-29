@@ -30,9 +30,18 @@ struct CameraRootView: View {
         sessionId: nil,
         previewJPEGData: nil,
         pendingCaptureSequence: nil,
-        snapshot: nil
+        snapshot: nil,
+        photosAssetIdentifier: nil
     )
-    @State private var isDarkroomPresented = false
+    /// Single full-screen cover state so Gallery → Darkroom transitions never stack two covers.
+    private enum ActiveCover: String, Identifiable {
+        case gallery
+        case darkroom
+
+        var id: String { rawValue }
+    }
+
+    @State private var activeCover: ActiveCover?
     @State private var isFilmStudioPresented = false
     @State private var showsModelInstaller = false
     @State private var fallbackSafeInsets = ViewfinderSafeInsets.zero
@@ -85,23 +94,49 @@ struct CameraRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             appState.handleMemoryWarning()
         }
-        .fullScreenCover(isPresented: $isDarkroomPresented) {
-            DarkroomEditorView(
-                initialSessionId: darkroomLaunch.sessionId,
-                initialPreviewJPEGData: darkroomLaunch.previewJPEGData,
-                pendingCaptureSequence: darkroomLaunch.pendingCaptureSequence,
-                initialLaunchSnapshot: darkroomLaunch.snapshot,
-                resolvePendingSession: { sequence in
-                    await appState.waitForCaptureSession(sequence: sequence)
-                }
-            )
+        .fullScreenCover(item: $activeCover) { cover in
+            switch cover {
+            case .darkroom:
+                DarkroomEditorView(
+                    initialSessionId: darkroomLaunch.sessionId,
+                    initialPreviewJPEGData: darkroomLaunch.previewJPEGData,
+                    pendingCaptureSequence: darkroomLaunch.pendingCaptureSequence,
+                    initialLaunchSnapshot: darkroomLaunch.snapshot,
+                    initialPhotosAssetIdentifier: darkroomLaunch.photosAssetIdentifier,
+                    initialImportPhotoData: darkroomLaunch.importPhotoData,
+                    initialImportAssetIdentifier: darkroomLaunch.importAssetIdentifier,
+                    resolvePendingSession: { sequence in
+                        await appState.waitForCaptureSession(sequence: sequence)
+                    }
+                )
+            case .gallery:
+                CineGlassGalleryView(
+                    sessionStore: appState.sessionStore,
+                    onOpenSession: { sessionId in
+                        openDarkroom(sessionId: sessionId)
+                    },
+                    onEditPhoto: { data, assetIdentifier in
+                        openDarkroomImport(data: data, assetIdentifier: assetIdentifier)
+                    },
+                    onClose: {
+                        activeCover = nil
+                    }
+                )
+            }
         }
-        .onChange(of: isDarkroomPresented) { _, presented in
-            // Pause the live AVCaptureSession behind the full-screen editor (camera indicator off,
-            // ANE/GPU free for Depth Pro 2 + Cinema Full) and resume it cleanly on dismiss.
-            if presented {
+        .onChange(of: activeCover) { oldValue, newValue in
+            // Pause the live AVCaptureSession behind the Gallery / Darkroom covers and resume it
+            // only once BOTH are dismissed.
+            if newValue == .darkroom, oldValue != .darkroom {
                 appState.suspendCameraForDarkroom()
-            } else {
+            }
+            if newValue == .gallery, oldValue != .gallery {
+                appState.suspendCameraForGallery()
+            }
+            if oldValue == .gallery, newValue != .gallery {
+                appState.resumeCameraFromGallery()
+            }
+            if oldValue == .darkroom, newValue != .darkroom {
                 appState.resumeCameraFromDarkroom()
             }
         }
@@ -111,6 +146,37 @@ struct CameraRootView: View {
         .sheet(isPresented: $showsModelInstaller) {
             ModelDownloadSheet(installer: installer)
         }
+    }
+
+    /// Opens the Darkroom for an existing CineGlass session from the Gallery (pauses both covers
+    /// cleanly so the camera only resumes when both Gallery and Darkroom are dismissed).
+    private func openDarkroom(sessionId: UUID) {
+        appState.suspendCameraForDarkroom()
+        darkroomLaunch = AppState.DarkroomLaunch(
+            sessionId: sessionId,
+            previewJPEGData: nil,
+            pendingCaptureSequence: nil,
+            snapshot: nil,
+            photosAssetIdentifier: nil,
+            importPhotoData: nil,
+            importAssetIdentifier: nil
+        )
+        activeCover = .darkroom
+    }
+
+    /// Imports a non-CineGlass Photos tile from the Gallery into the Darkroom.
+    private func openDarkroomImport(data: Data, assetIdentifier: String) {
+        appState.suspendCameraForDarkroom()
+        darkroomLaunch = AppState.DarkroomLaunch(
+            sessionId: nil,
+            previewJPEGData: nil,
+            pendingCaptureSequence: nil,
+            snapshot: nil,
+            photosAssetIdentifier: nil,
+            importPhotoData: data,
+            importAssetIdentifier: assetIdentifier
+        )
+        activeCover = .darkroom
     }
 
     /// Starts the camera once the upfront permission gate has resolved.
@@ -150,10 +216,9 @@ struct CameraRootView: View {
                         appState.dismissFilmStrip()
                         showsModelInstaller = true
                     },
-                    onOpenDarkroom: {
+                    onOpenGallery: {
                         appState.dismissFilmStrip()
-                        darkroomLaunch = appState.makeDarkroomLaunch()
-                        isDarkroomPresented = true
+                        activeCover = .gallery
                     },
                     onOpenFilmStudio: {
                         appState.dismissPanel()
@@ -315,8 +380,8 @@ struct CameraRootView: View {
                     configuration: appState.livePreviewConfiguration,
                     rotationSteps: appState.livePreviewRotationSteps,
                     currentFocalLength35mm: appState.controlState.targetFocalLength35mm,
-                    onTapToFocusAtPoint: { devicePoint, viewPoint in
-                        appState.focus(at: devicePoint, viewPoint: viewPoint)
+                    onTapToFocusAtPoint: { mapping, viewPoint, liveDepthMeters in
+                        appState.focus(at: mapping, viewPoint: viewPoint, sampledLiveDepthMeters: liveDepthMeters)
                     },
                     onPinchFocalLength: { focalLength in
                         appState.setManualFocalLength(focalLength)
@@ -327,7 +392,8 @@ struct CameraRootView: View {
                     previewSessionGeneration: appState.previewSessionGeneration,
                     onFirstFramePresented: {
                         appState.notifyFirstViewfinderFramePresented()
-                    }
+                    },
+                    liveDepth: appState.liveDepth
                 )
                 .frame(width: size.width, height: size.height)
             } else {

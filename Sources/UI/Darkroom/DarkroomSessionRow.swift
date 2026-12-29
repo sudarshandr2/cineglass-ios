@@ -103,8 +103,12 @@ struct DarkroomSessionRow: View {
     private var lookSummary: String {
         let record = summary.record
         let aperture = ParameterScale.formatAperture(record.aperture)
-        let stock = stockBadge.isEmpty ? record.filmStockId : stockBadge
-        return "\(aperture) · \(stock) · \(record.pipelineMode.displayName)"
+        let rawStock = stockBadge.isEmpty ? record.filmStockId : stockBadge
+        let stock = CameraNoneSelection.isNone(rawStock) ? CameraNoneSelection.displayName : rawStock
+        let modePrefix = record.cameraMode.map { "\($0.shortLabel) · " }
+            ?? record.captureMode.map { "\(CameraMode(legacyProcessingMode: $0).shortLabel) · " }
+            ?? ""
+        return "\(modePrefix)\(aperture) · \(stock) · \(record.pipelineMode.displayName)"
     }
 
     private var metaSummary: String {

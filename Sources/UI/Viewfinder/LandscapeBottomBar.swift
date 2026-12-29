@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Landscape bottom floating glass bar: rounded-square thumbnail · `RAW` badge · unified
-/// `ISO | S | EV | WB` telemetry capsule · six-stop focal capsule with the glowing amber ring ·
-/// `AF`/`MF` bracket button. Strictly positioned from `ViewfinderLayoutMetrics`.
+/// Landscape bottom floating glass bar: rounded-square thumbnail · floating `A/M` manual toggle ·
+/// unified `ISO | S | EV | WB` telemetry capsule · six-stop focal capsule with the glowing amber
+/// ring · `AF`/`MF` bracket button. Strictly positioned from `ViewfinderLayoutMetrics`.
 struct LandscapeBottomBar: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
-    let onOpenDarkroom: () -> Void
+    let onOpenGallery: () -> Void
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -17,16 +17,12 @@ struct LandscapeBottomBar: View {
                 pendingCount: appState.captureQueuePendingCount,
                 progress: appState.captureQueueProgress,
                 diameter: layout.landscapeThumbnailButton.width,
-                action: onOpenDarkroom
+                action: onOpenGallery
             )
             .viewfinderPlacement(layout.landscapeThumbnailButton)
 
-            RAWBadgePill(
-                isRAWEnabled: appState.isRAWEnabled,
-                isRAWAvailable: appState.telemetry.rawAvailable,
-                onTap: { appState.toggleRAW() }
-            )
-            .viewfinderPlacement(layout.landscapeRawBadge)
+            AutoManualToggle(appState: appState)
+                .viewfinderPlacement(layout.landscapeManualModeButton)
 
             TelemetryCapsule(appState: appState)
                 .viewfinderPlacement(layout.landscapeTelemetryCapsule)

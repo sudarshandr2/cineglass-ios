@@ -136,30 +136,40 @@ struct DarkroomTopBar: View {
         if darkroom.hasActiveSession, let lens = darkroom.selectedLens {
             return lens.dialName
         }
-        return "Darkroom"
+        return darkroom.hasActiveSession ? CameraNoneSelection.displayName : "Darkroom"
     }
 
     /// Short stock code (`500T` / `Portra` / ...) for narrow top bars.
     private var compactStockLabel: String {
         guard let badge = darkroom.selectedFilmStock?.shortBadge, !badge.isEmpty else {
-            return "Film"
+            return CameraNoneSelection.displayName
         }
         return String(badge.split(separator: " ").first ?? Substring(badge))
     }
 
     /// Line 1: lens • virtual aperture (e.g. `Q 28 · f/1.7`).
     private var titleText: String {
-        if darkroom.hasActiveSession, let lens = darkroom.selectedLens {
-            let aperture = ParameterScale.formatAperture(darkroom.aperture)
-            return "\(lens.dialName) · \(aperture)"
+        if darkroom.hasActiveSession {
+            if let lens = darkroom.selectedLens {
+                let aperture = ParameterScale.formatAperture(darkroom.aperture)
+                return "\(lens.dialName) · \(aperture)"
+            }
+            return "\(CameraNoneSelection.displayName) · \(ParameterScale.formatAperture(darkroom.aperture))"
         }
         return "Darkroom"
     }
 
-    /// Line 2: film stock badge • compact pipeline mode (e.g. `500T 3513 · Full`).
+    /// Line 2: capture mode • film stock badge • compact pipeline mode (e.g. `NATIVE FILM · 500T · Full`).
+    /// Slice 9D 4-mode rename taxonomy carried into the Darkroom metadata pill.
     private var subtitleText: String {
         guard darkroom.hasActiveSession else { return "Re-creation studio" }
-        let stock = darkroom.selectedFilmStock?.shortBadge ?? "Film V2"
+        let stock = darkroom.selectedFilmStock?.shortBadge ?? CameraNoneSelection.displayName
+        if let mode = darkroom.cameraMode {
+            return "\(mode.shortLabel) · \(stock) · \(compactPipelineMode)"
+        }
+        if let mode = darkroom.captureMode {
+            return "\(CameraMode(legacyProcessingMode: mode).shortLabel) · \(stock) · \(compactPipelineMode)"
+        }
         return "\(stock) · \(compactPipelineMode)"
     }
 

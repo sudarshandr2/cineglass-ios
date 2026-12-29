@@ -222,9 +222,23 @@ final class CapturePipeline {
         }
     }
 
+    /// Enables/disables responsive capture inside a session configuration block. Explicit 24MP /
+    /// 48MP captures disable it because iOS' responsive path may silently fall back to 12MP.
+    func setResponsiveCaptureEnabled(_ enabled: Bool) {
+        guard photoOutput.isResponsiveCaptureSupported else { return }
+        if photoOutput.isResponsiveCaptureEnabled != enabled {
+            photoOutput.isResponsiveCaptureEnabled = enabled
+        }
+    }
+
     /// Stage 9C: pre-warms one validated capture settings object after deferred start completes.
     func preparePhotoSettings(_ settings: AVCapturePhotoSettings) {
         photoOutput.setPreparedPhotoSettingsArray([settings], completionHandler: nil)
+    }
+
+    /// Drops stale pre-warmed settings after a format / max-dimension change.
+    func clearPreparedPhotoSettings() {
+        photoOutput.setPreparedPhotoSettingsArray([], completionHandler: nil)
     }
 
     /// Re-reads RAW formats, depth support, codec, and max photo dimensions for the current device
@@ -343,7 +357,12 @@ final class CapturePipeline {
             }
         }
         let isBayerSelected = rawPixelFormat != 0 && AVCapturePhotoOutput.isBayerRAWPixelFormat(rawPixelFormat)
-        let bypassFusion = isBayerSelected || mode == .processZero || (mode == .nativeFilm && resolution == .mp12)
+        // Explicit 24MP / 48MP captures must NEVER request `.speed`: iOS can silently downgrade
+        // high-resolution photo requests back to 12MP (combined with responsive capture). Keep
+        // the strict 12MP default fast (Bayer / Process Zero / 12MP Native Film stay `.speed`).
+        let isExplicitHighResolution = resolution == .mp24 || resolution == .mp48
+        let bypassFusion = !isExplicitHighResolution
+            && (isBayerSelected || mode == .processZero || (mode == .nativeFilm && resolution == .mp12))
         let requestedPriority: CaptureProcessingMode.QualityPriority = bypassFusion ? .speed : mode.qualityPriority
 
         let processedFormat: [String: Any] = [AVVideoCodecKey: processedCodec]

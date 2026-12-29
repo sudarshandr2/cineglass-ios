@@ -283,9 +283,10 @@ final class MasterRenderCoordinator: Sendable {
     // MARK: - Mode dispatch
 
     /// Working long-edge cap for `.fullCinemaExport` (canonical policy lives in
-    /// `MemoryBudgetMonitor`): `6000 px` on ≥ 10 GB devices (~24 MP at 3:2), `3072 px` on 8 GB
-    /// devices and `2048 px` on ≤ 6 GB devices. Depth Pro 2 is unloaded before export and the
-    /// optical arena recycles consumed transients so 48 MP captures export safely below Jetsam.
+    /// `MemoryBudgetMonitor`): `8192 px` on ≥ 10 GB devices (full 48MP 4:3 `8064×6048` and 48MP
+    /// crops render uncapped; 12MP default is untouched), `3072 px` on 8 GB devices and `2048 px`
+    /// on ≤ 6 GB devices. Depth Pro 2 is unloaded before export and the optical arena recycles
+    /// consumed transients so 48 MP captures export safely below Jetsam.
     static func fullExportWorkingLongEdge(totalPhysicalBytes: UInt64) -> Int {
         MemoryBudgetMonitor.fullExportWorkingLongEdge(totalPhysicalBytes: totalPhysicalBytes)
     }
@@ -352,37 +353,9 @@ final class MasterRenderCoordinator: Sendable {
                 && abs(rect.width - 1.0) < 1e-6 && abs(rect.height - 1.0) < 1e-6
                 && targetWidth == sourceWidth && targetHeight == sourceHeight
 
-            // Keep the cached depth in FULL-sensor coordinates: estimate on the uncropped texture
-            // first when needed, then crop/rotate ONCE for this dispatch to the exact cropped
-            // working dimensions so the depth map aligns 1:1 with the cropped RGB pixels. The
-            // full-sensor map is returned in `MasterRenderResult` for caching and cropped
-            // identically (never double-cropped) by each later preview/export. Depth Pro 2 sees
-            // the full (uncropped) frame, so its metric `f_px` must use that frame's physical
-            // focal (`target / cropZoomFactor`) — never the zoomed target focal — otherwise
-            // metric distances are off by the focal crop factor.
-            let fullDepthMap: MetricDepthMap?
-            if let depthMap {
-                fullDepthMap = depthMap
-            } else if !isIdentityCrop, request.mode != .filmOnly {
-                breadcrumb?("depth")
-                let targetFocal35mm = metadata?.exifFocalLength35mm ?? request.lens.equivalentFocalLength35mm
-                let fullFrameFocal35mm = request.fullFrameFocalLength35mm
-                    ?? (targetFocal35mm / max(geometry.cropZoomFactor, 1.0))
-                fullDepthMap = try await opticalPipeline.estimateMetricDepth(
-                    from: QueueConfinedBox(sourceTexture),
-                    exifFocalLength35mm: fullFrameFocal35mm,
-                    depthArchive: depthArchive,
-                    qualityTier: request.qualityTier
-                )
-            } else {
-                if isIdentityCrop, request.mode != .filmOnly {
-                    // Identity crop: `OpticalPipeline.render` estimates depth internally after the
-                    // `guided` marker; emit the stage marker for stream completeness.
-                    breadcrumb?("depth")
-                }
-                fullDepthMap = nil
-            }
-
+            // Produce the upright cropped working texture FIRST so Depth Pro 2 always receives the
+            // exact upright image the user sees (never a 90°-sideways portrait or a 4:3/16:9
+            // anamorphic squash) and the metric focal matches that cropped image.
             let textureToRender: MTLTexture
             if isIdentityCrop {
                 textureToRender = sourceTexture
@@ -402,33 +375,38 @@ final class MasterRenderCoordinator: Sendable {
                 sourceTexture = textureToRender
             }
 
-            // Crop/rotate the cached depth map to match the rendered crop exactly — but keep the
-            // native depth resolution inside the crop region (never upsample the depth map to
-            // 24 MP). Full-sensor depth is estimated from the ≤ 768 px optical probe (e.g. ~768×576
-            // for 4:3), so a 3:2 Q3 43 crop spans ~429×286 coarse samples; the Metal
-            // `GuidedDepthUpsampler` refines that coarse map against the full-resolution cropped RGB
-            // guide before Signed CoC, so edges snap to the guide instead of inheriting bilinear
-            // blur (Stage 9B-Fix-2).
-            let croppedDepth: MetricDepthMap?
-            if let fullDepthMap, !isIdentityCrop {
-                let rect = geometry.normalizedRect
-                let swapsAxes = geometry.rotationSteps % 2 == 1
-                let nativeWidth = Double(swapsAxes ? fullDepthMap.height : fullDepthMap.width)
-                let nativeHeight = Double(swapsAxes ? fullDepthMap.width : fullDepthMap.height)
-                let nativeCropWidth = max(Int((nativeWidth * Double(rect.width)).rounded()), 1)
-                let nativeCropHeight = max(Int((nativeHeight * Double(rect.height)).rounded()), 1)
-                let nativeLongEdge = max(nativeCropWidth, nativeCropHeight)
-                let targetLongEdge = max(targetWidth, targetHeight)
-                let depthWidth = nativeLongEdge > targetLongEdge ? targetWidth : nativeCropWidth
-                let depthHeight = nativeLongEdge > targetLongEdge ? targetHeight : nativeCropHeight
-                croppedDepth = AspectCropper.cropDepthMap(
-                    fullDepthMap,
-                    geometry: geometry,
-                    outputWidth: depthWidth,
-                    outputHeight: depthHeight
+            // Effective 35 mm-equivalent focal of the ACTUAL upright cropped frame:
+            // physical base (e.g. 24 mm Main) × focal crop (Q3 43 → 43/24) adjusted by the
+            // aspect long-axis fraction. A Q3 43 crop therefore uses 43 mm, never 24 mm.
+            let targetFocal35mm = metadata?.exifFocalLength35mm ?? request.lens.equivalentFocalLength35mm
+            let physicalBase35mm = request.fullFrameFocalLength35mm
+                ?? (targetFocal35mm / max(geometry.cropZoomFactor, 1.0))
+            let longAxisFraction = DepthPro2MetricMath.longAxisCropFraction(
+                orientedWidth: geometry.orientedWidth,
+                orientedHeight: geometry.orientedHeight,
+                normalizedWidth: Double(rect.width),
+                normalizedHeight: Double(rect.height)
+            )
+            let effectiveFocal35mm = DepthPro2MetricMath.effectiveFocalLength35mm(
+                physicalBaseFocal35mm: physicalBase35mm,
+                longAxisCropFraction: longAxisFraction
+            )
+
+            // Depth is stored in the same upright cropped coordinates as the working frame. Cached
+            // maps from older builds (full-sensor raw coordinates) are migrated exactly once.
+            let resolvedDepth: MetricDepthMap?
+            if let depthMap {
+                resolvedDepth = Self.migrateCachedDepthIfNeeded(depthMap, geometry: geometry)
+            } else if request.applyOptical, request.mode != .filmOnly {
+                breadcrumb?("depth")
+                resolvedDepth = try await opticalPipeline.estimateMetricDepth(
+                    from: QueueConfinedBox(textureToRender),
+                    exifFocalLength35mm: effectiveFocal35mm,
+                    depthArchive: depthArchive,
+                    qualityTier: request.qualityTier
                 )
             } else {
-                croppedDepth = fullDepthMap
+                resolvedDepth = nil
             }
 
             // Transform tap-to-focus into the cropped working texture.
@@ -458,35 +436,14 @@ final class MasterRenderCoordinator: Sendable {
             let rendered = try await dispatchResolved(
                 inputTexture: textureToRender,
                 metadata: metadata,
-                depthMap: croppedDepth,
+                depthMap: resolvedDepth,
                 depthArchive: depthArchive,
                 request: croppedRequest,
                 progress: progress,
                 breadcrumb: breadcrumb,
                 demosaicMilliseconds: demosaicMilliseconds
             )
-            // Return the full-sensor depth map for caching; only the working copy was cropped.
-            if let fullDepthMap, !isIdentityCrop {
-                return MasterRenderResult(
-                    mode: rendered.mode,
-                    width: rendered.width,
-                    height: rendered.height,
-                    displayTexture: rendered.displayTexture,
-                    linearOutTexture: rendered.linearOutTexture,
-                    cgImage: rendered.cgImage,
-                    encodedData: rendered.encodedData,
-                    filmRender: rendered.filmRender,
-                    optical: rendered.optical,
-                    depthSource: rendered.depthSource,
-                    depthMap: fullDepthMap,
-                    refinedDepthMap: rendered.refinedDepthMap,
-                    opticalMilliseconds: rendered.opticalMilliseconds,
-                    filmMilliseconds: rendered.filmMilliseconds,
-                    totalMilliseconds: rendered.totalMilliseconds,
-                    pipelineTag: rendered.pipelineTag
-                )
-            }
-            return rendered
+            return Self.replacingDepth(in: rendered, with: resolvedDepth ?? rendered.depthMap)
         }
 
         // Legacy path (no session crop): cap `.fullCinemaExport` working resolution BEFORE Film V2
@@ -508,7 +465,7 @@ final class MasterRenderCoordinator: Sendable {
                     sourceTexture,
                     maxLongEdge: cap
                 )
-                let workingTexture: MTLTexture = try autoreleasepool {
+                let capped: MTLTexture = try autoreleasepool {
                     try Self.makeLinearTexture(
                         rgb: resized.rgb,
                         width: resized.width,
@@ -517,8 +474,6 @@ final class MasterRenderCoordinator: Sendable {
                     )
                 }
                 frame.texture = nil
-                // Releases the over-cap full-sensor frame immediately (last local binding).
-                sourceTexture = workingTexture
                 // Tap-to-focus pixels are expressed in source-sensor coordinates: rescale them
                 // into the capped working texture so retroactive focus stays on the tapped subject.
                 let scaleX = Double(resized.width) / Double(sourceWidth)
@@ -532,27 +487,110 @@ final class MasterRenderCoordinator: Sendable {
                         min(max(Int((Double($0) * scaleY).rounded()), 0), max(resized.height - 1, 0))
                     }
                 )
-                return try await dispatchResolved(
-                    inputTexture: workingTexture,
+                var legacyDepth = depthMap
+                if legacyDepth == nil, workingRequest.applyOptical, workingRequest.mode != .filmOnly {
+                    breadcrumb?("depth")
+                    let targetFocal35mm = metadata?.exifFocalLength35mm
+                        ?? workingRequest.lens.equivalentFocalLength35mm
+                    let physicalBase35mm = workingRequest.fullFrameFocalLength35mm ?? targetFocal35mm
+                    let effectiveFocal35mm = DepthPro2MetricMath.effectiveFocalLength35mm(
+                        physicalBaseFocal35mm: physicalBase35mm,
+                        longAxisCropFraction: 1.0
+                    )
+                    legacyDepth = try await opticalPipeline.estimateMetricDepth(
+                        from: QueueConfinedBox(capped),
+                        exifFocalLength35mm: effectiveFocal35mm,
+                        depthArchive: depthArchive,
+                        qualityTier: workingRequest.qualityTier
+                    )
+                }
+                let rendered = try await dispatchResolved(
+                    inputTexture: capped,
                     metadata: metadata,
-                    depthMap: depthMap,
+                    depthMap: legacyDepth,
                     depthArchive: depthArchive,
                     request: workingRequest,
                     progress: progress,
                     breadcrumb: breadcrumb,
                     demosaicMilliseconds: demosaicMilliseconds
                 )
+                return Self.replacingDepth(in: rendered, with: legacyDepth ?? rendered.depthMap)
             }
         }
-        return try await dispatchResolved(
+        var resolvedLegacyDepth = depthMap
+        if resolvedLegacyDepth == nil, request.applyOptical, request.mode != .filmOnly {
+            breadcrumb?("depth")
+            let targetFocal35mm = metadata?.exifFocalLength35mm
+                ?? request.lens.equivalentFocalLength35mm
+            let physicalBase35mm = request.fullFrameFocalLength35mm ?? targetFocal35mm
+            let effectiveFocal35mm = DepthPro2MetricMath.effectiveFocalLength35mm(
+                physicalBaseFocal35mm: physicalBase35mm,
+                longAxisCropFraction: 1.0
+            )
+            resolvedLegacyDepth = try await opticalPipeline.estimateMetricDepth(
+                from: QueueConfinedBox(sourceTexture),
+                exifFocalLength35mm: effectiveFocal35mm,
+                depthArchive: depthArchive,
+                qualityTier: request.qualityTier
+            )
+        }
+        let rendered = try await dispatchResolved(
             inputTexture: sourceTexture,
             metadata: metadata,
-            depthMap: depthMap,
+            depthMap: resolvedLegacyDepth,
             depthArchive: depthArchive,
             request: request,
             progress: progress,
             breadcrumb: breadcrumb,
             demosaicMilliseconds: demosaicMilliseconds
+        )
+        return Self.replacingDepth(in: rendered, with: resolvedLegacyDepth ?? rendered.depthMap)
+    }
+
+    /// Migrates a cached full-sensor raw-orientation depth map to the upright cropped working
+    /// frame. Maps already in cropped working coordinates pass through untouched.
+    private static func migrateCachedDepthIfNeeded(
+        _ map: MetricDepthMap,
+        geometry: CaptureCropGeometry
+    ) -> MetricDepthMap {
+        if map.matchesCroppedFrame(geometry) {
+            return map
+        }
+        let rect = geometry.normalizedRect
+        let swapsAxes = geometry.rotationSteps % 2 == 1
+        let nativeWidth = Double(swapsAxes ? map.height : map.width)
+        let nativeHeight = Double(swapsAxes ? map.width : map.height)
+        let cropWidth = max(Int((nativeWidth * Double(rect.width)).rounded()), 1)
+        let cropHeight = max(Int((nativeHeight * Double(rect.height)).rounded()), 1)
+        return AspectCropper.cropDepthMap(
+            map,
+            geometry: geometry,
+            outputWidth: cropWidth,
+            outputHeight: cropHeight
+        )
+    }
+
+    private static func replacingDepth(
+        in rendered: MasterRenderResult,
+        with depthMap: MetricDepthMap?
+    ) -> MasterRenderResult {
+        MasterRenderResult(
+            mode: rendered.mode,
+            width: rendered.width,
+            height: rendered.height,
+            displayTexture: rendered.displayTexture,
+            linearOutTexture: rendered.linearOutTexture,
+            cgImage: rendered.cgImage,
+            encodedData: rendered.encodedData,
+            filmRender: rendered.filmRender,
+            optical: rendered.optical,
+            depthSource: rendered.depthSource,
+            depthMap: depthMap,
+            refinedDepthMap: rendered.refinedDepthMap,
+            opticalMilliseconds: rendered.opticalMilliseconds,
+            filmMilliseconds: rendered.filmMilliseconds,
+            totalMilliseconds: rendered.totalMilliseconds,
+            pipelineTag: rendered.pipelineTag
         )
     }
 
@@ -584,7 +622,9 @@ final class MasterRenderCoordinator: Sendable {
             focusPointNormalized: nil,
             fullFrameFocalLength35mm: request.fullFrameFocalLength35mm,
             guidedDepthUpsampleEnabled: request.guidedDepthUpsampleEnabled,
-            guidedDepthUpsampleStrength: request.guidedDepthUpsampleStrength
+            guidedDepthUpsampleStrength: request.guidedDepthUpsampleStrength,
+            applyOptical: request.applyOptical,
+            applyFilm: request.applyFilm
         )
     }
 
@@ -598,8 +638,32 @@ final class MasterRenderCoordinator: Sendable {
         breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
+        // Lens: None / Film: None pipeline bypass. Optical23 (depth + bokeh + finishing) is skipped
+        // when `applyOptical == false`; Film V2 is skipped when `applyFilm == false`; both off
+        // produces a clean neutral sRGB export straight from the demosaiced linear frame.
         switch request.mode {
         case .filmOnly:
+            if !request.applyFilm && !request.applyOptical {
+                return try await runNeutral(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    request: request,
+                    demosaicMilliseconds: demosaicMilliseconds,
+                    breadcrumb: breadcrumb
+                )
+            }
+            if !request.applyFilm {
+                return try await runOpticalOnly(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    depthMap: depthMap,
+                    depthArchive: depthArchive,
+                    request: request,
+                    progress: progress,
+                    breadcrumb: breadcrumb,
+                    demosaicMilliseconds: demosaicMilliseconds
+                )
+            }
             return try await runFilmOnly(
                 inputTexture: inputTexture,
                 metadata: metadata,
@@ -608,6 +672,15 @@ final class MasterRenderCoordinator: Sendable {
                 breadcrumb: breadcrumb
             )
         case .opticalOnly:
+            if !request.applyOptical {
+                return try await runNeutral(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    request: request,
+                    demosaicMilliseconds: demosaicMilliseconds,
+                    breadcrumb: breadcrumb
+                )
+            }
             return try await runOpticalOnly(
                 inputTexture: inputTexture,
                 metadata: metadata,
@@ -619,6 +692,36 @@ final class MasterRenderCoordinator: Sendable {
                 demosaicMilliseconds: demosaicMilliseconds
             )
         case .cinemaFull:
+            if !request.applyOptical && !request.applyFilm {
+                return try await runNeutral(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    request: request,
+                    demosaicMilliseconds: demosaicMilliseconds,
+                    breadcrumb: breadcrumb
+                )
+            }
+            if !request.applyOptical {
+                return try await runFilmOnly(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    request: request,
+                    demosaicMilliseconds: demosaicMilliseconds,
+                    breadcrumb: breadcrumb
+                )
+            }
+            if !request.applyFilm {
+                return try await runOpticalOnly(
+                    inputTexture: inputTexture,
+                    metadata: metadata,
+                    depthMap: depthMap,
+                    depthArchive: depthArchive,
+                    request: request,
+                    progress: progress,
+                    breadcrumb: breadcrumb,
+                    demosaicMilliseconds: demosaicMilliseconds
+                )
+            }
             return try await runCinemaFull(
                 inputTexture: inputTexture,
                 metadata: metadata,
@@ -630,6 +733,96 @@ final class MasterRenderCoordinator: Sendable {
                 demosaicMilliseconds: demosaicMilliseconds
             )
         }
+    }
+
+    /// Clean neutral pass-through (Lens: None + Film: None): linear demosaic → working crop →
+    /// sRGB OETF → CGImage/encode. No depth inference, no Optical23, no Film V2.
+    private func runNeutral(
+        inputTexture: sending MTLTexture,
+        metadata: CaptureMetadata?,
+        request: RenderRequest,
+        demosaicMilliseconds: Double,
+        breadcrumb: (@Sendable (String) -> Void)?
+    ) async throws -> MasterRenderResult {
+        breadcrumb?("encode")
+        let start = ContinuousClock.now
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw MasterRenderError.metalUnavailable
+        }
+        let resized: (rgb: [Float], width: Int, height: Int)
+        do {
+            let edge = max(inputTexture.width, inputTexture.height)
+            resized = try await opticalPipeline.readDownsampledTextureRGB(
+                inputTexture,
+                maxLongEdge: max(edge, 1)
+            )
+        } catch {
+            throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        let placeholderTexture = try Self.makeLinearTexture(
+            rgb: [0, 0, 0],
+            width: 1,
+            height: 1,
+            device: device
+        )
+        let displayRGB = resized.rgb
+            .map(Self.linearToSRGB)
+            .map(PhotoKitSaver.sanitizedDisplayValue)
+        let cgImage: CGImage
+        do {
+            cgImage = try autoreleasepool {
+                try PhotoKitSaver.makeSRGBImage(
+                    fromRGB: displayRGB,
+                    width: resized.width,
+                    height: resized.height
+                )
+            }
+        } catch {
+            throw MasterRenderError.encodingFailed
+        }
+        let encodedData: Data? = try autoreleasepool {
+            guard let metadata else { return nil }
+            let tag = FilmExifTag(
+                lensId: metadata.lensID,
+                filmStockId: CameraNoneSelection.id,
+                printStock: CameraNoneSelection.displayName,
+                printerLightsRGB: [25.0, 25.0, 25.0],
+                pipeline: "Neutral"
+            )
+            return try PhotoKitSaver.encodeImageWithMetadata(
+                displayRGB: displayRGB,
+                width: resized.width,
+                height: resized.height,
+                metadata: metadata,
+                filmTag: tag
+            )
+        }
+        let total = demosaicMilliseconds + OpticalPipeline.milliseconds(from: start, to: ContinuousClock.now)
+        return MasterRenderResult(
+            mode: request.mode,
+            width: resized.width,
+            height: resized.height,
+            displayTexture: placeholderTexture,
+            linearOutTexture: placeholderTexture,
+            cgImage: cgImage,
+            encodedData: encodedData,
+            filmRender: nil,
+            optical: nil,
+            depthSource: nil,
+            depthMap: nil,
+            refinedDepthMap: nil,
+            opticalMilliseconds: 0,
+            filmMilliseconds: 0,
+            totalMilliseconds: total,
+            pipelineTag: "Neutral"
+        )
+    }
+
+    /// Pure linear → sRGB display encoding (OETF) used by the neutral bypass export.
+    static func linearToSRGB(_ value: Float) -> Float {
+        let clamped = min(max(value.isFinite ? value : 0, 0), 1)
+        if clamped <= 0.0031308 { return clamped * 12.92 }
+        return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055
     }
 
     private func runFilmOnly(
@@ -739,9 +932,9 @@ final class MasterRenderCoordinator: Sendable {
         let encodedData: Data? = try autoreleasepool {
             guard let metadata else { return nil }
             let filmTag = FilmExifTag(
-                lensId: metadata.lensID,
-                filmStockId: request.stock.id,
-                printStock: request.stock.printStock.name,
+                lensId: request.applyOptical ? metadata.lensID : CameraNoneSelection.id,
+                filmStockId: request.applyFilm ? request.stock.id : CameraNoneSelection.id,
+                printStock: request.applyFilm ? request.stock.printStock.name : CameraNoneSelection.displayName,
                 printerLightsRGB: [25.0, 25.0, 25.0],
                 pipeline: PipelineMode.opticalOnly.pipelineTag
             )

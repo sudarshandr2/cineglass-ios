@@ -130,18 +130,23 @@ kernel void specularDetectKernel(
         }
     }
 
-    // Stage 9A.2 foreground purity gate: a foreground specular point may only come from
-    // PURE foreground interior. Any pixel whose 3x3 neighbourhood touches a CoC or layer
-    // discontinuity is rejected, so bright backlit background/window light leaking across
-    // an imprecise depth or layer mask can never be detected as a foreground highlight and
-    // splatted with the foreground PSF at a giant radius.
+    // Stage 9D-Fix-1 foreground discontinuity gate: a foreground specular point may only
+    // come from PURE foreground interior. Reject any pixel whose 5x5 neighbourhood touches a
+    // background CoC / foreign layer OR a sharp CoC jump, so foreground silhouette edges never
+    // grow beaded white dots and bright background light leaking across a depth mask can never
+    // be splatted with the foreground PSF.
     if (u.image.w != 0u) {
-        for (int dy = -1; dy <= 1; ++dy) {
+        float maxCoCJump = max(1.0f, 0.25f * fabs(coc));
+        for (int dy = -2; dy <= 2; ++dy) {
             int sy = clamp(y + dy, 0, h - 1);
-            for (int dx = -1; dx <= 1; ++dx) {
+            for (int dx = -2; dx <= 2; ++dx) {
                 int sx = clamp(x + dx, 0, w - 1);
                 uint2 neighbor = uint2(uint(sx), uint(sy));
-                if (!(cocTexture.read(neighbor).r < -cocGate)) {
+                float neighborCoc = cocTexture.read(neighbor).r;
+                if (!(neighborCoc < -cocGate)) {
+                    return;
+                }
+                if (fabs(neighborCoc - coc) > maxCoCJump) {
                     return;
                 }
                 if (u.extra.x > 0.5f && layerTexture.read(neighbor).r != u.kernelParams.w) {
@@ -162,6 +167,53 @@ kernel void specularDetectKernel(
         return;
     }
 
+    // Stage 9D-Fix background discontinuity gate: a background specular point on a bright wall
+    // must come from PURE background interior. Reject any candidate whose 11x11 neighbourhood
+    // (the full RL patch radius) touches a foreground / opposite-sign CoC or a sharp CoC jump,
+    // so removing/RL-refining a bright point near a dark foreground silhouette can never carve
+    // dark crusty stippling into the blurred wall.
+    if (u.image.w == 0u) {
+        float maxBgCoCJump = max(1.0f, 0.25f * fabs(coc));
+        const int bgGateRadius = 5;
+        for (int dy = -bgGateRadius; dy <= bgGateRadius; ++dy) {
+            int sy = clamp(y + dy, 0, h - 1);
+            for (int dx = -bgGateRadius; dx <= bgGateRadius; ++dx) {
+                int sx = clamp(x + dx, 0, w - 1);
+                float neighborCoc = cocTexture.read(uint2(uint(sx), uint(sy))).r;
+                if (!(neighborCoc > cocGate)) {
+                    return;
+                }
+                if (fabs(neighborCoc - coc) > maxBgCoCJump) {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Local peak isolation: reject broad bright plateaus (flat sky, window mesh holes, bright
+    // silhouette fringes). A real point highlight has a compact core; extended bright regions
+    // saturate the 7x7 neighbourhood and are rejected before LoG/NMS.
+    int nearPeak = 0;
+    for (int dy = -3; dy <= 3; ++dy) {
+        int sy = y + dy;
+        if (sy < 0 || sy >= h) {
+            continue;
+        }
+        for (int dx = -3; dx <= 3; ++dx) {
+            int sx = x + dx;
+            if (sx < 0 || sx >= w || (dx == 0 && dy == 0)) {
+                continue;
+            }
+            float neighborLuma = lumaTexture.read(uint2(uint(sx), uint(sy))).r;
+            if (neighborLuma >= 0.6f * luma) {
+                nearPeak += 1;
+            }
+        }
+    }
+    if (nearPeak > 12) {
+        return;
+    }
+
     // LoG blob response rejects straight ridges (neon lines) while keeping dots.
     float logSigma = max(u.thresholds.w, 0.3f);
     int xm = max(x - 1, 0);
@@ -179,7 +231,9 @@ kernel void specularDetectKernel(
         return;
     }
 
-    // Local maximum over (2*nmsRadius+1)^2.
+    // Local maximum over (2*nmsRadius+1)^2 with equal-plateau tie-break: only the raster-first
+    // pixel of a flat equal-luma plateau survives, so one bright mesh hole / sky patch can
+    // never emit hundreds of duplicate points.
     int nmsRadius = int(u.kernelParams.x);
     for (int dy = -nmsRadius; dy <= nmsRadius; ++dy) {
         int sy = min(max(y + dy, 0), h - 1);
@@ -189,7 +243,10 @@ kernel void specularDetectKernel(
             }
             int sx = min(max(x + dx, 0), w - 1);
             float neighbor = lumaTexture.read(uint2(uint(sx), uint(sy))).r;
-            if (neighbor > luma + 1e-9f) {
+            if (neighbor > luma + 1e-6f) {
+                return;
+            }
+            if (fabs(neighbor - luma) <= 1e-6f && (sy < y || (sy == y && sx < x))) {
                 return;
             }
         }

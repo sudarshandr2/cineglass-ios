@@ -52,6 +52,17 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     var filmStockId: String
     var labTimingOverrides: LabTimingOverrides
     var pipelineMode: PipelineMode
+    /// Slice 9D: capture & processing mode restored from the `PHAdjustmentData` vault or capture
+    /// session (optional so every legacy `session.json` decodes cleanly without a mode).
+    var captureMode: CaptureProcessingMode?
+    /// Two clean user-facing modes (`film` / `normal`). Optional so legacy `session.json` files
+    /// (written before the two-mode taxonomy) decode cleanly; backward-compatible decoding maps
+    /// every legacy `captureMode` identifier onto `.film` / `.normal`.
+    var cameraMode: CameraMode?
+    /// Slice 9D: Photos asset `localIdentifier` linked to this session (saved capture or imported
+    /// photo) so Darkroom exports re-edit that exact asset via `PHContentEditingOutput` instead of
+    /// creating duplicate library entries. Optional for legacy `session.json` decoding.
+    var photosAssetIdentifier: String?
     var captureMetadata: CaptureMetadata
     /// Primary render source format (`raw.dng` for RAW captures; `source.*` for imports).
     var sourceFormat: SourceFormat
@@ -89,6 +100,9 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         filmStockId: String,
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
         pipelineMode: PipelineMode = .cinemaFull,
+        captureMode: CaptureProcessingMode? = nil,
+        cameraMode: CameraMode? = nil,
+        photosAssetIdentifier: String? = nil,
         captureMetadata: CaptureMetadata,
         sourceFormat: SourceFormat,
         companionFormat: SourceFormat? = nil,
@@ -114,6 +128,9 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         self.filmStockId = filmStockId
         self.labTimingOverrides = labTimingOverrides
         self.pipelineMode = pipelineMode
+        self.captureMode = captureMode
+        self.cameraMode = cameraMode ?? captureMode.map(CameraMode.init(legacyProcessingMode:))
+        self.photosAssetIdentifier = photosAssetIdentifier
         self.captureMetadata = captureMetadata
         self.sourceFormat = sourceFormat
         self.companionFormat = companionFormat
@@ -133,7 +150,7 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, createdAt, updatedAt, lastAccessedAt
         case lensId, aperture, focusPoint, focusDistanceMeters
-        case filmStockId, labTimingOverrides, pipelineMode, captureMetadata
+        case filmStockId, labTimingOverrides, pipelineMode, captureMode, cameraMode, photosAssetIdentifier, captureMetadata
         case sourceFormat, companionFormat, pixelWidth, pixelHeight, depthSource
         case depthTelemetry
         case filmEditSidecar
@@ -154,6 +171,14 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         filmStockId = try container.decode(String.self, forKey: .filmStockId)
         labTimingOverrides = try container.decodeIfPresent(LabTimingOverrides.self, forKey: .labTimingOverrides) ?? LabTimingOverrides()
         pipelineMode = try container.decodeIfPresent(PipelineMode.self, forKey: .pipelineMode) ?? .cinemaFull
+        let legacyMode = try container.decodeIfPresent(CaptureProcessingMode.self, forKey: .captureMode)
+        captureMode = legacyMode
+        if let decodedCameraMode = try container.decodeIfPresent(CameraMode.self, forKey: .cameraMode) {
+            cameraMode = decodedCameraMode
+        } else {
+            cameraMode = legacyMode.map(CameraMode.init(legacyProcessingMode:))
+        }
+        photosAssetIdentifier = try container.decodeIfPresent(String.self, forKey: .photosAssetIdentifier)
         captureMetadata = try container.decode(CaptureMetadata.self, forKey: .captureMetadata)
         sourceFormat = try container.decode(SourceFormat.self, forKey: .sourceFormat)
         companionFormat = try container.decodeIfPresent(SourceFormat.self, forKey: .companionFormat)
@@ -191,6 +216,9 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         try container.encode(filmStockId, forKey: .filmStockId)
         try container.encode(labTimingOverrides, forKey: .labTimingOverrides)
         try container.encode(pipelineMode, forKey: .pipelineMode)
+        try container.encodeIfPresent(captureMode, forKey: .captureMode)
+        try container.encodeIfPresent(cameraMode, forKey: .cameraMode)
+        try container.encodeIfPresent(photosAssetIdentifier, forKey: .photosAssetIdentifier)
         try container.encode(captureMetadata, forKey: .captureMetadata)
         try container.encode(sourceFormat, forKey: .sourceFormat)
         try container.encodeIfPresent(companionFormat, forKey: .companionFormat)

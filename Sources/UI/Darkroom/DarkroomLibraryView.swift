@@ -194,7 +194,7 @@ struct DarkroomLibraryView: View {
     }
 
     private func lensEngraving(for lensId: String) -> String {
-        darkroom.lenses.first(where: { $0.id == lensId })?.engravingLabel ?? lensId
+        darkroom.lensDisplayName(for: lensId)
     }
 
     private func stockBadge(for stockId: String) -> String {

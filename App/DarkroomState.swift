@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import UIKit
 
-/// Exact capture-time look and framing snapshot passed from `AppState.makeDarkroomLaunch()`.
+/// Exact capture-time look and framing snapshot passed to the Darkroom launch (Gallery session open / Deep links).
 ///
 /// The Darkroom must open on the capture's **actual** lens, aperture, film stock, pipeline mode,
 /// aspect ratio and Film Lab overrides — never on constructor defaults or a signature preset —
@@ -21,6 +21,10 @@ struct DarkroomLaunchSnapshot: Sendable, Equatable {
     let physicalCameraBaseFocalMm: Double
     let cropZoomFactor: Double
     let lensNativeGuide: String
+    /// Slice 9D: canonical capture mode shown in the Darkroom metadata pill before the record lands.
+    var captureMode: CaptureProcessingMode = .nativeFilm
+    /// Two clean user-facing modes (`Film` / `Normal`).
+    var cameraMode: CameraMode = .film
 }
 
 /// MainActor coordinator for the Stage 7 Darkroom editor.
@@ -125,6 +129,13 @@ final class DarkroomState {
     var focusDistanceMeters: Double?
     var selectedFilmStockId: String
     var pipelineMode: PipelineMode = .cinemaFull
+    /// Slice 9D: canonical capture mode restored from the `PHAdjustmentData` vault / saved session.
+    private(set) var captureMode: CaptureProcessingMode?
+    /// Two clean user-facing modes (`Film` / `Normal`), legacy-decoded from old session records.
+    private(set) var cameraMode: CameraMode?
+    /// Photos asset local identifier when the open session came from the Photos library — Darkroom
+    /// exports update that asset in place through `PHContentEditingOutput` (no duplicates).
+    private(set) var sourcePhotoAssetIdentifier: String?
 
     // Film Lab (Film V2) — non-optional UI mirrors; `*IsManual == false` ⇒ automatic timing.
     var negativeExposureIsManual = false
@@ -193,6 +204,7 @@ final class DarkroomState {
     @ObservationIgnored private var lastPersistedSessionId: UUID?
     /// Capture snapshot applied at launch until the persisted session record takes over.
     @ObservationIgnored private var launchSnapshot: DarkroomLaunchSnapshot?
+    @ObservationIgnored private var launchPhotosAssetIdentifier: String?
     @ObservationIgnored private var previewGradeGeneration = 0
 
     init(
@@ -237,16 +249,41 @@ final class DarkroomState {
 
     // MARK: - Derived state
 
+    /// `nil` when the Darkroom Lens picker is the explicit `None` bypass option.
     var selectedLens: LensProfile? {
-        lenses.first { $0.id == selectedLensId }
+        guard !CameraNoneSelection.isNone(selectedLensId) else { return nil }
+        return lenses.first { $0.id == selectedLensId }
             ?? lensCatalog.first { $0.id == selectedLensId }
-            ?? lenses.first
     }
 
     /// Active film stock bound directly by `FilmStockProfile.id` (no silent vision3 fallback).
+    /// `nil` when the Darkroom Film picker is the explicit `None` bypass option.
     var selectedFilmStock: FilmStockProfile? {
-        filmCatalog.first { $0.id == selectedFilmStockId }
+        guard !CameraNoneSelection.isNone(selectedFilmStockId) else { return nil }
+        return filmCatalog.first { $0.id == selectedFilmStockId }
             ?? filmStocks.first { $0.id == selectedFilmStockId }
+    }
+
+    /// `true` when the Darkroom Lens picker is set to None (skip Optical23 depth/bokeh passes).
+    var isLensNoneSelected: Bool {
+        CameraNoneSelection.isNone(selectedLensId)
+    }
+
+    /// `true` when the Darkroom Film picker is set to None (skip Film V2 emulsion/grain/halation).
+    var isFilmNoneSelected: Bool {
+        CameraNoneSelection.isNone(selectedFilmStockId)
+    }
+
+    /// Human-readable lens catalog `displayName` for a persisted `lensId` — Recent Sessions and
+    /// library rows must never show raw snake_case storage identifiers like `nikon_afs_28_f14e`.
+    func lensDisplayName(for lensId: String) -> String {
+        if CameraNoneSelection.isNone(lensId) {
+            return CameraNoneSelection.displayName
+        }
+        if let lens = lensCatalog.first(where: { $0.id == lensId }) ?? lenses.first(where: { $0.id == lensId }) {
+            return lens.displayName
+        }
+        return lensId
     }
 
     var hasActiveSession: Bool {
@@ -313,8 +350,10 @@ final class DarkroomState {
         initialPreviewJPEGData: Data? = nil,
         pendingCaptureSequence: Int? = nil,
         launchSnapshot: DarkroomLaunchSnapshot? = nil,
+        photosAssetIdentifier: String? = nil,
         resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
     ) async {
+        launchPhotosAssetIdentifier = photosAssetIdentifier
         if !hasStarted {
             hasStarted = true
             await modelInstaller.start()
@@ -340,7 +379,7 @@ final class DarkroomState {
             pendingSessionPollTask = nil
             pendingCapturePreviewImage = nil
             isAwaitingCaptureSession = false
-            await openSession(id: initialSessionId)
+            await openSession(id: initialSessionId, photoAssetIdentifier: photosAssetIdentifier)
             return
         }
         // Stage 9C: tapped immediately after the shutter while the capture job is still
@@ -376,6 +415,8 @@ final class DarkroomState {
         aperture = min(max(snapshot.aperture, range.lowerBound), range.upperBound)
         selectedFilmStockId = snapshot.filmStockId
         pipelineMode = snapshot.pipelineMode
+        captureMode = snapshot.captureMode
+        cameraMode = snapshot.cameraMode
         selectedAspectRatio = snapshot.aspectRatio
         exportOrientation = snapshot.exportOrientation
         applyLabSettings(snapshot.filmLab)
@@ -443,7 +484,10 @@ final class DarkroomState {
             guard !Task.isCancelled, let self else { return }
             self.pendingSessionPollTask = nil
             if let resolvedSessionId {
-                await self.openSession(id: resolvedSessionId)
+                await self.openSession(
+                    id: resolvedSessionId,
+                    photoAssetIdentifier: self.launchPhotosAssetIdentifier
+                )
                 if self.activeSessionId != resolvedSessionId {
                     self.clearPendingCapturePreview()
                 }
@@ -488,12 +532,13 @@ final class DarkroomState {
 
     /// Loads a saved session (record, original bytes, cached depth map, preview) and starts its
     /// first interactive render. Cached depth is reused immediately — no CoreML re-run on edit.
-    func openSession(id: UUID) async {
+    func openSession(id: UUID, photoAssetIdentifier: String? = nil) async {
         previewTask?.cancel()
         previewGeneration += 1
         openGeneration += 1
         let generation = openGeneration
         isOpeningSession = true
+        sourcePhotoAssetIdentifier = photoAssetIdentifier
         previewErrorMessage = nil
         errorMessage = nil
         exportErrorMessage = nil
@@ -507,6 +552,9 @@ final class DarkroomState {
             let loaded = try await sessionStore.loadSession(id: id)
             guard generation == openGeneration else { return }
             applyLoadedSession(loaded)
+            // Slice 9D: keep the Photos asset link — explicit launch link first, otherwise the
+            // identifier persisted on the session record (set after the capture's Photos save).
+            sourcePhotoAssetIdentifier = photoAssetIdentifier ?? loaded.record.photosAssetIdentifier
             await loadDisplayImages(for: loaded, generation: generation)
             guard generation == openGeneration else { return }
             if coordinator != nil {
@@ -527,6 +575,10 @@ final class DarkroomState {
         openGeneration += 1
         activeSessionId = nil
         activeRecord = nil
+        sourcePhotoAssetIdentifier = nil
+        launchPhotosAssetIdentifier = nil
+        captureMode = nil
+        cameraMode = nil
         activeSourceData = nil
         activeCompanionData = nil
         activeBaseMetadata = nil
@@ -585,6 +637,8 @@ final class DarkroomState {
         resolvedFocusDistanceMeters = record.focusDistanceMeters
         selectedFilmStockId = record.filmStockId
         pipelineMode = record.pipelineMode
+        captureMode = record.captureMode
+        cameraMode = record.cameraMode
         selectedAspectRatio = record.aspectRatio
         exportOrientation = record.captureOrientation
         sceneIlluminantKelvinOverride = record.labTimingOverrides.sceneIlluminantKelvinOverride.map(Double.init)
@@ -688,10 +742,22 @@ final class DarkroomState {
     }
 
     func selectLens(id: String) {
+        if CameraNoneSelection.isNone(id) {
+            selectLensNone()
+            return
+        }
         guard let lens = lensCatalog.first(where: { $0.id == id }) ?? lenses.first(where: { $0.id == id }) else {
             return
         }
         selectLens(lens)
+    }
+
+    /// Explicit `Lens: None` in the Darkroom — skips Optical23 depth/bokeh/vignette/CA on export
+    /// unless the user picks a Lens again.
+    func selectLensNone() {
+        guard selectedLensId != CameraNoneSelection.id else { return }
+        selectedLensId = CameraNoneSelection.id
+        haptics.play(.manualTick)
     }
 
     /// Clamps the virtual aperture to the active lens's range (`open stop ... f/16`).
@@ -787,6 +853,9 @@ final class DarkroomState {
     private func fallbackCroppedDepthPreview() -> MetricDepthMap? {
         guard let map = depthMap, map.width > 0, map.height > 0 else { return nil }
         guard let geometry = activeCropGeometry else { return map }
+        if map.matchesCroppedFrame(geometry) {
+            return map
+        }
         let longEdge = max(geometry.outputWidth, geometry.outputHeight)
         let scale = min(1.0, Double(DepthMapVisualizer.maximumLongEdge) / Double(max(longEdge, 1)))
         let width = max(Int((Double(geometry.outputWidth) * scale).rounded()), 1)
@@ -801,12 +870,25 @@ final class DarkroomState {
 
     /// Binds any of the 23 calibrated film stocks by `FilmStockProfile.id` (stocks 5–23 included).
     func selectFilmStock(id: String) {
+        if CameraNoneSelection.isNone(id) {
+            selectFilmStockNone()
+            return
+        }
         guard let stock = filmCatalog.first(where: { $0.id == id })
             ?? filmStocks.first(where: { $0.id == id }),
               selectedFilmStockId != id else { return }
         selectedFilmStockId = id
         negativeFadeEnabled = stock.negativeFade.enabled
         printFadeEnabled = stock.printFade.enabled
+        haptics.play(.manualTick)
+    }
+
+    /// Explicit `Film: None` in the Darkroom — clean neutral output (no LUT/emulsion/grain/halation).
+    func selectFilmStockNone() {
+        guard selectedFilmStockId != CameraNoneSelection.id else { return }
+        selectedFilmStockId = CameraNoneSelection.id
+        negativeFadeEnabled = false
+        printFadeEnabled = false
         haptics.play(.manualTick)
     }
 
@@ -840,13 +922,15 @@ final class DarkroomState {
 
     /// Applies a saved recipe to the current session and preview.
     func applyRecipe(_ recipe: CineGlassRecipe) {
-        if lensCatalog.contains(where: { $0.id == recipe.lensId })
+        if CameraNoneSelection.isNone(recipe.lensId)
+            || lensCatalog.contains(where: { $0.id == recipe.lensId })
             || lenses.contains(where: { $0.id == recipe.lensId }) {
             selectedLensId = recipe.lensId
         }
         let range = CameraControlState.apertureRange(for: selectedLens)
         aperture = min(max(recipe.aperture, range.lowerBound), range.upperBound)
-        if filmCatalog.contains(where: { $0.id == recipe.filmStockId })
+        if CameraNoneSelection.isNone(recipe.filmStockId)
+            || filmCatalog.contains(where: { $0.id == recipe.filmStockId })
             || filmStocks.contains(where: { $0.id == recipe.filmStockId }) {
             selectedFilmStockId = recipe.filmStockId
         }
@@ -932,7 +1016,14 @@ final class DarkroomState {
 
     /// Imports photo bytes picked via `PhotosPicker` (ProRAW DNG, HEIF, or JPEG) as a new
     /// non-destructive session and opens it in the editor.
-    func importPhoto(data: Data) async {
+    ///
+    /// Slice 9D vault restore: when the Photos asset carries CineGlass `PHAdjustmentData`, the
+    /// exact lens / aperture / film stock / mode / Film Lab / FramingGeometry are restored and the
+    /// linked vault RAW + depth sidecars are resolved (opening the existing vault session when its
+    /// sidecars are still present, or re-importing the Photos base image with the restored look
+    /// when local vault files were purged). Missing / foreign / version-mismatched adjustment data
+    /// opens cleanly as a standard non-destructive edit.
+    func importPhoto(data: Data, assetIdentifier: String? = nil) async {
         guard !data.isEmpty else {
             errorMessage = "Couldn't read the selected photo."
             return
@@ -941,50 +1032,197 @@ final class DarkroomState {
         isImportingPhoto = true
         errorMessage = nil
         defer { isImportingPhoto = false }
+        var inspection: PhotoKitAdjustmentInspection?
+        if let assetIdentifier {
+            inspection = await photoSaver.inspectAdjustment(
+                forAssetIdentifier: assetIdentifier,
+                sessionStore: sessionStore
+            )
+        }
+        let restoredPayload = inspection?.decodeResult.restoredPayload
+        if let restoredPayload, let sessionUUID = UUID(uuidString: restoredPayload.sessionID),
+           let loaded = try? await sessionStore.loadSession(id: sessionUUID) {
+            await refreshLibrary()
+            await openSession(id: loaded.record.id, photoAssetIdentifier: assetIdentifier)
+            logVaultLoad(
+                assetIdentifier: assetIdentifier,
+                restored: true,
+                sidecars: inspection?.sidecars ?? .none
+            )
+            return
+        }
         let info = await PhotoImportInspector.shared.inspect(data)
             ?? PhotoImportInfo(pixelWidth: 0, pixelHeight: 0, focalLength35mm: nil)
-        guard let lens = selectedLens ?? lenses.first else { return }
-        let focal35 = info.focalLength35mm ?? lens.equivalentFocalLength35mm
+        let fallbackLens = selectedLens ?? lenses.first
+        let restoredLens: LensProfile? = restoredPayload.flatMap { payload in
+            lensCatalog.first(where: { $0.id == payload.lensID })
+                ?? lenses.first(where: { $0.id == payload.lensID })
+        }
+        let lensResolution = Self.resolvedImportLens(
+            restoredLensID: restoredPayload?.lensID,
+            restoredLens: restoredLens,
+            fallbackLens: fallbackLens
+        )
+        let metadataLens = lensResolution.lens ?? lenses.first ?? lensCatalog.first
+        guard let metadataLens else { return }
+        let focal35 = restoredPayload?.targetFocalLengthMm
+            ?? info.focalLength35mm
+            ?? metadataLens.equivalentFocalLength35mm
+        let aperture = restoredPayload?.aperture
+            ?? lensResolution.lens?.defaultAperture
+            ?? selectedLens?.defaultAperture
+            ?? metadataLens.defaultAperture
+        let resolvedFilmStockID = restoredPayload?.filmStockID
+            ?? selectedFilmStock?.id
+            ?? selectedFilmStockId
+        let filmStockID = resolvedFilmStockID.isEmpty ? CameraNoneSelection.id : resolvedFilmStockID
         let shutter = CameraControlState.defaultShutterSeconds
         let iso = CameraControlState.defaultISO
         let baseMetadata = CaptureMetadata(
-            lensID: lens.id,
-            lensEngraving: lens.engravingLabel,
+            lensID: lensResolution.lensID,
+            lensEngraving: lensResolution.lens?.engravingLabel ?? CameraNoneSelection.displayName,
             exifFocalLength35mm: focal35,
             hardwareZoomFactor: 1.0,
-            aperture: lens.defaultAperture,
+            aperture: aperture,
             shutterSeconds: shutter,
             iso: iso,
-            ev100: Self.ev100(aperture: lens.defaultAperture, shutterSeconds: shutter, iso: iso),
+            ev100: Self.ev100(aperture: aperture, shutterSeconds: shutter, iso: iso),
             focusMode: .auto,
-            focusDistanceMeters: nil,
+            focusDistanceMeters: restoredPayload?.focusDistanceMeters,
             whiteBalanceKelvin: nil,
             whiteBalanceTint: nil,
             timestamp: Date()
         )
         do {
-            let importOrientation: CameraInterfaceOrientation = info.pixelWidth > info.pixelHeight ? .landscapeRight : .portrait
+            let importOrientation = restoredPayload?.captureOrientation
+                ?? (info.pixelWidth > info.pixelHeight ? .landscapeRight : .portrait)
             let record = try await sessionStore.importPhotoSession(
                 imageData: data,
                 metadata: baseMetadata,
-                lensId: lens.id,
-                aperture: lens.defaultAperture,
-                filmStockId: selectedFilmStock?.id ?? selectedFilmStockId,
-                labTimingOverrides: LabTimingOverrides(),
-                pipelineMode: .cinemaFull,
+                lensId: lensResolution.lensID,
+                aperture: aperture,
+                filmStockId: filmStockID,
+                labTimingOverrides: restoredPayload?.filmLab.toOverrides() ?? LabTimingOverrides(),
+                pipelineMode: restoredPayload?.pipelineMode ?? .cinemaFull,
                 pixelWidth: info.pixelWidth,
                 pixelHeight: info.pixelHeight,
-                targetFocalLengthMm: focal35,
-                physicalCameraBaseFocalMm: focal35,
-                cropZoomFactor: 1.0,
-                aspectRatio: .native,
-                captureOrientation: importOrientation
+                targetFocalLengthMm: restoredPayload?.targetFocalLengthMm ?? focal35,
+                physicalCameraBaseFocalMm: restoredPayload?.physicalCameraBaseFocalMm ?? focal35,
+                cropZoomFactor: restoredPayload?.cropZoomFactor ?? 1.0,
+                aspectRatio: restoredPayload?.aspectRatio ?? .native,
+                captureOrientation: importOrientation,
+                focusPoint: restoredPayload?.focusPoint,
+                captureMode: restoredPayload?.captureMode,
+                cameraMode: (restoredPayload?.captureMode).map(CameraMode.init(legacyProcessingMode:))
             )
+            if let assetIdentifier {
+                _ = try? await sessionStore.setPhotosAssetIdentifier(id: record.id, assetIdentifier: assetIdentifier)
+            }
             await refreshLibrary()
-            await openSession(id: record.id)
+            await openSession(id: record.id, photoAssetIdentifier: assetIdentifier)
+            if inspection != nil {
+                logVaultLoad(
+                    assetIdentifier: assetIdentifier,
+                    restored: restoredPayload != nil,
+                    sidecars: .none
+                )
+            }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
+    }
+
+    /// Resolves the Lens selection for a Photos import / vault restore. An explicit `Lens: None`
+    /// restore payload always stays None (never falls back to a real lens profile).
+    nonisolated static func resolvedImportLens(
+        restoredLensID: String?,
+        restoredLens: LensProfile?,
+        fallbackLens: LensProfile?
+    ) -> (lensID: String, lens: LensProfile?) {
+        if let restoredLensID {
+            if CameraNoneSelection.isNone(restoredLensID) {
+                return (CameraNoneSelection.id, nil)
+            }
+            if let restoredLens {
+                return (restoredLens.id, restoredLens)
+            }
+        }
+        if let fallbackLens {
+            return (fallbackLens.id, fallbackLens)
+        }
+        return (CameraNoneSelection.id, nil)
+    }
+
+    /// Pure Lens/Film `None` bypass flags shared by Darkroom preview and export requests.
+    nonisolated static func renderBypassFlags(
+        lensID: String,
+        filmStockID: String
+    ) -> (applyOptical: Bool, applyFilm: Bool) {
+        (!CameraNoneSelection.isNone(lensID), !CameraNoneSelection.isNone(filmStockID))
+    }
+
+    /// Vault lifecycle telemetry for `PHAdjustmentData` restore (`vault:load`).
+    private func logVaultLoad(
+        assetIdentifier: String?,
+        restored: Bool,
+        sidecars: CineGlassAdjustmentPayload.SidecarAvailability
+    ) {
+        AppSessionLogger.shared.log(
+            .capture,
+            "vault:load assetId=\(assetIdentifier ?? "none") restored=\(restored) sidecars=\(sidecars.rawValue)",
+            flushImmediately: true
+        )
+    }
+
+    /// Builds the compact `PHAdjustmentData` recipe for a Darkroom export (references the vault
+    /// RAW / depth sidecars by `sessionID`; never embeds binaries).
+    private func makeExportAdjustmentPayload(sessionID: UUID) -> CineGlassAdjustmentPayload {
+        let sourceWidth = max(fullPixelWidth > 0 ? fullPixelWidth : (activeRecord?.pixelWidth ?? 1), 1)
+        let sourceHeight = max(fullPixelHeight > 0 ? fullPixelHeight : (activeRecord?.pixelHeight ?? 1), 1)
+        let geometry = FramingGeometry(
+            sensorSize: FramingGeometry.PixelSize(width: sourceWidth, height: sourceHeight),
+            deviceOrientation: exportOrientation,
+            lensCropZoom: capturedCropZoomFactor,
+            aspectRatio: selectedAspectRatio,
+            lensNativeGuide: capturedLensNativeGuide
+        )
+        let targetFocal = activeRecord?.targetFocalLengthMm
+            ?? launchSnapshot?.targetFocalLengthMm
+            ?? selectedLens?.equivalentFocalLength35mm
+            ?? 28
+        let physicalBase = activeRecord?.physicalCameraBaseFocalMm
+            ?? launchSnapshot?.physicalCameraBaseFocalMm
+            ?? targetFocal
+        let hasRaw = activeSourceFormat == .dng
+        let hasDepth = depthMap != nil || activeRecord?.depthSource != nil
+        let sidecars: CineGlassAdjustmentPayload.SidecarAvailability = {
+            switch (hasRaw, hasDepth) {
+            case (true, true): return .rawAndDepth
+            case (true, false): return .raw
+            case (false, true): return .depth
+            case (false, false): return .none
+            }
+        }()
+        return CineGlassAdjustmentPayload(
+            sessionID: sessionID.uuidString,
+            captureMode: captureMode ?? .nativeFilm,
+            lensID: selectedLensId,
+            aperture: aperture,
+            filmStockID: selectedFilmStockId,
+            printEmulation: selectedFilmStock?.printStock.name,
+            pipelineMode: pipelineMode,
+            filmLab: effectiveLabSettings,
+            framing: geometry,
+            focusPoint: focusPoint,
+            focusDistanceMeters: resolvedFocusDistanceMeters ?? focusDistanceMeters,
+            aspectRatio: selectedAspectRatio,
+            captureOrientation: exportOrientation,
+            targetFocalLengthMm: targetFocal,
+            physicalCameraBaseFocalMm: physicalBase,
+            cropZoomFactor: capturedCropZoomFactor,
+            sidecars: sidecars,
+            capturedAt: activeRecord?.createdAt
+        )
     }
 
     // MARK: - Debounced interactive preview
@@ -1010,9 +1248,13 @@ final class DarkroomState {
         guard generation == previewGeneration,
               let sessionId = activeSessionId,
               let coordinator,
-              let lens = selectedLens,
-              let stock = selectedFilmStock,
               let source = previewSource else {
+            return
+        }
+        // Lens: None / Film: None still renders — placeholder profiles carry the request ABI and
+        // the explicit `applyOptical` / `applyFilm` flags skip the bypassed stages.
+        guard let lens = selectedLens ?? lenses.first ?? lensCatalog.first,
+              let stock = selectedFilmStock ?? filmStocks.first ?? filmCatalog.first else {
             return
         }
         isRendering = true
@@ -1206,7 +1448,9 @@ final class DarkroomState {
             )
             return
         }
-        guard let sessionId = activeSessionId, let lens = selectedLens, let stock = selectedFilmStock,
+        guard let sessionId = activeSessionId,
+              let lens = selectedLens ?? lenses.first ?? lensCatalog.first,
+              let stock = selectedFilmStock ?? filmStocks.first ?? filmCatalog.first,
               let payload = makePayload() else {
             exportErrorMessage = "Open a session before exporting."
             AppSessionLogger.shared.log(
@@ -1226,10 +1470,24 @@ final class DarkroomState {
             "export:start session=\(sessionId.uuidString) lens=\(lens.id) aperture=\(String(format: "f/%.1f", aperture)) stock=\(stock.id) source=\(fullPixelWidth)x\(fullPixelHeight) tier=fullCinemaExport cap=\(exportCap)px cachedDepth=\(depthMap != nil) pipeline=\(pipelineMode.pipelineTag)",
             flushImmediately: true
         )
+        // Upgrade a low-resolution preview depth cache to the export bucket when the user selected
+        // a higher Depth Resolution preset (or Auto's export bucket exceeds the cached preview
+        // bucket), instead of upsampling a 640×360 map 6×–10× to 10–48 MP.
+        let upgradeDepthForExport = !isLensNoneSelected && shouldUpgradeDepthForExport()
+        if upgradeDepthForExport {
+            let cached = recordedDepthTelemetry?.inputResolution?.rawValue ?? "unknown"
+            let desired = desiredExportDepthFunction().rawValue
+            AppSessionLogger.shared.log(
+                .export,
+                "export:depth-upgrade cached=\(cached) export=\(desired)",
+                flushImmediately: true
+            )
+        }
         // Free the resident CoreML Depth Pro 2 model BEFORE `.fullCinemaExport` allocates
-        // full-resolution Metal textures: depth is already cached, so CoreML RAM never overlaps
-        // the optical/film render heaps.
-        if depthMap != nil {
+        // full-resolution Metal textures when no depth re-estimate is needed: CoreML RAM never
+        // overlaps the optical/film render heaps. When upgrading, the model stays loaded for the
+        // coordinator's export-resolution pass and is unloaded right after the guided pass.
+        if depthMap != nil && !upgradeDepthForExport {
             let estimator = DepthPro2CoreMLEstimator.shared
             await estimator.unloadModel()
             depthRuntime = await estimator.runtimeSnapshot()
@@ -1266,7 +1524,7 @@ final class DarkroomState {
             let result = try await coordinator.render(
                 payload: payload,
                 request: request,
-                cachedDepthMap: depthMap,
+                cachedDepthMap: upgradeDepthForExport ? nil : depthMap,
                 progress: { [weak self] event in
                     Task { @MainActor [weak self] in
                         self?.handleExportProgress(event, generation: generation)
@@ -1280,10 +1538,20 @@ final class DarkroomState {
                 "export:rendered \(result.width)x\(result.height) depth=\(result.depthSource?.rawValue ?? "none") optical=\(Int(result.opticalMilliseconds.rounded()))ms film=\(Int(result.filmMilliseconds.rounded()))ms total=\(Int(result.totalMilliseconds.rounded()))ms pipeline=\(result.pipelineTag)",
                 flushImmediately: true
             )
-            if let map = result.depthMap, depthMap == nil {
+            let storedDepthNeedsUpdate: Bool = {
+                guard let map = result.depthMap else { return false }
+                if depthMap == nil || upgradeDepthForExport { return true }
+                guard let existing = depthMap else { return true }
+                return map.width != existing.width
+                    || map.height != existing.height
+                    || map.source != existing.source
+            }()
+            if let map = result.depthMap, storedDepthNeedsUpdate {
+                let previousDepth = depthMap
+                let wasUpgrade = upgradeDepthForExport || previousDepth == nil
                 depthMap = map
                 depthSourceLabel = Self.depthSourceLabel(for: map.source)
-                if let telemetry = await currentDepthTelemetry(for: map) {
+                if let telemetry = await currentDepthTelemetry(for: map, reusingCachedDepth: false) {
                     recordedDepthTelemetry = telemetry
                 }
                 refreshFocusDistanceFromDepth()
@@ -1293,11 +1561,13 @@ final class DarkroomState {
                     depthMap: map,
                     telemetry: recordedDepthTelemetry
                 )
-                // A freshly estimated export depth map is now cached; drop CoreML RAM before
-                // encoding / saving the 24 MP master.
-                let estimator = DepthPro2CoreMLEstimator.shared
-                await estimator.unloadModel()
-                depthRuntime = await estimator.runtimeSnapshot()
+                // A freshly estimated / upgraded export depth map is now cached; drop CoreML RAM
+                // before encoding / saving the 24 MP master.
+                if wasUpgrade {
+                    let estimator = DepthPro2CoreMLEstimator.shared
+                    await estimator.unloadModel()
+                    depthRuntime = await estimator.runtimeSnapshot()
+                }
             }
             ActionBreadcrumb.write("export:encode")
             let printerLights = result.filmRender?.timing.printerLightsRGB
@@ -1308,13 +1578,57 @@ final class DarkroomState {
                 metadata: resolvedMetadata(lens: lens),
                 lens: lens,
                 stock: stock,
-                printerLights: printerLights
+                printerLights: printerLights,
+                lensIdOverride: isLensNoneSelected ? CameraNoneSelection.id : nil,
+                filmStockIdOverride: isFilmNoneSelected ? CameraNoneSelection.id : nil,
+                printStockOverride: isFilmNoneSelected ? CameraNoneSelection.displayName : nil
             )
             exportProgress = .savingPhase
             ActionBreadcrumb.write("export:save")
-            // Darkroom export never attaches RAW/Chromagraph bytes: the graded rendered
-            // Display P3 image is the sole primary `.photo` resource.
-            try await photoSaver.save(encodedData: exportData)
+            // Darkroom export never attaches RAW/Chromagraph bytes: the graded rendered Display P3
+            // image is the rendered `.photo` content written through `PHContentEditingOutput` with
+            // a fresh `CineGlassAdjustmentPayload` (updates the linked Photos asset in place when
+            // the session came from Photos, otherwise creates a new re-editable adjusted asset).
+            let adjustment = makeExportAdjustmentPayload(sessionID: sessionId)
+            // Base asset resources for the "asset missing from Photos" fallback: a real companion /
+            // source image as `.photo` and (for RAW sessions) the DNG as `.alternatePhoto`.
+            let fallbackBasePhoto: Data? = {
+                if let companion = activeCompanionData, !companion.isEmpty,
+                   PhotoKitSaver.encodedUniformTypeIdentifier(for: companion) != nil {
+                    return companion
+                }
+                if let source = activeSourceData, !source.isEmpty,
+                   PhotoKitSaver.encodedUniformTypeIdentifier(for: source) != nil {
+                    return source
+                }
+                return exportData
+            }()
+            let fallbackRawDNG: Data? = {
+                if let source = activeSourceData, PhotoKitSaver.isValidDNGContainer(source) {
+                    return source
+                }
+                return nil
+            }()
+            var existingAsset = sourcePhotoAssetIdentifier
+            // Immediate-open race: the capture's Photos save may have persisted the asset link on
+            // the vault record just after this editor loaded it — pick it up before exporting so
+            // the first re-export still edits the original asset instead of creating a duplicate.
+            if existingAsset == nil, let refreshed = await sessionStore.photosAssetIdentifier(for: sessionId) {
+                existingAsset = refreshed
+                sourcePhotoAssetIdentifier = refreshed
+            }
+            let outcome = try await photoSaver.saveEdit(
+                encodedData: exportData,
+                originalBaseData: fallbackBasePhoto,
+                rawDNGData: fallbackRawDNG,
+                adjustment: adjustment,
+                existingAssetIdentifier: existingAsset
+            )
+            sourcePhotoAssetIdentifier = outcome.assetIdentifier
+            _ = try? await sessionStore.setPhotosAssetIdentifier(
+                id: sessionId,
+                assetIdentifier: outcome.assetIdentifier
+            )
             guard generation == exportGeneration else { return }
             lastExportMilliseconds = result.totalMilliseconds
             lastExportPixelWidth = result.width
@@ -1324,7 +1638,7 @@ final class DarkroomState {
             exportSuccessMessage = "Saved to Photos · \(result.width)×\(result.height) (\(megapixelText) MP) · Display P3 · \(Int(result.totalMilliseconds.rounded())) ms"
             AppSessionLogger.shared.log(
                 .export,
-                "export:saved \(result.width)x\(result.height) mp=\(megapixelText) displayP3 encoded=\(exportData.count)B total=\(Int(result.totalMilliseconds.rounded()))ms",
+                "export:saved \(result.width)x\(result.height) mp=\(megapixelText) displayP3 encoded=\(exportData.count)B total=\(Int(result.totalMilliseconds.rounded()))ms edited=\(outcome.editedExisting) assetId=\(outcome.assetIdentifier) mode=\(captureMode?.rawValue ?? "unknown")",
                 flushImmediately: true
             )
             haptics.play(.lensDetent)
@@ -1357,17 +1671,22 @@ final class DarkroomState {
         metadata: CaptureMetadata,
         lens: LensProfile,
         stock: FilmStockProfile,
-        printerLights: SIMD3<Float> = SIMD3<Float>(25, 25, 25)
+        printerLights: SIMD3<Float> = SIMD3<Float>(25, 25, 25),
+        lensIdOverride: String? = nil,
+        filmStockIdOverride: String? = nil,
+        printStockOverride: String? = nil
     ) throws -> Data {
         let tag = FilmExifTag(
-            lensId: lens.id,
-            filmStockId: stock.id,
-            printStock: stock.printStock.name,
+            lensId: lensIdOverride ?? lens.id,
+            filmStockId: filmStockIdOverride ?? stock.id,
+            printStock: printStockOverride ?? stock.printStock.name,
             printerLightsRGB: [printerLights.x, printerLights.y, printerLights.z],
             pipeline: result.pipelineTag
         )
+        // Darkroom export is written as a Display P3 JPEG: `PHContentEditingOutput.renderedContentURL`
+        // only accepts JPEG (PhotoKit rejects HEIC with error 3300).
         if let p3 = PhotoKitSaver.makeDisplayP3Image(from: result.cgImage) {
-            return try PhotoKitSaver.encodeImageWithMetadata(p3, metadata: metadata, filmTag: tag)
+            return try PhotoKitSaver.encodeJPEGWithMetadata(p3, metadata: metadata, filmTag: tag)
         }
         if let encoded = result.encodedData, !encoded.isEmpty {
             return encoded
@@ -1392,6 +1711,43 @@ final class DarkroomState {
         }
     }
 
+    // MARK: - Export depth resolution upgrade
+
+    /// Export-resolution Depth Pro 2 bucket for this device/preference, including the live
+    /// available-memory step-down applied by the estimator.
+    private func desiredExportDepthFunction() -> DepthPro2ResolutionFunction {
+        let root = ModelDownloader.defaultModelsRootDirectory()
+        let preference = ModelDownloader.resolveInitialResolutionPreference(root: root)
+        let tier = recordedDepthTelemetry?.tier
+            ?? DepthPro2CoreMLEstimator.resolveModelSelection(root: root)?.tier
+            ?? depthRuntime.lastTier
+            ?? modelInstaller.selectedTier
+        let memory = MemoryBudgetMonitor.current()
+        return DepthPro2TierPolicy.resolvedFunction(
+            tier: tier,
+            qualityMode: .ultraExport,
+            preference: preference,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            availableBytes: memory.availableBytes,
+            memoryTier: memory.tier
+        )
+    }
+
+    /// `true` when a cached Depth Pro 2 preview depth map was produced at a lower resolution bucket
+    /// than the resolved export bucket (e.g. cached 640×360 preview → selected 896×512 / 1138×640
+    /// export) and must be re-estimated during export instead of upsampled 6×–10×.
+    private func shouldUpgradeDepthForExport() -> Bool {
+        guard let map = depthMap,
+              map.source == .depthPro2Global || map.source == .depthPro2Tiled else {
+            return false
+        }
+        let desired = desiredExportDepthFunction()
+        if let cached = recordedDepthTelemetry?.inputResolution {
+            return desired.resolutionRank > cached.resolutionRank
+        }
+        return desired != .res640x360
+    }
+
     // MARK: - Request building
 
     private func makeRenderRequest(
@@ -1408,6 +1764,7 @@ final class DarkroomState {
             tapY = min(max(Int((point.y * Double(height)).rounded()), 0), max(height - 1, 0))
         }
         let focusNormalized = focusPoint.map { SIMD2<Float>(Float($0.x), Float($0.y)) }
+        let flags = Self.renderBypassFlags(lensID: selectedLensId, filmStockID: selectedFilmStockId)
         return RenderRequest(
             mode: pipelineMode,
             stock: stock,
@@ -1426,7 +1783,9 @@ final class DarkroomState {
             lensNativeGuide: capturedLensNativeGuide,
             captureOrientation: exportOrientation,
             focusPointNormalized: focusNormalized,
-            fullFrameFocalLength35mm: activeRecord?.physicalCameraBaseFocalMm
+            fullFrameFocalLength35mm: activeRecord?.physicalCameraBaseFocalMm,
+            applyOptical: flags.applyOptical,
+            applyFilm: flags.applyFilm
         )
     }
 
@@ -1490,7 +1849,8 @@ final class DarkroomState {
     /// Builds a `CapturedFramePayload` from the active session's original bytes with metadata
     /// rewritten for the currently selected lens, virtual aperture, and film stock.
     private func makePayload() -> CapturedFramePayload? {
-        guard let data = activeSourceData, let lens = selectedLens else {
+        guard let data = activeSourceData,
+              let lens = selectedLens ?? lenses.first ?? lensCatalog.first else {
             return nil
         }
         let isRaw = activeSourceFormat == .dng
@@ -1510,9 +1870,14 @@ final class DarkroomState {
         let base = activeBaseMetadata
         let shutter = base?.shutterSeconds ?? CameraControlState.defaultShutterSeconds
         let iso = base?.iso ?? CameraControlState.defaultISO
+        let resolvedLensID = selectedLensId.isEmpty
+            ? lens.id
+            : (CameraNoneSelection.isNone(selectedLensId) ? CameraNoneSelection.id : selectedLensId)
+        let engraving = selectedLens?.engravingLabel
+            ?? (CameraNoneSelection.isNone(resolvedLensID) ? CameraNoneSelection.displayName : lens.engravingLabel)
         return CaptureMetadata(
-            lensID: lens.id,
-            lensEngraving: lens.engravingLabel,
+            lensID: resolvedLensID,
+            lensEngraving: engraving,
             exifFocalLength35mm: lens.equivalentFocalLength35mm,
             hardwareZoomFactor: base?.hardwareZoomFactor ?? 1.0,
             aperture: aperture,
@@ -1554,6 +1919,11 @@ final class DarkroomState {
     /// depth map's normalized coordinates (inverse of focal/aspect crop + orientation).
     private func depthSamplePoint(forRenderedPoint point: FocusPointRecord) -> (Double, Double) {
         guard let geometry = activeCropGeometry else { return (point.x, point.y) }
+        // New depth maps are cached directly in the upright cropped working frame; only legacy
+        // full-sensor maps need the inverse crop/rotation mapping.
+        if let map = depthMap, map.matchesCroppedFrame(geometry) {
+            return (point.x, point.y)
+        }
         let rect = geometry.normalizedRect
         let displayU = Double(rect.origin.x) + point.x * Double(rect.width)
         let displayV = Double(rect.origin.y) + point.y * Double(rect.height)

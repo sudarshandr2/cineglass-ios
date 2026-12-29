@@ -91,6 +91,61 @@ struct ModelManifest: Sendable, Equatable, Codable {
         packageDirectoryName: DepthPro2FOVModel.shared.packageDirectoryName
     )
 
+    // MARK: Dedicated compact live-depth model slot (Live View Depth Experiment Lab Approach 2)
+
+    static let liveCompactModelID = LiveDepthCompactModel.shared.modelID
+    static let liveCompactPackageDirectoryName = LiveDepthCompactModel.shared.packageDirectoryName
+    static let liveCompactArchiveFileName = LiveDepthCompactModel.shared.archiveFileName
+
+    /// Dedicated manifest for `depthpro2-s-compact_w4.mlpackage` (288×384), separate from the
+    /// active Edit/Export tier selection.
+    static let depthPro2Compact = ModelManifest(
+        modelID: LiveDepthCompactModel.shared.modelID,
+        version: depthPro2Version,
+        downloadURL: nil,
+        expectedSHA256: nil,
+        expectedByteSize: 0,
+        archiveFileName: LiveDepthCompactModel.shared.archiveFileName,
+        packageDirectoryName: LiveDepthCompactModel.shared.packageDirectoryName
+    )
+
+    /// Builds a compact live model manifest from the Settings HTTPS URL field. Only HTTPS `.zip`
+    /// URLs are accepted; optional SHA-256 must be 64 hex characters when present.
+    static func liveCompact(downloadURLString: String, sha256Hex: String? = nil) throws -> ModelManifest {
+        let trimmedURL = downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            throw ModelDownloaderError.invalidManifest(
+                "Enter a valid https:// .zip URL for the Compact Live Model (288×384)."
+            )
+        }
+        guard url.pathExtension.lowercased() == "zip" else {
+            throw ModelDownloaderError.invalidManifest(
+                "Compact Live Model download URL must point to a .zip archive."
+            )
+        }
+        let digest = (sha256Hex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !digest.isEmpty {
+            guard digest.count == 64, digest.allSatisfy(\.isHexDigit) else {
+                throw ModelDownloaderError.invalidManifest(
+                    "SHA-256 must be 64 hexadecimal characters, or leave it empty."
+                )
+            }
+        }
+        return ModelManifest(
+            modelID: liveCompactModelID,
+            version: depthPro2Version,
+            downloadURL: url,
+            expectedSHA256: digest.isEmpty ? nil : digest,
+            expectedByteSize: 0,
+            archiveFileName: liveCompactArchiveFileName,
+            packageDirectoryName: liveCompactPackageDirectoryName
+        )
+    }
+
     /// Recursive Hugging Face tree listing URL for a specific package tier.
     static func huggingFaceTreeURL(for tier: DepthPro2ModelTier) -> URL? {
         tier.huggingFaceTreeURL
@@ -451,6 +506,12 @@ actor ModelDownloader {
         compiledModelURL(in: root, manifest: .depthPro2FOV)
     }
 
+    /// Destination path for the dedicated compiled compact live model
+    /// (`depthpro2-s-compact_w4.mlmodelc`).
+    nonisolated static func compiledCompactLiveModelURL(in root: URL) -> URL {
+        compiledModelURL(in: root, manifest: .depthPro2Compact)
+    }
+
     /// Persisted Depth Resolution preference (`auto` / five `res_*` buckets), stored alongside
     /// the active tier in `model-selection.json`. Legacy persisted raw values decode cleanly.
     nonisolated static func resolveInitialResolutionPreference(root: URL) -> DepthPro2ResolutionPreference {
@@ -544,6 +605,35 @@ actor ModelDownloader {
     /// `true` when the shared `depthpro2-fov_512x896` head is compiled and present on disk.
     func isFOVModelInstalled() -> Bool {
         fileManager.fileExists(atPath: compiledFOVModelURL().path)
+    }
+
+    /// Compiled `.mlmodelc` URL for the dedicated compact live model.
+    nonisolated func compiledCompactLiveModelURL() -> URL {
+        Self.compiledCompactLiveModelURL(in: modelsRootDirectory)
+    }
+
+    /// `true` when `depthpro2-s-compact_w4.mlmodelc` is compiled and present on disk.
+    func isCompactLiveModelInstalled() -> Bool {
+        fileManager.fileExists(atPath: compiledCompactLiveModelURL().path)
+    }
+
+    /// Downloads, verifies, extracts and compiles the compact live model from an HTTPS `.zip`
+    /// URL without altering the active Edit/Export package tier.
+    @discardableResult
+    func installCompactLiveModel(downloadURLString: String, sha256Hex: String? = nil) async throws -> URL {
+        let manifest = try ModelManifest.liveCompact(downloadURLString: downloadURLString, sha256Hex: sha256Hex)
+        let destination = try await install(manifest: manifest)
+        _ = refreshActiveTierState()
+        return destination
+    }
+
+    /// Installs a local `.zip`, `.mlpackage`, or `.mlmodelc` as the dedicated compact live model
+    /// slot (uses the exact compact model id regardless of the picked bundle's filename).
+    @discardableResult
+    func installCompactLiveModelFromLocalFile(_ sourceURL: URL) async throws -> URL {
+        let destination = try await installFromLocalFile(sourceURL, asCompactLiveModel: true)
+        _ = refreshActiveTierState()
+        return destination
     }
 
     /// Switches the active Depth Pro 2 package (S / B / L / H+), persists the choice, and
@@ -916,7 +1006,8 @@ actor ModelDownloader {
 
             // --- Compile + install -------------------------------------------------
             let destination = try installPackage(at: packageURL, manifest: manifest)
-            if manifest.modelID == DepthPro2FOVModel.shared.modelID {
+            if manifest.modelID == DepthPro2FOVModel.shared.modelID
+                || manifest.modelID == ModelManifest.liveCompactModelID {
                 _ = refreshActiveTierState()
             } else {
                 if let tier = DepthPro2ModelTier.from(modelID: manifest.modelID) {
@@ -937,8 +1028,12 @@ actor ModelDownloader {
 
     /// Installs a `.zip`, `.mlpackage`, or compiled `.mlmodelc` picked from the Files app,
     /// compiling `.mlpackage` bundles with `MLModel.compileModel(at:)` and marking `.ready`.
+    /// Pass `asCompactLiveModel: true` to route the bundle into the dedicated compact live slot.
     @discardableResult
-    func installFromLocalFile(_ sourceURL: URL) async throws -> URL {
+    func installFromLocalFile(
+        _ sourceURL: URL,
+        asCompactLiveModel: Bool = false
+    ) async throws -> URL {
         if isInstalling {
             throw ModelDownloaderError.installInProgress
         }
@@ -952,9 +1047,18 @@ actor ModelDownloader {
             }
         }
 
-        let isFOVImport = sourceURL.lastPathComponent.lowercased().contains("depthpro2-fov")
+        let isCompactImport = asCompactLiveModel
+            || sourceURL.lastPathComponent.lowercased().contains("depthpro2-s-compact")
+        let isFOVImport = !isCompactImport && sourceURL.lastPathComponent.lowercased().contains("depthpro2-fov")
         let detectedTier = DepthPro2ModelTier.from(modelID: sourceURL.lastPathComponent) ?? activeTier
-        let manifest = isFOVImport ? ModelManifest.depthPro2FOV : ModelManifest.depthPro2(for: detectedTier)
+        let manifest: ModelManifest
+        if isCompactImport {
+            manifest = .depthPro2Compact
+        } else if isFOVImport {
+            manifest = .depthPro2FOV
+        } else {
+            manifest = ModelManifest.depthPro2(for: detectedTier)
+        }
         let temporaryDirectory = fileManager.temporaryDirectory
             .appendingPathComponent("CineGlassModelImport-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -1003,7 +1107,7 @@ actor ModelDownloader {
             }
 
             let destination = try installPackage(at: packageURL, manifest: manifest)
-            if isFOVImport {
+            if isCompactImport || isFOVImport {
                 _ = refreshActiveTierState()
             } else {
                 activeTier = detectedTier
@@ -1060,6 +1164,18 @@ actor ModelDownloader {
             let stagedFOV = modelsRootDirectory.appendingPathComponent(fov.packageDirectoryName, isDirectory: true)
             if fileManager.fileExists(atPath: stagedFOV.path) {
                 try fileManager.removeItem(at: stagedFOV)
+            }
+            let compact = ModelManifest.depthPro2Compact
+            let compactDestination = Self.compiledCompactLiveModelURL(in: modelsRootDirectory)
+            if fileManager.fileExists(atPath: compactDestination.path) {
+                try fileManager.removeItem(at: compactDestination)
+            }
+            let stagedCompact = modelsRootDirectory.appendingPathComponent(
+                compact.packageDirectoryName,
+                isDirectory: true
+            )
+            if fileManager.fileExists(atPath: stagedCompact.path) {
+                try fileManager.removeItem(at: stagedCompact)
             }
             _ = refreshActiveTierState()
         } catch {

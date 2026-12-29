@@ -479,6 +479,21 @@ enum AspectCropper {
     }
 }
 
+extension MetricDepthMap {
+    /// `true` when this depth map is already expressed in the upright cropped working frame
+    /// (`AspectCropper.outputWidth × outputHeight` aspect), as produced by the upright Depth Pro 2
+    /// pipeline. Legacy cached maps in raw full-sensor coordinates return `false` and are migrated
+    /// with `AspectCropper.cropDepthMap`.
+    func matchesCroppedFrame(_ geometry: CaptureCropGeometry) -> Bool {
+        let expected = Double(geometry.outputWidth) / Double(max(geometry.outputHeight, 1))
+        let actual = Double(width) / Double(max(height, 1))
+        guard expected.isFinite, expected > 0, actual.isFinite, actual > 0 else { return false }
+        let orientationMatches = (geometry.outputWidth >= geometry.outputHeight) == (width >= height)
+        guard orientationMatches else { return false }
+        return abs(log(actual / expected)) <= 0.05
+    }
+}
+
 /// Centered focal-length + aspect-ratio crop geometry in source pixels and normalized display
 /// coordinates, shared by live UV math, Darkroom preview and full-resolution export.
 struct CaptureCropGeometry: Sendable, Equatable {

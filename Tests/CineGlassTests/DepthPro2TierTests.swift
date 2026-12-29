@@ -242,8 +242,7 @@ struct DepthPro2TierTests {
         let ramSizes: [UInt64] = [4_000_000_000, Self.sixGBRAM, Self.eightGBRAM, Self.iphone17ProMaxRAM, Self.twelveGBRAM, Self.sixteenGBRAM]
 
         // S: 640×360 Interactive Preview / 854×480 single-pass Full Export on every RAM class.
-        // B: same defaults from 8 GB up; on 4–6 GB devices B 854×480 (~4 GB resident) exceeds the
-        // 55% RAM budget and steps down to 640×360.
+        // B: calibrated iPhone 17 Pro Max ~900 MB @854×480 fits the 55% RAM budget on every class.
         for tier in [DepthPro2ModelTier.s, .b] {
             for bytes in ramSizes {
                 let preview = DepthPro2TierPolicy.preferredFunction(
@@ -261,8 +260,9 @@ struct DepthPro2TierTests {
                     preference: .auto
                 )
                 #expect(preview == .res640x360, "\(tier) preview must be 640×360")
-                let expectedExport: DepthPro2ResolutionFunction =
-                    (tier == .b && bytes < Self.eightGBRAM) ? .res640x360 : .res854x480
+                // Tier B is calibrated to the measured ~900 MB @854×480 iPhone delta, so both S
+                // and B keep 854×480 Full Export on every RAM class.
+                let expectedExport: DepthPro2ResolutionFunction = .res854x480
                 #expect(export == expectedExport, "\(tier) @ \(bytes) export \(export)")
                 let plan = DepthPro2TierPolicy.executionPlan(
                     tier: tier,
@@ -342,9 +342,11 @@ struct DepthPro2TierTests {
         func expectedGuarded(_ tier: DepthPro2ModelTier, _ preference: DepthPro2ResolutionPreference) -> DepthPro2ResolutionFunction {
             let requested = preference.function ?? .res640x360
             switch tier {
-            case .s:
+            case .s, .b:
+                // Calibrated B (~900 MB @854×480, ~2.4 GB @1280×720) fits the 11.4 GB 55% budget
+                // for every explicit bucket.
                 return requested
-            case .b, .l:
+            case .l:
                 return requested.resolutionRank > DepthPro2ResolutionFunction.res896x512.resolutionRank
                     ? .res896x512
                     : requested
@@ -377,9 +379,9 @@ struct DepthPro2TierTests {
         #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: 40_000_000_000, tier: .l, qualityMode: .ultraExport, preference: .res1280x720) == .res1280x720)
         #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: 32_000_000_000, tier: .h, qualityMode: .ultraExport, preference: .res1138x640) == .res896x512)
         #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: 32_000_000_000, tier: .h, qualityMode: .ultraExport, preference: .res854x480) == .res854x480)
-        // 8 GB device steps S 1280×720 down to 1138×640 and B 896×512 down to 854×480.
+        // 8 GB device steps S 1280×720 down to 1138×640; calibrated B fits 1280×720 (2.4 GB).
         #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: Self.eightGBRAM, tier: .s, qualityMode: .ultraExport, preference: .res1280x720) == .res1138x640)
-        #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: Self.eightGBRAM, tier: .b, qualityMode: .ultraExport, preference: .res1280x720) == .res854x480)
+        #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: Self.eightGBRAM, tier: .b, qualityMode: .ultraExport, preference: .res1280x720) == .res1280x720)
         // Under low-memory pressure even explicit high buckets step down safely.
         #expect(DepthPro2TierPolicy.preferredFunction(forPhysicalMemoryBytes: 40_000_000_000, tier: .l, qualityMode: .ultraExport, memoryTier: .singlePass, preference: .res1280x720) == .res640x360)
 

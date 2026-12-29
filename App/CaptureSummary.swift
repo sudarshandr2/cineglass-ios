@@ -17,12 +17,13 @@ struct CaptureSummary: Sendable, Equatable {
     }
 
     /// Captures wired through the Stage 6 `MasterRenderCoordinator` (optical + film).
-    init(payload: CapturedFramePayload, filmStock: FilmStockProfile, master: MasterRenderResult) {
+    /// `filmStock == nil` = explicit Film: None — the badge reads `None`, never a placeholder stock.
+    init(payload: CapturedFramePayload, filmStock: FilmStockProfile?, master: MasterRenderResult) {
         self.init(
             timestamp: payload.timestamp,
             payload: payload,
             heifByteCount: master.encodedData?.count ?? payload.heifByteCount,
-            filmStockBadge: filmStock.shortBadge,
+            filmStockBadge: filmStock?.shortBadge ?? CameraNoneSelection.displayName,
             renderMilliseconds: master.totalMilliseconds
         )
     }

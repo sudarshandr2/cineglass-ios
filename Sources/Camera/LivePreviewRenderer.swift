@@ -35,10 +35,11 @@ final class LivePreviewRenderer {
     static let highlightExtractKernel = "liveHighlightExtractKernel"
     static let kawaseDownKernel = "liveKawaseDownKernel"
     static let kawaseUpKernel = "liveKawaseUpKernel"
+    static let depthBokehKernel = "liveDepthBokehKernel"
     static let vertexFunction = "liveViewfinderVertex"
     static let fragmentFunction = "liveViewfinderFragment"
     static let functionNames: [String] = [
-        highlightExtractKernel, kawaseDownKernel, kawaseUpKernel, vertexFunction, fragmentFunction
+        highlightExtractKernel, kawaseDownKernel, kawaseUpKernel, depthBokehKernel, vertexFunction, fragmentFunction
     ]
 
     private struct GlowPyramid {
@@ -54,12 +55,19 @@ final class LivePreviewRenderer {
     private let highlightPSO: MTLComputePipelineState
     private let kawaseDownPSO: MTLComputePipelineState
     private let kawaseUpPSO: MTLComputePipelineState
+    private let depthBokehPSO: MTLComputePipelineState
     private let renderPSO: MTLRenderPipelineState
 
     private var glowPyramid: GlowPyramid?
     private var glowKey: (width: Int, height: Int)?
     private var filmLUTTexture: MTLTexture?
     private var fallbackIdentityLUT: MTLTexture?
+    private var fallbackDepthTexture: MTLTexture?
+    private var depthBokehTexture: MTLTexture?
+    private var depthBokehKey: (width: Int, height: Int)?
+    private var depthTexture: MTLTexture?
+    private var liveDepthEnabled = false
+    private var liveDepthVisualization: LiveDepthVisualization = .bokeh
     private(set) var latestFrame: LiveFrameTextures?
     private(set) var configuration = LivePreviewConfiguration()
     private(set) var lastEncodeMilliseconds: Double = 0
@@ -96,6 +104,7 @@ final class LivePreviewRenderer {
         self.highlightPSO = try makeCompute(Self.highlightExtractKernel)
         self.kawaseDownPSO = try makeCompute(Self.kawaseDownKernel)
         self.kawaseUpPSO = try makeCompute(Self.kawaseUpKernel)
+        self.depthBokehPSO = try makeCompute(Self.depthBokehKernel)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = "CineGlassLiveViewfinder"
         descriptor.vertexFunction = vertex
@@ -110,7 +119,20 @@ final class LivePreviewRenderer {
             device: device,
             data: LiveFilmLUTBaker.identityData()
         )
+        self.fallbackDepthTexture = Self.makeFallbackDepthTexture(device: device)
         self.filmLUTTexture = nil
+    }
+
+    private static func makeFallbackDepthTexture(device: MTLDevice) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        return device.makeTexture(descriptor: descriptor)
     }
 
     convenience init() throws {
@@ -145,6 +167,26 @@ final class LivePreviewRenderer {
         filmLUTTexture = texture
     }
 
+    /// Updates the Live View Depth Experiment Lab inputs for the next draw (MainActor).
+    func updateLiveDepth(
+        texture: MTLTexture?,
+        isEnabled: Bool,
+        visualization: LiveDepthVisualization
+    ) {
+        depthTexture = texture
+        liveDepthEnabled = isEnabled
+        liveDepthVisualization = visualization
+    }
+
+    /// Current live bokeh focus plane in meters (mirrors `configuration.liveDepthFocusDistanceMeters`).
+    var liveFocusDistanceMeters: Float { configuration.liveDepthFocusDistanceMeters }
+
+    /// Immediately shifts the live depth bokeh focus plane to the tapped subject (next draw).
+    func updateLiveFocusDistance(_ meters: Float) {
+        guard meters.isFinite, meters > 0.01 else { return }
+        configuration.liveDepthFocusDistanceMeters = min(max(meters, 0.1), 10_000)
+    }
+
     /// Currently bound 3D film LUT (tests inspect the baked texture).
     var activeFilmLUTTexture: MTLTexture? { filmLUTTexture ?? fallbackIdentityLUT }
 
@@ -167,13 +209,23 @@ final class LivePreviewRenderer {
         } catch {
             return false
         }
+        let depthActive = liveDepthEnabled && depthTexture != nil
+        if depthActive {
+            do {
+                _ = try ensureDepthBokehTexture(sourceWidth: frame.width, sourceHeight: frame.height)
+            } catch {
+                return false
+            }
+        }
         var uniforms = LivePreviewUniforms.make(
             configuration: configuration,
             drawableWidth: outWidth,
             drawableHeight: outHeight,
             sourceWidth: frame.width,
             sourceHeight: frame.height,
-            fullRange: frame.isFullRange
+            fullRange: frame.isFullRange,
+            depthBokehEnabled: depthActive,
+            depthHeatmapEnabled: depthActive && liveDepthVisualization == .heatmap
         )
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         guard let compute = commandBuffer.makeComputeCommandEncoder() else { return false }
@@ -199,6 +251,30 @@ final class LivePreviewRenderer {
         encodeKawase(compute, pso: kawaseUpPSO, src: pyramid.level2, dst: pyramid.up1, offset: &offset2)
         compute.memoryBarrier(scope: .textures)
         encodeKawase(compute, pso: kawaseUpPSO, src: pyramid.up1, dst: pyramid.up0, offset: &offset1)
+        compute.memoryBarrier(scope: .textures)
+
+        // Pass 1c: lightweight 16-tap live depth bokeh / heatmap (never Optical23).
+        if depthActive, let depthTexture, let bokehOutput = depthBokehTexture {
+            var depthConfig = LiveDepthRenderConfiguration()
+            depthConfig.isEnabled = true
+            depthConfig.visualization = liveDepthVisualization
+            depthConfig.focusDistanceMeters = configuration.liveDepthFocusDistanceMeters
+            depthConfig.apertureFNumber = configuration.liveDepthApertureFNumber
+            depthConfig.focalLengthMm = configuration.liveDepthFocalLengthMm
+            var depthUniforms = depthConfig.uniforms(
+                outputWidth: bokehOutput.width,
+                outputHeight: bokehOutput.height,
+                fullRange: frame.isFullRange
+            )
+            compute.setComputePipelineState(depthBokehPSO)
+            compute.setTexture(frame.yTexture, index: 0)
+            compute.setTexture(frame.cbcrTexture, index: 1)
+            compute.setTexture(depthTexture, index: 2)
+            compute.setTexture(bokehOutput, index: 3)
+            compute.setBytes(&depthUniforms, length: MemoryLayout<LiveDepthUniforms>.stride, index: 0)
+            dispatchThreads(compute, pso: depthBokehPSO, width: bokehOutput.width, height: bokehOutput.height)
+            compute.memoryBarrier(scope: .textures)
+        }
         compute.endEncoding()
 
         // Pass 2: full-resolution composite into the drawable.
@@ -213,6 +289,9 @@ final class LivePreviewRenderer {
         render.setFragmentTexture(pyramid.up0, index: 2)
         if let lut = filmLUTTexture ?? fallbackIdentityLUT {
             render.setFragmentTexture(lut, index: 3)
+        }
+        if let depthSource = depthActive ? (depthBokehTexture ?? fallbackDepthTexture) : fallbackDepthTexture {
+            render.setFragmentTexture(depthSource, index: 4)
         }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         render.endEncoding()
@@ -300,6 +379,31 @@ final class LivePreviewRenderer {
         guard let texture = device.makeTexture(descriptor: descriptor) else {
             throw LivePreviewRendererError.textureAllocationFailed
         }
+        return texture
+    }
+
+    private func ensureDepthBokehTexture(sourceWidth: Int, sourceHeight: Int) throws -> MTLTexture {
+        let outputWidth = max(sourceWidth / 2, 1)
+        let outputHeight = max(sourceHeight / 2, 1)
+        if let existing = depthBokehTexture,
+           let key = depthBokehKey,
+           key.width == outputWidth,
+           key.height == outputHeight {
+            return existing
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: outputWidth,
+            height: outputHeight,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw LivePreviewRendererError.textureAllocationFailed
+        }
+        depthBokehTexture = texture
+        depthBokehKey = (outputWidth, outputHeight)
         return texture
     }
 }

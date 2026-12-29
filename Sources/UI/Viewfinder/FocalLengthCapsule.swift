@@ -19,22 +19,11 @@ struct FocalLengthCapsule: View {
     private var stops: [LensProfile] { appState.focalOrderedLenses }
 
     var body: some View {
-        Group {
-            if stops.isEmpty {
-                Text("NO LENS PROFILES")
-                    .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.88))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                strip
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .cineGlassPill(tone: .control)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Lens barrel strip")
+        strip
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .cineGlassPill(tone: .control)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Lens barrel strip")
     }
 
     // MARK: - Centered strip
@@ -52,6 +41,8 @@ struct FocalLengthCapsule: View {
                         Color.clear
                             .frame(width: sideInset, height: 1)
                             .id("lens-strip-leading")
+                        noneLensCell
+                            .id(CameraNoneSelection.id)
                         ForEach(stops) { lens in
                             FocalStopButton(
                                 lens: lens,
@@ -92,9 +83,34 @@ struct FocalLengthCapsule: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// Explicit `Lens: None` bypass cell — disables simulated bokeh / vignette / swirl / CA.
+    private var noneLensCell: some View {
+        let isActive = appState.selectedLens == nil
+        return Button {
+            appState.selectLensNone()
+        } label: {
+            VStack(spacing: 1) {
+                Text(CameraNoneSelection.displayName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: isActive ? .bold : .semibold))
+                Text("No effect")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+                    .foregroundStyle(isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.58)
+            }
+            .foregroundStyle(isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+            .frame(width: cellWidth, height: max(height, ThemeTokens.Layout.minTouchTarget))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Lens None, no lens simulation")
+        .accessibilityValue(isActive ? "Active" : "Not selected")
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+    }
+
     private func scrollToActive(_ reader: ScrollViewProxy, animated: Bool) {
-        guard let activeID = appState.selectedLens?.id,
-              stops.contains(where: { $0.id == activeID }) else {
+        let activeID = appState.selectedLens?.id ?? CameraNoneSelection.id
+        guard activeID == CameraNoneSelection.id || stops.contains(where: { $0.id == activeID }) else {
             return
         }
         if animated {

@@ -79,10 +79,17 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let landscapeFocalMaximumWidth: CGFloat = 300
     static let landscapeAspectWidth: CGFloat = 164
     static let portraitAspectWidth: CGFloat = 84
+    static let landscapeFormatPickerWidth: CGFloat = 96
+    static let landscapeFormatPickerWidthAccessibility: CGFloat = 116
     static let sidePillWidth: CGFloat = 54
     static let sidePillWidthAccessibility: CGFloat = 56
     static let panelGap: CGFloat = 8
     static let maximumLandscapePanelWidth: CGFloat = 420
+    /// Floating A/M manual overlay height (anchored above the bottom deck; never moves the frame).
+    /// Fits the 44 pt header + five 44 pt precision rows + padding; shorter landscape regions
+    /// clamp the rect and the overlay scrolls vertically.
+    static let manualOverlayHeight: CGFloat = 292
+    static let manualOverlayHeightAccessibility: CGFloat = 312
     /// Compact film-canister swipe strip heights (Portrait under top deck / Landscape above bar).
     static let filmStripHeight: CGFloat = 96
     static let filmStripHeightLandscape: CGFloat = 92
@@ -111,9 +118,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     let histogramPill: CGRect
     let filmStockPill: CGRect
     let aspectPill: CGRect
-    // Portrait Row B capture strip
-    let modeMenuPill: CGRect
-    let resolutionMenuPill: CGRect
+    /// Slice 9D consolidated Format + Resolution picker pill (Portrait Row B / Landscape top bar).
+    let formatPickerPill: CGRect
 
     // MARK: - Zone 2: bordered optical viewfinder window (Portrait)
 
@@ -128,7 +134,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     let focalCapsule: CGRect
     /// Compact glass Cinema Glass virtual-lens pill (`Q 28` / `HC 80`) opening Lens & Aperture.
     let cinemaGlassPill: CGRect
-    let rawBadge: CGRect
+    /// Slice 9D floating `A/M` manual overlay toggle (replaced the RAW toggle badge).
+    let manualModeButton: CGRect
     let telemetryCapsule: CGRect
     let focusModeButton: CGRect
     let thumbnailButton: CGRect
@@ -150,7 +157,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
 
     let landscapeBottomBarRect: CGRect
     let landscapeThumbnailButton: CGRect
-    let landscapeRawBadge: CGRect
+    let landscapeManualModeButton: CGRect
     let landscapeTelemetryCapsule: CGRect
     let landscapeFocalCapsule: CGRect
     let landscapeFocusModeButton: CGRect
@@ -185,8 +192,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         var histogram = CGRect.zero
         var filmStock = CGRect.zero
         var aspect = CGRect.zero
-        var modeMenu = CGRect.zero
-        var resolutionMenu = CGRect.zero
+        var formatPicker = CGRect.zero
         var topBar = CGRect.zero
         var viewfinder = CGRect(x: 0, y: 0, width: width, height: height)
 
@@ -195,9 +201,14 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             let topHeight: CGFloat = isAccessibilitySize ? Self.topBarHeightAccessibility : Self.topBarHeight
             let spacing = Self.topLandscapeSpacing
             let histogramWidth: CGFloat = isAccessibilitySize ? 0 : Self.landscapeHistogramWidth
-            let leftClusterWidth = topButton * 2 + spacing + (histogramWidth > 0 ? histogramWidth + spacing : 0)
+            let formatWidth = min(
+                isAccessibilitySize ? Self.landscapeFormatPickerWidthAccessibility : Self.landscapeFormatPickerWidth,
+                max(contentWidth * 0.22, 64)
+            )
+            let leftClusterWidth = topButton * 2 + spacing * 2 + formatWidth
+                + (histogramWidth > 0 ? histogramWidth + spacing : 0)
             let preferredAspect: CGFloat = isAccessibilitySize ? 112 : Self.landscapeAspectWidth
-            let maximumAspect = max(64, contentWidth - leftClusterWidth - spacing * 2 - 120)
+            let maximumAspect = max(64, contentWidth - leftClusterWidth - spacing * 2 - 110)
             let aspectWidth = min(preferredAspect, maximumAspect)
             let aspectMinX = right - aspectWidth
             let available = max(aspectMinX - leftClusterWidth - left - spacing * 2, 0)
@@ -206,9 +217,10 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
 
             settings = CGRect(x: left, y: topY, width: topButton, height: topHeight)
             flash = CGRect(x: left + topButton + spacing, y: topY, width: topButton, height: topHeight)
+            formatPicker = CGRect(x: flash.maxX + spacing, y: topY, width: formatWidth, height: topHeight)
             if histogramWidth > 0 {
                 histogram = CGRect(
-                    x: flash.maxX + spacing,
+                    x: formatPicker.maxX + spacing,
                     y: topY,
                     width: histogramWidth,
                     height: topHeight
@@ -234,7 +246,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
                 height: rowAHeight
             )
 
-            // MARK: Portrait Row B — Mode menu · Resolution menu · Live histogram sparkline
+            // MARK: Portrait Row B — consolidated Format + Resolution picker · live histogram
             let rowBY = topY + rowAHeight + Self.portraitTopRowSpacing
             let rowBHeight: CGFloat = isAccessibilitySize
                 ? Self.portraitResolutionRowHeightAccessibility
@@ -250,23 +262,14 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
                 }
             }
             let rowBSpacing: CGFloat = 6
-            let totalMenuWidth = max(contentWidth - (histogramWidth > 0 ? histogramWidth + rowBSpacing : 0), 0)
-            let idealModeWidth = (totalMenuWidth * 0.54).rounded()
-            let modeWidth = min(max(idealModeWidth, min(44, totalMenuWidth)), max(totalMenuWidth - rowBSpacing - 44, 44))
-            let resolutionWidth = max(totalMenuWidth - modeWidth - rowBSpacing, 0)
-            modeMenu = CGRect(x: left, y: rowBY, width: modeWidth, height: rowBHeight)
-            resolutionMenu = CGRect(
-                x: modeMenu.maxX + rowBSpacing,
-                y: rowBY,
-                width: resolutionWidth,
-                height: rowBHeight
-            )
+            let pickerWidth = max(contentWidth - (histogramWidth > 0 ? histogramWidth + rowBSpacing : 0), 0)
+            formatPicker = CGRect(x: left, y: rowBY, width: pickerWidth, height: rowBHeight)
             if histogramWidth > 0 {
-                let remaining = max(right - resolutionMenu.maxX - rowBSpacing, 0)
+                let remaining = max(right - formatPicker.maxX - rowBSpacing, 0)
                 let resolvedHistogram = min(histogramWidth, remaining)
                 if resolvedHistogram > 0 {
                     histogram = CGRect(
-                        x: resolutionMenu.maxX + rowBSpacing,
+                        x: formatPicker.maxX + rowBSpacing,
                         y: rowBY,
                         width: resolvedHistogram,
                         height: rowBHeight
@@ -286,7 +289,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         var pDeck = CGRect.zero
         var focal = CGRect.zero
         var cinemaGlass = CGRect.zero
-        var raw = CGRect.zero
+        var manualMode = CGRect.zero
         var telemetry = CGRect.zero
         var focusMode = CGRect.zero
         var thumb = CGRect.zero
@@ -317,12 +320,12 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
                 height: focalHeight
             )
 
-            // Row 2: RAW badge | unified telemetry | AF/MF bracket
+            // Row 2: floating A/M manual toggle | unified telemetry | AF/MF bracket
             let row2Y = deckTop + focalHeight + Self.rowSpacing
             let sideWidth = min(isAccessibilitySize ? Self.sidePillWidthAccessibility : Self.sidePillWidth, contentWidth)
-            raw = CGRect(x: left, y: row2Y, width: sideWidth, height: exposureHeight)
+            manualMode = CGRect(x: left, y: row2Y, width: sideWidth, height: exposureHeight)
             telemetry = CGRect(
-                x: raw.maxX + Self.rowSpacing,
+                x: manualMode.maxX + Self.rowSpacing,
                 y: row2Y,
                 width: max(contentWidth - (sideWidth + Self.rowSpacing) * 2, 0),
                 height: exposureHeight
@@ -375,7 +378,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         var rLens = CGRect.zero
         var bottomBar = CGRect.zero
         var lThumb = CGRect.zero
-        var lRaw = CGRect.zero
+        var lManualMode = CGRect.zero
         var lTelemetry = CGRect.zero
         var lFocal = CGRect.zero
         var lFocus = CGRect.zero
@@ -387,20 +390,20 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             let bottomY = height - clampedSafe.bottom - Self.bottomInset - bottomHeight
             let button: CGFloat = Self.landscapeButtonSize
             let spacing = Self.rowSpacing
-            let rawWidth: CGFloat = 54
+            let modeWidth: CGFloat = 54
             let focusWidth: CGFloat = 54
             let focalWidth = Self.landscapeFocalWidth(
                 for: contentWidth,
                 buttonSize: button,
-                rawWidth: rawWidth,
+                rawWidth: modeWidth,
                 focusWidth: focusWidth,
                 spacing: spacing
             )
-            let telemetryWidth = max(contentWidth - button - rawWidth - focusWidth - focalWidth - spacing * 4, 0)
+            let telemetryWidth = max(contentWidth - button - modeWidth - focusWidth - focalWidth - spacing * 4, 0)
             bottomBar = CGRect(x: left, y: bottomY, width: contentWidth, height: bottomHeight)
             lThumb = CGRect(x: left, y: bottomY, width: button, height: bottomHeight)
-            lRaw = CGRect(x: lThumb.maxX + spacing, y: bottomY, width: rawWidth, height: bottomHeight)
-            lTelemetry = CGRect(x: lRaw.maxX + spacing, y: bottomY, width: telemetryWidth, height: bottomHeight)
+            lManualMode = CGRect(x: lThumb.maxX + spacing, y: bottomY, width: modeWidth, height: bottomHeight)
+            lTelemetry = CGRect(x: lManualMode.maxX + spacing, y: bottomY, width: telemetryWidth, height: bottomHeight)
             lFocal = CGRect(x: lTelemetry.maxX + spacing, y: bottomY, width: focalWidth, height: bottomHeight)
             lFocus = CGRect(x: right - focusWidth, y: bottomY, width: focusWidth, height: bottomHeight)
 
@@ -445,13 +448,12 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         self.histogramPill = histogram
         self.filmStockPill = filmStock
         self.aspectPill = aspect
-        self.modeMenuPill = modeMenu
-        self.resolutionMenuPill = resolutionMenu
+        self.formatPickerPill = formatPicker
         self.viewfinderRect = viewfinder
         self.portraitDeckRect = pDeck
         self.focalCapsule = focal
         self.cinemaGlassPill = cinemaGlass
-        self.rawBadge = raw
+        self.manualModeButton = manualMode
         self.telemetryCapsule = telemetry
         self.focusModeButton = focusMode
         self.thumbnailButton = thumb
@@ -467,7 +469,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         self.railLensButton = rLens
         self.landscapeBottomBarRect = bottomBar
         self.landscapeThumbnailButton = lThumb
-        self.landscapeRawBadge = lRaw
+        self.landscapeManualModeButton = lManualMode
         self.landscapeTelemetryCapsule = lTelemetry
         self.landscapeFocalCapsule = lFocal
         self.landscapeFocusModeButton = lFocus
@@ -489,16 +491,17 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         if histogramPill.width > 0 {
             frames[.histogramPill] = histogramPill
         }
+        if formatPickerPill.width > 0 {
+            frames[.formatPickerPill] = formatPickerPill
+        }
         if orientation == .portrait {
-            frames[.modeMenuPill] = modeMenuPill
-            frames[.resolutionMenuPill] = resolutionMenuPill
             if viewfinderRect.width > 0, viewfinderRect.height > 0 {
                 frames[.viewfinderWindow] = viewfinderRect
             }
             frames[.portraitDeck] = portraitDeckRect
             frames[.focalCapsule] = focalCapsule
             frames[.cinemaGlassPill] = cinemaGlassPill
-            frames[.rawBadge] = rawBadge
+            frames[.manualModeButton] = manualModeButton
             frames[.telemetryCapsule] = telemetryCapsule
             frames[.focusModeButton] = focusModeButton
             frames[.thumbnailButton] = thumbnailButton
@@ -515,7 +518,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             frames[.railLensButton] = railLensButton
             frames[.landscapeBottomBar] = landscapeBottomBarRect
             frames[.landscapeThumbnailButton] = landscapeThumbnailButton
-            frames[.landscapeRawBadge] = landscapeRawBadge
+            frames[.landscapeManualModeButton] = landscapeManualModeButton
             frames[.landscapeTelemetryCapsule] = landscapeTelemetryCapsule
             frames[.landscapeFocalCapsule] = landscapeFocalCapsule
             frames[.landscapeFocusModeButton] = landscapeFocusModeButton
@@ -567,6 +570,22 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             y: preferredTop,
             width: stripWidth,
             height: min(Self.filmStripHeightLandscape, maxHeight)
+        )
+    }
+
+    /// Slice 9D floating A/M manual overlay: a compact glass card anchored at the bottom of
+    /// `panelRegion` directly above the shutter deck / landscape bottom bar. It never changes the
+    /// top deck, bottom deck or `viewfinderRect` (so the `FramingGeometry` preview frame stays
+    /// pixel-stable when the overlay expands or collapses).
+    var manualOverlayRect: CGRect {
+        let region = panelRegion
+        let preferred = isAccessibilitySize ? Self.manualOverlayHeightAccessibility : Self.manualOverlayHeight
+        let height = min(preferred, max(region.height, 0))
+        return CGRect(
+            x: region.minX,
+            y: region.maxY - height,
+            width: region.width,
+            height: height
         )
     }
 

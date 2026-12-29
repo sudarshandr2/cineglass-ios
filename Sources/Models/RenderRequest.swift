@@ -125,6 +125,10 @@ struct RenderRequest: Sendable, Equatable {
     let guidedDepthUpsampleEnabled: Bool?
     /// RGB-guided depth edge upsampler strength `0...1`. `nil` = `1.0` when enabled.
     let guidedDepthUpsampleStrength: Double?
+    /// `false` when the Lens picker is `None`: skips Optical23 depth/bokeh/vignette/swirl/CA.
+    let applyOptical: Bool
+    /// `false` when the Film picker is `None`: skips film stock LUT / emulsion / grain / halation.
+    let applyFilm: Bool
 
     /// Resolved `0...1` guided depth upsampler strength for this request.
     var resolvedGuidedDepthUpsampleStrength: Double {
@@ -159,7 +163,9 @@ struct RenderRequest: Sendable, Equatable {
         focusPointNormalized: SIMD2<Float>? = nil,
         fullFrameFocalLength35mm: Double? = nil,
         guidedDepthUpsampleEnabled: Bool? = nil,
-        guidedDepthUpsampleStrength: Double? = nil
+        guidedDepthUpsampleStrength: Double? = nil,
+        applyOptical: Bool = true,
+        applyFilm: Bool = true
     ) {
         self.mode = mode
         self.stock = stock
@@ -184,5 +190,10 @@ struct RenderRequest: Sendable, Equatable {
         self.fullFrameFocalLength35mm = fullFrameFocalLength35mm
         self.guidedDepthUpsampleEnabled = guidedDepthUpsampleEnabled
         self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
+        self.applyOptical = applyOptical
+        self.applyFilm = applyFilm
     }
+
+    /// True when neither optical nor film effect is active (clean neutral pass-through).
+    var isNeutralBypass: Bool { !applyOptical && !applyFilm }
 }

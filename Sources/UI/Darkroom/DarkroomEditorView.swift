@@ -21,6 +21,12 @@ struct DarkroomEditorView: View {
     let pendingCaptureSequence: Int?
     /// Exact capture look/framing snapshot (lens, aperture, film stock, pipeline, aspect, Film Lab).
     let initialLaunchSnapshot: DarkroomLaunchSnapshot?
+    /// Slice 9D: Photos asset `localIdentifier` linked to the launched capture session (so a
+    /// Darkroom export re-edits that same asset in place instead of duplicating it).
+    let initialPhotosAssetIdentifier: String?
+    /// Gallery → Darkroom import of a Photos tile that has no CineGlass session yet.
+    let initialImportPhotoData: Data?
+    let initialImportAssetIdentifier: String?
     /// Waits for that sequence's persisted session (or nil on failure/timeout).
     let resolvePendingSession: (@MainActor (Int) async -> UUID?)?
 
@@ -39,12 +45,18 @@ struct DarkroomEditorView: View {
         initialPreviewJPEGData: Data? = nil,
         pendingCaptureSequence: Int? = nil,
         initialLaunchSnapshot: DarkroomLaunchSnapshot? = nil,
+        initialPhotosAssetIdentifier: String? = nil,
+        initialImportPhotoData: Data? = nil,
+        initialImportAssetIdentifier: String? = nil,
         resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
     ) {
         self.initialSessionId = initialSessionId
         self.initialPreviewJPEGData = initialPreviewJPEGData
         self.pendingCaptureSequence = pendingCaptureSequence
         self.initialLaunchSnapshot = initialLaunchSnapshot
+        self.initialPhotosAssetIdentifier = initialPhotosAssetIdentifier
+        self.initialImportPhotoData = initialImportPhotoData
+        self.initialImportAssetIdentifier = initialImportAssetIdentifier
         self.resolvePendingSession = resolvePendingSession
     }
 
@@ -108,8 +120,12 @@ struct DarkroomEditorView: View {
                 initialPreviewJPEGData: initialPreviewJPEGData,
                 pendingCaptureSequence: pendingCaptureSequence,
                 launchSnapshot: initialLaunchSnapshot,
+                photosAssetIdentifier: initialPhotosAssetIdentifier,
                 resolvePendingSession: resolvePendingSession
             )
+            if let data = initialImportPhotoData, initialSessionId == nil {
+                await darkroom.importPhoto(data: data, assetIdentifier: initialImportAssetIdentifier)
+            }
         }
         .onDisappear {
             darkroom.cancelPendingHandoff()
@@ -268,7 +284,7 @@ struct DarkroomEditorView: View {
     private func loadPickedPhoto(_ item: PhotosPickerItem) async {
         do {
             if let data = try await item.loadTransferable(type: Data.self) {
-                await darkroom.importPhoto(data: data)
+                await darkroom.importPhoto(data: data, assetIdentifier: item.itemIdentifier)
             } else {
                 darkroom.errorMessage = "Couldn't read the selected photo."
             }

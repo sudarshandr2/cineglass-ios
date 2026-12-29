@@ -2,6 +2,18 @@ import CoreGraphics
 import Foundation
 import simd
 
+/// Pure result of mapping one viewfinder tap into both hardware and live-depth coordinates.
+struct LiveTapFocusMapping: Sendable, Equatable {
+    /// Tap position normalized in the rendered viewfinder window (`0...1`, top-leading).
+    let viewNormalized: CGPoint
+    /// AVFoundation normalized device point for `focusPointOfInterest` / `exposurePointOfInterest`.
+    let deviceNormalized: CGPoint
+    /// Raw sensor UV for sampling the live depth texture (depth textures are raw-sensor oriented).
+    let depthNormalizedPoint: CGPoint
+    /// Raw landscape sensor normalized coordinate (same inverse framing pipeline as the shader).
+    let sensorNormalized: CGPoint
+}
+
 /// 16-byte-aligned live viewfinder uniform block (112 bytes) mirrored field-for-field in
 /// `Shaders/LiveViewfinder.metal` (`struct LivePreviewUniforms`).
 struct LivePreviewUniforms: Sendable, Equatable {
@@ -11,7 +23,7 @@ struct LivePreviewUniforms: Sendable, Equatable {
     var halation: SIMD4<Float>   // x=threshold, y=strength, z=radius, w=peakingThreshold
     var extra: SIMD4<Float>      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
     var crop: SIMD4<Float>       // x=originX, y=originY, z=width, w=height (normalized rotated-frame crop)
-    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange, bit1 filmLUT), w=grainStrength float bits
+    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange, bit1 filmLUT, bit2 depth bokeh/heatmap, bit3 raw heatmap, bit4 film bypass / Film None), w=grainStrength float bits
 
     /// Landscape-normalized sensor dimensions (`width >= height`) + display rotation steps.
     ///
@@ -73,7 +85,8 @@ struct LivePreviewUniforms: Sendable, Equatable {
     ///
     /// Mirrors the shader's geometric transform exactly (fit → focal/aspect crop → centered
     /// rotation; the radial distortion term `tint.w` is display-only and intentionally not
-    /// inverted, and fit differences below the shader's `1e-3` epsilon are sub-pixel). Returns
+    /// inverted, so lenses with non-zero `distortionK1` can differ from the geometric tap by up
+    /// to ~1 % at the frame corners). Returns
     /// `nil` when the tap lands on a Matte Obsidian letterbox / pillarbox bar. Shared by
     /// `LiveMetalViewfinderView` tap-to-focus and the framing-parity tests so the forward
     /// transform and the tap inverse pivot on the same `(0.5, 0.5)` center.
@@ -109,6 +122,41 @@ struct LivePreviewUniforms: Sendable, Equatable {
         )
     }
 
+    /// Maps a tap in the rendered viewfinder view (points, top-leading) through the exact same
+    /// centered aspect-fit → focal/aspect crop → inverse orientation rotation pipeline as the live
+    /// shader, yielding both the AVFoundation device point and the live depth UV at once.
+    static func tapFocusMapping(
+        forViewPoint viewPoint: CGPoint,
+        viewSize: CGSize,
+        configuration: LivePreviewConfiguration,
+        drawableWidth: Int,
+        drawableHeight: Int,
+        sensorWidth: Int,
+        sensorHeight: Int
+    ) -> LiveTapFocusMapping? {
+        guard viewSize.width > 0, viewSize.height > 0 else { return nil }
+        let viewNormalized = CGPoint(
+            x: min(max(Double(viewPoint.x / viewSize.width), 0), 1),
+            y: min(max(Double(viewPoint.y / viewSize.height), 0), 1)
+        )
+        guard let sensorPoint = sensorNormalizedPoint(
+            forViewNormalized: viewNormalized,
+            configuration: configuration,
+            drawableWidth: drawableWidth,
+            drawableHeight: drawableHeight,
+            sensorWidth: sensorWidth,
+            sensorHeight: sensorHeight
+        ) else { return nil }
+        // The raw landscape sensor frame sampled by the live shader and the live depth texture
+        // is also AVFoundation's normalized device coordinate system.
+        return LiveTapFocusMapping(
+            viewNormalized: viewNormalized,
+            deviceNormalized: sensorPoint,
+            depthNormalizedPoint: sensorPoint,
+            sensorNormalized: sensorPoint
+        )
+    }
+
     /// Canonical `FramingGeometry` for a live configuration + sensor/frame pixel size. The live
     /// viewfinder, capture crop and Darkroom preview all derive their normalized rect from this.
     static func framingGeometry(
@@ -134,7 +182,9 @@ struct LivePreviewUniforms: Sendable, Equatable {
         drawableHeight: Int,
         sourceWidth: Int,
         sourceHeight: Int,
-        fullRange: Bool = true
+        fullRange: Bool = true,
+        depthBokehEnabled: Bool = false,
+        depthHeatmapEnabled: Bool = false
     ) -> LivePreviewUniforms {
         let sensor = normalizedSensorSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
         let geometry = framingGeometry(
@@ -143,7 +193,11 @@ struct LivePreviewUniforms: Sendable, Equatable {
             sourceHeight: sensor.height
         )
         let crop = geometry.normalizedCropRect
-        let flags: UInt32 = (fullRange ? 1 : 0) | (configuration.usesFilmLUT ? 2 : 0)
+        let flags: UInt32 = (fullRange ? 1 : 0)
+            | (configuration.usesFilmLUT ? 2 : 0)
+            | (depthBokehEnabled ? 4 : 0)
+            | (depthHeatmapEnabled ? 8 : 0)
+            | (configuration.filmBypass ? 16 : 0)
         let grainBits = configuration.grainStrength.bitPattern
         return LivePreviewUniforms(
             viewport: SIMD4<Float>(

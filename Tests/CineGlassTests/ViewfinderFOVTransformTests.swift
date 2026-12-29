@@ -483,6 +483,13 @@ struct ViewfinderFOVTransformTests {
             }
         }
         let lut = try #require(LiveFilmLUTTextureFactory.makeTexture(device: device, data: LiveFilmLUTBaker.identityData()))
+        let depthFallback = try makeFloatTexture(
+            device: device,
+            width: 1,
+            height: 1,
+            format: .rgba16Float,
+            usage: [.shaderRead]
+        )
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = output
         pass.colorAttachments[0].loadAction = .clear
@@ -504,6 +511,7 @@ struct ViewfinderFOVTransformTests {
         encoder.setFragmentTexture(cbcrTexture, index: 1)
         encoder.setFragmentTexture(glow, index: 2)
         encoder.setFragmentTexture(lut, index: 3)
+        encoder.setFragmentTexture(depthFallback, index: 4)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commandBuffer.commit()

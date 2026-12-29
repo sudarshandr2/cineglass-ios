@@ -37,18 +37,25 @@ struct PhotoDimensions: Sendable, Equatable, Codable, Hashable, Identifiable {
     }
 }
 
-/// The four user-facing capture & processing modes delivered by Stage 9A.
+/// The four user-facing capture & processing modes delivered by Stage 9A and normalised by the
+/// Slice 9D 4-mode rename / clean taxonomy ("Process Zero", "Native Film", "ProRAW Max",
+/// "Apple Max").
 ///
-/// 1. `.processZero` — Halide Process Zero: single-frame 12-bit Bayer RAW, neutral linear develop.
-/// 2. `.nativeFilm` — True native film camera: single-frame 12-bit Bayer RAW (or ProRAW at 24/48MP)
+/// 1. `.processZero` — Process Zero: single-frame 12-bit Bayer RAW, pure linear develop.
+/// 2. `.nativeFilm` — Native Film: single-frame 12-bit Bayer RAW (or ProRAW at 24/48MP)
 ///    developed through Film V2 (+ optional 23-stage Optical Lens engine), DNG + HEIF saved paired.
-/// 3. `.appleProRAW` — Highest-quality Apple ProRAW Max (up to 48MP), untouched full-res DNG saved.
-/// 4. `.appleMaxProcessed` — Highest-quality Apple 10-bit HEIF / JPEG (12 / 24 / 48MP), saved directly.
+/// 3. `.appleProRAW` — ProRAW Max: highest-quality Apple ProRAW DNG (up to 48MP), untouched.
+/// 4. `.appleMaxProcessed` — Apple Max: highest-quality Apple 10-bit HEIF / JPEG (12 / 24 / 48MP).
+///
+/// **Persisted identifiers:** Slice 9D renamed the canonical `rawValue` identifiers to a clean
+/// kebab-case taxonomy (`process-zero` / `native-film` / `proraw-max` / `apple-max`). Decoding is
+/// backward compatible: every legacy raw value (`processZero`, `nativeFilm`, `appleProRAW`,
+/// `appleMaxProcessed`), display-name spelling and short code maps cleanly onto the renamed mode.
 enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiable {
-    case processZero
-    case nativeFilm
-    case appleProRAW
-    case appleMaxProcessed
+    case processZero = "process-zero"
+    case nativeFilm = "native-film"
+    case appleProRAW = "proraw-max"
+    case appleMaxProcessed = "apple-max"
 
     /// Standard sensor resolution classes exposed by the dynamic resolution selector.
     enum Resolution: Int, CaseIterable, Codable, Sendable, Identifiable {
@@ -96,6 +103,7 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
         }
     }
 
+    /// Uppercase mode label shared by the top-bar format picker, HUD badges and Darkroom pills.
     var shortLabel: String {
         switch self {
         case .processZero: "PROCESS ZERO"
@@ -105,13 +113,52 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
         }
     }
 
+    /// Compact format + process badge shown in the format menu and Darkroom metadata.
     var badgeLabel: String {
         switch self {
-        case .processZero: "P0 · BAYER"
-        case .nativeFilm: "FILM · RAW"
+        case .processZero: "LINEAR RAW"
+        case .nativeFilm: "FILM RAW"
         case .appleProRAW: "APPLE PRORAW"
-        case .appleMaxProcessed: "APPLE MAX"
+        case .appleMaxProcessed: "APPLE HEIF"
         }
+    }
+
+    // MARK: Clean mode taxonomy + backward-compatible Codable
+
+    /// Normalizes any persisted identifier (Slice 9D canonical raw value, Stage 9A legacy raw
+    /// value, display name or short code) onto the renamed mode. Case-, space-, `-` and `_`-
+    /// insensitive so `"appleProRAW"`, `"proraw-max"`, `"ProRAW Max"` all restore `.appleProRAW`.
+    static func fromPersistedIdentifier(_ raw: String) -> CaptureProcessingMode? {
+        let normalized = raw.lowercased().filter { $0.isLetter || $0.isNumber }
+        switch normalized {
+        case "processzero", "process0", "p0", "linear", "linearraw":
+            return .processZero
+        case "nativefilm", "film", "filmraw", "nativefilmraw":
+            return .nativeFilm
+        case "prorawmax", "proraw", "appleproraw", "appleprorawmax":
+            return .appleProRAW
+        case "applemax", "applemaxprocessed", "heif", "appleheif":
+            return .appleMaxProcessed
+        default:
+            return nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let mode = Self.fromPersistedIdentifier(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unrecognized CineGlass capture mode identifier: \(raw)"
+            )
+        }
+        self = mode
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 
     var subtitle: String {
@@ -306,8 +353,9 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
         )
         if available.contains(requested) { return requested }
         // The strict 12MP default falls back to the lowest class a lens actually offers (e.g.
-        // .mp24 on a 24/48-only sensor); explicit 24/48MP requests fall back to the highest
-        // supported class.
+        // .mp24 on a 24/48-only sensor); explicit 24/48MP requests clamp to the highest available
+        // class **at or below** the requested one (clamping may never silently upgrade above it),
+        // or to the lowest available class when no lower class exists.
         if requested == .mp12 {
             return available.first ?? defaultResolution(
                 supported: supported,
@@ -315,7 +363,12 @@ enum CaptureProcessingMode: String, CaseIterable, Codable, Sendable, Identifiabl
                 supportsAppleProRAW: supportsAppleProRAW
             )
         }
-        return available.last ?? defaultResolution(
+        if let clampedDown = available
+            .filter({ $0.rawValue <= requested.rawValue })
+            .max(by: { $0.rawValue < $1.rawValue }) {
+            return clampedDown
+        }
+        return available.first ?? defaultResolution(
             supported: supported,
             supportsBayerRAW: supportsBayerRAW,
             supportsAppleProRAW: supportsAppleProRAW

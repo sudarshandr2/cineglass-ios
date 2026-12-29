@@ -154,6 +154,7 @@ struct FilmStudioSheet: View {
                     if trimmedQuery.isEmpty, facet == .all {
                         recommendationsSection
                     }
+                    noneFilmRow
                     Text("ALL \(appState.filmCatalog.count) STOCKS")
                         .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                         .foregroundStyle(ThemeTokens.secondaryInk)
@@ -181,6 +182,54 @@ struct FilmStudioSheet: View {
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Explicit `Film: None` option — clean neutral output with no LUT, emulsion, grain or halation.
+    private var noneFilmRow: some View {
+        let isSelected = appState.selectedFilmStockProfile == nil
+        return Button {
+            appState.selectFilmStockNone()
+            appState.haptics.play(.manualTick)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "circle.slash")
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(CameraNoneSelection.displayName) — clean neutral")
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text("No film stock LUT, emulsion, grain or halation")
+                        .font(.caption2)
+                        .opacity(0.82)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.body.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .background(
+                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
+                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.14), lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Film None, clean neutral output")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private var searchField: some View {

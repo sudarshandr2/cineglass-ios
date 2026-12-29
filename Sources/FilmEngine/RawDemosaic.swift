@@ -23,21 +23,23 @@ enum RawDemosaicError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Transfer function actually produced by a `CIRAWFilter` decode.
+/// Look state reported by a `CIRAWFilter` decode.
 ///
 /// The Film V2 pipeline consumes **scene-linear** light (mid-gray ≈ 0.18). Apple's RAW filter
 /// only produces that response when every look control is neutralized (`boostAmount = 0`,
-/// `localToneMapAmount = 0`). When a control cannot be neutralized (newer `CIRAWFilterImpl`
-/// revisions can omit SDK-declared selectors, which the selector-guarded configuration would
-/// otherwise skip silently), the filter falls back to its default **display-referred SDR**
-/// rendering (sRGB-encoded). Treating those display-encoded samples as scene-linear is a double
-/// gamma that lifts blacks into milky grey, flattens contrast and desaturates color. This enum
-/// makes the transfer explicit so the inverse sRGB EOTF is applied exactly once.
+/// `boostShadowAmount = 0`, `localToneMapAmount = 0`). When a control cannot be neutralized,
+/// the filter falls back to its default **display-referred SDR** rendering. `RawDemosaic`
+/// selects the Core Image render destination from this transfer: confirmed-neutral output is
+/// rendered into a **linear sRGB** destination (the `RGBAh` bitmap is already scene-linear and
+/// must not be inverse-EOTF'd again), while an unconfirmed display-referred decode is rendered
+/// into an **sRGB** destination (the `RGBAh` bitmap is sRGB-encoded) and linearized exactly once
+/// with the inverse sRGB EOTF. This enum also gates the `-3 EV` / ×8 headroom decode to the
+/// confirmed scene-linear branch so a baked-in tone curve is never amplified.
 enum RawDecodeTransfer: String, Sendable, Equatable {
     /// Neutral look controls verified: Core Image output is scene-linear light.
     case sceneLinear
-    /// Look controls could not all be neutralized: output is display-referred (sRGB-encoded)
-    /// and must be linearized with the exact inverse sRGB EOTF.
+    /// Look controls could not all be neutralized: the filter's display-referred SDR look is
+    /// rendered into an sRGB destination (sRGB-encoded RGBAh) and inverse-EOTF'd exactly once.
     case displayReferredInverseSRGB
 }
 
@@ -45,9 +47,11 @@ enum RawDecodeTransfer: String, Sendable, Equatable {
 struct NeutralFilterReport: Sendable, Equatable {
     /// Effective global tone-curve amount after configuration (`0` = linear response).
     let boostAmount: Float
+    /// Effective shadow-boost amount after configuration (`0` = disabled).
+    let boostShadowAmount: Float
     /// Effective local tone-map amount after configuration (`0` = disabled).
     let localToneMapAmount: Float
-    /// Whether the filter supports local tone mapping at all (`false` for single-frame Bayer RAW).
+    /// Whether the local tone-map amount was readable and thus confirmed by the filter.
     let localToneMapSupported: Bool
     /// Exposure stops actually applied by the filter (negative headroom decode, or `0`).
     let appliedExposureStops: Float
@@ -57,24 +61,62 @@ struct NeutralFilterReport: Sendable, Equatable {
     let transfer: RawDecodeTransfer
     /// Linear scale that restores the headroom decode back to physical scene units.
     let linearScale: Float
+    /// Resolved KVC keys (public property or resolved `input*` alias) applied through the helper.
+    let appliedKeys: [String]
+    /// Requested control keys whose property selector and `input*` aliases were all absent.
+    let skippedKeys: [String]
+
+    init(
+        boostAmount: Float,
+        boostShadowAmount: Float = 0,
+        localToneMapAmount: Float,
+        localToneMapSupported: Bool,
+        appliedExposureStops: Float,
+        appliedBaselineExposure: Float,
+        transfer: RawDecodeTransfer,
+        linearScale: Float,
+        appliedKeys: [String] = [],
+        skippedKeys: [String] = []
+    ) {
+        self.boostAmount = boostAmount
+        self.boostShadowAmount = boostShadowAmount
+        self.localToneMapAmount = localToneMapAmount
+        self.localToneMapSupported = localToneMapSupported
+        self.appliedExposureStops = appliedExposureStops
+        self.appliedBaselineExposure = appliedBaselineExposure
+        self.transfer = transfer
+        self.linearScale = linearScale
+        self.appliedKeys = appliedKeys
+        self.skippedKeys = skippedKeys
+    }
 }
 
 /// Film V2 Step 1 — RAW demosaic / linear sRGB input decode.
 ///
 /// Stage 9A P0 forensic hardening (Stage 9C-Fix parity pass):
 /// * **Neutral `CIRAWFilter`**: every look/tone/NR/sharpening control is explicitly switched off
-///   (`boost`, `boostShadow`, `localToneMap`, `contrast`, `detail`, luminance/chroma NR, gamut
-///   mapping, EDR) and shadow bias / exposure are zeroed so Apple ProRAW and Bayer DNG decode to
-///   **scene-linear** light where a neutral mid-gray lands near `0.18`, never as a display-referred
-///   Smart HDR image with values above `1.0`. The DNG's as-shot `BaselineExposure` is preserved
-///   (zeroing it decodes the scene dark and pushes the film auto-exposure to lift the noise floor),
-///   and the decode runs `-3 EV` dark so highlights above the filter's `1.0` output cap survive,
-///   restored with an exact `×8` linear gain after readback. As-shot white balance is preserved
-///   unless a valid override is supplied.
-/// * **Verified transfer function**: the applied `boost` / local tone-map values are read back and
-///   logged. If the OS revision could not neutralize the look controls, the decoder knows the
-///   output is Apple's display-referred SDR rendering, renders into an sRGB destination and applies
-///   the exact inverse sRGB EOTF **once** — no double gamma and no lifted display-black pedestal.
+///   through the runtime-selector-checked `RAWFilterAccess` helper (`boostAmount`,
+///   `boostShadowAmount`, `localToneMapAmount`, `contrastAmount`, `detailAmount`,
+///   `sharpnessAmount`, luminance/chroma NR, gamut mapping, EDR). Each control resolves the public
+///   `CIRAWFilter` property selector first (checked with `responds(to:)`) and falls back to the
+///   CIFilter `input*` KVC alias (`inputBoost`, `inputBoostShadowAmount`,
+///   `inputLocalToneMapAmount`, `inputEV`, `inputBias`, `inputDisableGamutMap`, `inputDraftMode`,
+///   `inputImageOrientation`, ...). `CIRAWFilterImpl` revisions (iOS 27.0.1 / iPhone18,2) omit the
+///   public property selectors, so skipping without the `input*` fallback left Apple's default
+///   display tone curve active on Bayer RAW (`boostAmount = 1.0`); every applied/skipped key is
+///   reported in `raw:decode` `applied=[...] skipped=[...]`. Neutral, confirmed `boost = 0`,
+///   `boostShadow = 0`, `localToneMap = 0` decodes to **scene-linear** light where a neutral
+///   mid-gray lands near `0.18`. The DNG's as-shot `BaselineExposure` is preserved (zeroing it
+///   decodes the scene dark and pushes the film auto-exposure to lift the noise floor), and only
+///   the confirmed scene-linear branch runs `-3 EV` dark so highlights above the filter's `1.0`
+///   output cap survive, restored with an exact `×8` linear gain after readback. As-shot white
+///   balance is preserved unless a valid override is supplied.
+/// * **Verified transfer function**: `boost`, `boostShadow` and local tone-map values are read
+///   back and logged. A confirmed-neutral decode renders scene-linear `RGBAh` into the linear sRGB
+///   destination and is never inverse-EOTF'd again. If any of the three cannot be confirmed zero
+///   (e.g. an implementation missing both property and `input*` access), the output is Apple's
+///   display-referred SDR rendering (gamma-encoded pixels when boost > 0); the decoder then skips
+///   the headroom decode/scale and applies exactly one inverse sRGB EOTF in linear light.
 /// * **Explicit IEEE-754 half-float packing**: RAW pixels are rendered by Core Image into a
 ///   tightly packed `RGBAh` bitmap, converted/linearized, sanitized (non-finite / negative → 0,
 ///   clamped to the linear headroom bound), and uploaded with `bytesPerRow = width × 8` into an
@@ -162,13 +204,15 @@ enum RawDemosaic {
 
     /// Strictly neutral `CIRAWFilter` demosaic plus a pixel-exposure health report.
     ///
-    /// The rendered output is always converted to **scene-linear** light exactly once:
-    /// * neutral look controls verified (`boost = 0`, `localToneMap = 0`) → Core Image is
-    ///   rendered into a linear sRGB destination and the `-3 EV` headroom decode is restored
-    ///   with an exact `×8` linear gain (no clipping at 1.0, no gamma change);
-    /// * look controls could not be neutralized → Core Image's default display-referred SDR
-    ///   rendering is rendered into an sRGB destination and converted with the exact inverse
-    ///   sRGB EOTF (no double gamma, no milky black pedestal).
+    /// The filter output is color-managed by Core Image into the destination matching the
+    /// verified transfer:
+    /// * neutral look controls verified (`boost = 0`, `boostShadow = 0`, `localToneMap = 0`) →
+    ///   render into a **linear sRGB** destination so `RGBAh` is scene-linear, restore the
+    ///   `-3 EV` headroom decode with an exact `×8` linear gain after readback (no clipping at
+    ///   1.0, no gamma change), and apply no inverse EOTF;
+    /// * look controls could not be neutralized → render into an **sRGB** destination so `RGBAh`
+    ///   is sRGB-encoded display-referred output, keep `exposure = 0` / `linearScale = 1`, and
+    ///   apply the inverse sRGB EOTF exactly once in `convertDecodedHalfFloatRGBAInPlace`.
     static func demosaicRAWWithHealth(
         data: Data,
         device: MTLDevice,
@@ -197,10 +241,12 @@ enum RawDemosaic {
             guard width > 0, height > 0 else {
                 throw RawDemosaicError.rawFilterUnavailable
             }
-            let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)
-            let displaySpace = CGColorSpace(name: CGColorSpace.sRGB)
-            guard let workingSpace = linearSpace,
-                  let destinationSpace = report.transfer == .sceneLinear ? linearSpace : displaySpace else {
+            // Render into the destination matching the verified transfer: linear sRGB for a
+            // confirmed-neutral decode (scene-linear RGBAh, no inverse EOTF afterwards) or sRGB
+            // for a display-referred decode (sRGB-encoded RGBAh, inverse-EOTF'd exactly once).
+            let transfer = Self.transferForLinearRGBAh(report)
+            guard let workingSpace = CGColorSpace(name: CGColorSpace.linearSRGB),
+                  let destinationSpace = Self.renderDestinationColorSpace(for: transfer) else {
                 throw RawDemosaicError.renderFailed
             }
             var halfBits = [UInt16](repeating: 0, count: width * height * 4)
@@ -234,13 +280,13 @@ enum RawDemosaic {
         let health = convertDecodedHalfFloatRGBAInPlace(
             &rendered.bits,
             pixelCount: rendered.width * rendered.height,
-            transfer: rendered.report.transfer,
+            transfer: Self.transferForLinearRGBAh(rendered.report),
             linearScale: rendered.report.linearScale,
             maximumLinearValue: maximumLinearRadiance
         )
         AppSessionLogger.shared.log(
             .capture,
-            "raw:decode \(rendered.width)x\(rendered.height) transfer=\(rendered.report.transfer.rawValue) boost=\(String(format: "%.3f", rendered.report.boostAmount)) ltm=\(String(format: "%.3f", rendered.report.localToneMapAmount)) ltmSupported=\(rendered.report.localToneMapSupported) exposure=\(String(format: "%.2f", rendered.report.appliedExposureStops)) scale=\(String(format: "%.2f", rendered.report.linearScale)) baseline=\(String(format: "%.3f", rendered.report.appliedBaselineExposure)) meanLuma=\(String(format: "%.4f", health.meanLuma)) clipped=\(String(format: "%.3f", health.clippedFraction))"
+            "raw:decode \(rendered.width)x\(rendered.height) transfer=\(Self.transferForLinearRGBAh(rendered.report).rawValue) look=\(rendered.report.transfer.rawValue) boost=\(String(format: "%.3f", rendered.report.boostAmount)) boostShadow=\(String(format: "%.3f", rendered.report.boostShadowAmount)) ltm=\(String(format: "%.3f", rendered.report.localToneMapAmount)) ltmSupported=\(rendered.report.localToneMapSupported) exposure=\(String(format: "%.2f", rendered.report.appliedExposureStops)) scale=\(String(format: "%.2f", rendered.report.linearScale)) baseline=\(String(format: "%.3f", rendered.report.appliedBaselineExposure)) applied=[\(rendered.report.appliedKeys.joined(separator: ","))] skipped=[\(rendered.report.skippedKeys.joined(separator: ","))] meanLuma=\(String(format: "%.4f", health.meanLuma)) clipped=\(String(format: "%.3f", health.clippedFraction))"
         )
         let texture = try makeHalfFloatTexture(
             bits: rendered.bits,
@@ -249,6 +295,301 @@ enum RawDemosaic {
             device: device
         )
         return (texture, health)
+    }
+
+    /// Runtime-selector-checked KVC access to version-dependent `CIRAWFilter` properties.
+    ///
+    /// `CIRAWFilterImpl` revisions (iOS 27.0.1 / iPhone18,2) omit the public `CIRAWFilter` property
+    /// selectors that the SDK declares (`setBoostAmount:`, `setBoostShadowAmount:`, ...), so a
+    /// direct Swift property access crashes with `doesNotRecognizeSelector:` (SIGABRT). The same
+    /// implementation exposes its parameters through CIFilter's `input*` KVC keys
+    /// (`inputBoost`, `inputBoostShadowAmount`, `inputLocalToneMapAmount`, `inputEV`,
+    /// `inputBaselineExposure`, `inputBias`, `inputDisableGamutMap`, `inputDraftMode`,
+    /// `inputImageOrientation`, `inputNeutralChromaticityX`/`Y`, ...). Skipping the public selector
+    /// without resolving the `input*` alias leaves Apple's default display tone curve active on
+    /// Bayer RAW (`boostAmount = 1.0`), which is the milky-shadow regression.
+    ///
+    /// Every optional/version-dependent write and read routes through this helper, which resolves
+    /// the public property selector first and falls back to the CIFilter `input*` key, checking
+    /// runtime selectors / `inputKeys` before KVC `setValue(_:forKey:)` / `value(forKey:)`, and
+    /// records the exact keys applied or skipped for `raw:decode` telemetry.
+    struct RAWFilterAccess {
+        let object: NSObject
+        private(set) var applied: [String] = []
+        private(set) var skipped: [String] = []
+
+        /// One resolved KVC path: the KVC key, its runtime setter, and whether it is a CIFilter
+        /// `input*` alias.
+        struct WritePath: Equatable, Sendable {
+            let key: String
+            let setterSelector: String
+            let isInputKey: Bool
+        }
+
+        init(_ object: NSObject) {
+            self.object = object
+        }
+
+        /// KVC setter selector name for a property key (`boostAmount` → `setBoostAmount:`).
+        static func setterSelector(for key: String) -> String {
+            "set\(key.prefix(1).uppercased())\(key.dropFirst()):"
+        }
+
+        /// CIFilter `input*` KVC aliases for a public `CIRAWFilter` property.
+        ///
+        /// `CIRAWFilterImpl` stores raw parameters under these keys. Public property names often
+        /// differ (`exposure` → `inputEV`, `shadowBias` → `inputBias`, `gamutMappingEnabled` →
+        /// inverted `inputDisableGamutMap`, `draftModeEnabled` → `inputDraftMode`, `orientation`
+        /// → `inputImageOrientation`).
+        static func inputKeyCandidates(for key: String) -> [String] {
+            switch key {
+            case "baselineExposure": return ["inputBaselineExposure"]
+            case "shadowBias": return ["inputBias"]
+            case "boostAmount": return ["inputBoost"]
+            case "boostShadowAmount": return ["inputBoostShadowAmount"]
+            case "localToneMapAmount": return ["inputLocalToneMapAmount"]
+            case "contrastAmount": return ["inputContrastAmount"]
+            case "detailAmount": return ["inputDetailAmount"]
+            case "sharpnessAmount": return ["inputSharpnessAmount"]
+            case "luminanceNoiseReductionAmount": return ["inputLuminanceNoiseReductionAmount"]
+            case "colorNoiseReductionAmount": return ["inputColorNoiseReductionAmount"]
+            case "extendedDynamicRangeAmount": return ["inputExtendedDynamicRangeAmount", "inputEnableEDRMode"]
+            case "exposure": return ["inputEV", "inputExposure"]
+            case "orientation": return ["inputImageOrientation"]
+            case "scaleFactor": return ["inputScaleFactor"]
+            default:
+                return ["input\(key.prefix(1).uppercased())\(key.dropFirst())"]
+            }
+        }
+
+        /// Candidate boolean write paths including inverted CIFilter keys
+        /// (`gamutMappingEnabled = false` → `inputDisableGamutMap = true`).
+        static func boolWritePaths(for key: String) -> [(path: WritePath, inverted: Bool)] {
+            var paths: [(path: WritePath, inverted: Bool)] = [
+                (
+                    WritePath(
+                        key: key,
+                        setterSelector: setterSelector(for: key),
+                        isInputKey: false
+                    ),
+                    false
+                )
+            ]
+            switch key {
+            case "draftModeEnabled":
+                paths.append((
+                    path: WritePath(key: "inputDraftMode", setterSelector: "setInputDraftMode:", isInputKey: true),
+                    inverted: false
+                ))
+            case "gamutMappingEnabled":
+                paths.append((
+                    path: WritePath(key: "inputDisableGamutMap", setterSelector: "setInputDisableGamutMap:", isInputKey: true),
+                    inverted: true
+                ))
+                paths.append((
+                    path: WritePath(key: "inputGamutMappingEnabled", setterSelector: "setInputGamutMappingEnabled:", isInputKey: true),
+                    inverted: false
+                ))
+            default:
+                break
+            }
+            return paths
+        }
+
+        /// `true` when the runtime object responds to the exact selector.
+        func responds(to selector: String) -> Bool {
+            object.responds(to: NSSelectorFromString(selector))
+        }
+
+        /// Input keys advertised by a `CIFilter` (safe KVC domain even when a getter selector is
+        /// resolved dynamically through CIFilter's attribute dictionary).
+        private var listedInputKeys: Set<String> {
+            guard let filter = object as? CIFilter else { return [] }
+            var keys = Set<String>(filter.inputKeys)
+            keys.formUnion(filter.attributes.keys)
+            return keys
+        }
+
+        /// Write paths for a floating-point control, property selector first then `input*` alias.
+        func writePaths(for key: String) -> [WritePath] {
+            var paths = [
+                WritePath(
+                    key: key,
+                    setterSelector: Self.setterSelector(for: key),
+                    isInputKey: false
+                )
+            ]
+            for alias in Self.inputKeyCandidates(for: key) {
+                paths.append(
+                    WritePath(
+                        key: alias,
+                        setterSelector: Self.setterSelector(for: alias),
+                        isInputKey: true
+                    )
+                )
+            }
+            return paths
+        }
+
+        private func canWrite(_ path: WritePath) -> Bool {
+            if responds(to: path.setterSelector) { return true }
+            return path.isInputKey && listedInputKeys.contains(path.key)
+        }
+
+        /// Resolves the concrete KVC path used to write `key` on this runtime object.
+        func resolvedWritePath(for key: String) -> WritePath? {
+            writePaths(for: key).first(where: canWrite)
+        }
+
+        private func canRead(_ key: String, isInputKey: Bool) -> Bool {
+            if responds(to: key) { return true }
+            let capitalized = key.prefix(1).uppercased() + key.dropFirst()
+            if responds(to: "is\(capitalized)") { return true }
+            return isInputKey && listedInputKeys.contains(key)
+        }
+
+        /// Resolves the concrete KVC key used to read `key` on this runtime object.
+        func resolvedReadKey(for key: String) -> String? {
+            let candidates = [key] + Self.inputKeyCandidates(for: key)
+            for (index, candidate) in candidates.enumerated()
+            where canRead(candidate, isInputKey: index > 0) {
+                return candidate
+            }
+            return nil
+        }
+
+        /// Records `key` as applied only when the runtime object responds to `selector`.
+        @discardableResult
+        mutating func guardSelector(_ selector: String, forKey key: String) -> Bool {
+            guard responds(to: selector) else {
+                skipped.append(key)
+                return false
+            }
+            applied.append(key)
+            return true
+        }
+
+        /// Writes a floating-point property through KVC only when a runtime property setter or
+        /// CIFilter `input*` key exists.
+        @discardableResult
+        mutating func setFloat(
+            _ value: Float,
+            forKey key: String,
+            setterSelector: String? = nil
+        ) -> Bool {
+            let paths = writePaths(for: key)
+            for (index, path) in paths.enumerated() {
+                let selector = index == 0 ? (setterSelector ?? path.setterSelector) : path.setterSelector
+                let accessible = responds(to: selector)
+                    || (path.isInputKey && listedInputKeys.contains(path.key))
+                guard accessible else { continue }
+                object.setValue(NSNumber(value: value), forKey: path.key)
+                applied.append(path.key)
+                return true
+            }
+            skipped.append(key)
+            return false
+        }
+
+        /// Writes a boolean property through KVC only when a runtime property setter or
+        /// CIFilter `input*` key exists (inverting `inputDisableGamutMap` when needed).
+        @discardableResult
+        mutating func setBool(
+            _ value: Bool,
+            forKey key: String,
+            setterSelector: String
+        ) -> Bool {
+            let paths = Self.boolWritePaths(for: key)
+            for (index, entry) in paths.enumerated() {
+                let selector = index == 0 ? setterSelector : entry.path.setterSelector
+                let accessible = responds(to: selector)
+                    || (entry.path.isInputKey && listedInputKeys.contains(entry.path.key))
+                guard accessible else { continue }
+                let written = entry.inverted ? !value : value
+                object.setValue(NSNumber(value: written), forKey: entry.path.key)
+                applied.append(entry.path.key)
+                return true
+            }
+            skipped.append(key)
+            return false
+        }
+
+        /// Reads a floating-point property through KVC from the property getter or `input*` alias.
+        func float(forKey key: String, getterSelector: String? = nil) -> Float? {
+            let candidates = [key] + Self.inputKeyCandidates(for: key)
+            for (index, candidate) in candidates.enumerated() {
+                let selector = index == 0 ? (getterSelector ?? candidate) : candidate
+                let capitalized = candidate.prefix(1).uppercased() + candidate.dropFirst()
+                let accessible = responds(to: selector)
+                    || responds(to: "is\(capitalized)")
+                    || (index > 0 && listedInputKeys.contains(candidate))
+                guard accessible else { continue }
+                if let number = object.value(forKey: candidate) as? NSNumber {
+                    return number.floatValue
+                }
+            }
+            return nil
+        }
+
+        /// Writes the sensor-buffer orientation via the public property or `inputImageOrientation`
+        /// / `inputIgnoreOrientation` CIFilter keys.
+        @discardableResult
+        mutating func setOrientation(_ orientation: CGImagePropertyOrientation) -> Bool {
+            if responds(to: "setOrientation:") {
+                object.setValue(NSNumber(value: orientation.rawValue), forKey: "orientation")
+                applied.append("orientation")
+                return true
+            }
+            if responds(to: "setInputImageOrientation:")
+                || listedInputKeys.contains("inputImageOrientation") {
+                object.setValue(NSNumber(value: orientation.rawValue), forKey: "inputImageOrientation")
+                applied.append("inputImageOrientation")
+                return true
+            }
+            // `.up` keeps the raw sensor buffer; ignoring metadata orientation does the same on
+            // implementations that only expose the legacy `inputIgnoreOrientation` switch.
+            if orientation == .up,
+               responds(to: "setInputIgnoreOrientation:")
+                || listedInputKeys.contains("inputIgnoreOrientation") {
+                object.setValue(NSNumber(value: true), forKey: "inputIgnoreOrientation")
+                applied.append("inputIgnoreOrientation")
+                return true
+            }
+            skipped.append("orientation")
+            return false
+        }
+
+        /// Writes the as-shot / override neutral chromaticity via the public `CGPoint` property
+        /// or the `inputNeutralChromaticityX` / `Y` CIFilter keys.
+        @discardableResult
+        mutating func setNeutralChromaticity(
+            _ point: CGPoint,
+            directPropertySetter: ((CGPoint) -> Void)? = nil
+        ) -> Bool {
+            if responds(to: "setNeutralChromaticity:") {
+                guard let directPropertySetter else {
+                    skipped.append("neutralChromaticity")
+                    return false
+                }
+                directPropertySetter(point)
+                applied.append("neutralChromaticity")
+                return true
+            }
+            let listed = listedInputKeys
+            let canX = responds(to: "setInputNeutralChromaticityX:")
+                || listed.contains("inputNeutralChromaticityX")
+            let canY = responds(to: "setInputNeutralChromaticityY:")
+                || listed.contains("inputNeutralChromaticityY")
+            if canX && canY {
+                object.setValue(NSNumber(value: Float(point.x)), forKey: "inputNeutralChromaticityX")
+                object.setValue(NSNumber(value: Float(point.y)), forKey: "inputNeutralChromaticityY")
+                applied.append("inputNeutralChromaticityX")
+                applied.append("inputNeutralChromaticityY")
+                return true
+            }
+            skipped.append("neutralChromaticity")
+            return false
+        }
     }
 
     /// Applies the canonical linear ProRAW / Bayer RAW recipe and reports the controls that were
@@ -261,11 +602,15 @@ enum RawDemosaic {
     /// * optional `headroomStops` dark decode (`exposure = -stops`) so highlights above 1.0
     ///   survive `CIRAWFilter`'s output cap, restored exactly in linear light after readback.
     ///
-    /// Every optional setter is guarded with `responds(to:)` because Core Image's
-    /// `CIRAWFilterImpl` on newer iOS releases does not implement every SDK-declared property
-    /// (`setDraftModeEnabled:` throws an unrecognized-selector exception on iOS 27).
-    /// The returned `NeutralFilterReport` reads back the effective values so the caller can
-    /// choose between scene-linear pass-through and the inverse-sRGB linearization fallback.
+    /// Every optional/version-dependent control write and read goes through `RAWFilterAccess`
+    /// (public property selector first, then the CIFilter `input*` KVC alias; runtime
+    /// `responds(to:)` / `inputKeys` check before KVC `setValue(_:forKey:)` / `value(forKey:)`),
+    /// so an omitted selector on a newer `CIRAWFilterImpl` (iOS 27.0.1) resolves to its `input*`
+    /// key instead of crashing with `doesNotRecognizeSelector:` or leaving the default tone curve
+    /// active. The returned `NeutralFilterReport` reads back the effective values and lists the
+    /// exact `applied` / `skipped` keys for telemetry, and decides whether the `-3 EV` headroom
+    /// decode can be applied. Confirmed-neutral renders scene-linear `RGBAh`; unconfirmed look
+    /// controls are display-referred and receive exactly one inverse sRGB EOTF after readback.
     @discardableResult
     static func configureNeutralFilter(
         _ filter: CIRAWFilter,
@@ -273,96 +618,143 @@ enum RawDemosaic {
         orientationOverride: CGImagePropertyOrientation? = nil,
         headroomStops: Float = 0
     ) -> NeutralFilterReport {
-        let rawFilter = filter
-        let object = rawFilter as NSObject
-        func responds(_ selector: String) -> Bool {
-            object.responds(to: NSSelectorFromString(selector))
-        }
-        @discardableResult
-        func apply(_ selector: String, _ body: () -> Void) -> Bool {
-            guard responds(selector) else { return false }
-            body()
-            return true
-        }
-        func readBoost() -> Float? { responds("boostAmount") ? rawFilter.boostAmount : nil }
-        func readLocalToneMap() -> Float? { responds("localToneMapAmount") ? rawFilter.localToneMapAmount : nil }
-        func readExposure() -> Float? { responds("exposure") ? rawFilter.exposure : nil }
-        func readBaseline() -> Float? { responds("baselineExposure") ? rawFilter.baselineExposure : nil }
+        var access = RAWFilterAccess(filter)
+        return configureNeutralControls(
+            access: &access,
+            neutralChromaticity: neutralChromaticity,
+            orientationOverride: orientationOverride,
+            headroomStops: headroomStops,
+            directChromaticitySetter: { filter.neutralChromaticity = $0 }
+        )
+    }
 
-        // Draft mode is not needed for a one-shot capture and is absent on newer CIRAWFilterImpl.
-        apply("setDraftModeEnabled:") { rawFilter.isDraftModeEnabled = false }
-        // Look & tone controls: neutralize everything Apple's SDR rendering applies.
+    /// Selector- and `input*`-alias-aware neutralization core shared by `configureNeutralFilter`
+    /// and deterministic tests (stub `NSObject`s mimic `CIRAWFilterImpl` exposing only
+    /// `inputBoost` / `inputBoostShadowAmount` / `inputLocalToneMapAmount` / `inputEV` ... keys,
+    /// or the public `CIRAWFilter` property selectors).
+    @discardableResult
+    static func configureNeutralControls(
+        access: inout RAWFilterAccess,
+        neutralChromaticity: CGPoint? = nil,
+        orientationOverride: CGImagePropertyOrientation? = nil,
+        headroomStops: Float = 0,
+        directChromaticitySetter: ((CGPoint) -> Void)? = nil
+    ) -> NeutralFilterReport {
+        // Draft mode is absent on newer CIRAWFilterImpl revisions; every optional look/tone/NR/
+        // sharpening control goes through the selector-checked KVC helper (public property
+        // selector first, CIFilter `input*` alias fallback), so a missing selector is skipped
+        // rather than leaving Apple's display tone curve baked into the decode.
+        access.setBool(false, forKey: "draftModeEnabled", setterSelector: "setDraftModeEnabled:")
         // BaselineExposure stays as captured from the DNG (do NOT force it to 0).
-        apply("setShadowBias:") { rawFilter.shadowBias = 0 }
-        apply("setBoostAmount:") { rawFilter.boostAmount = 0 }
-        apply("setBoostShadowAmount:") { rawFilter.boostShadowAmount = 0 }
-        apply("setLocalToneMapAmount:") { rawFilter.localToneMapAmount = 0 }
-        apply("setContrastAmount:") { rawFilter.contrastAmount = 0 }
-        apply("setDetailAmount:") { rawFilter.detailAmount = 0 }
-        apply("setSharpnessAmount:") { rawFilter.sharpnessAmount = 0 }
-        // Noise reduction & domain shaping are disabled: film grain / optical halation need
-        // honest sensor data, and Apple's NR / gamut mapping / EDR all distort linear light.
-        apply("setLuminanceNoiseReductionAmount:") { rawFilter.luminanceNoiseReductionAmount = 0 }
-        apply("setColorNoiseReductionAmount:") { rawFilter.colorNoiseReductionAmount = 0 }
-        apply("setExtendedDynamicRangeAmount:") { rawFilter.extendedDynamicRangeAmount = 0 }
-        apply("setGamutMappingEnabled:") { rawFilter.isGamutMappingEnabled = false }
+        access.setFloat(0, forKey: "shadowBias")
+        access.setFloat(0, forKey: "boostAmount")
+        access.setFloat(0, forKey: "boostShadowAmount")
+        access.setFloat(0, forKey: "localToneMapAmount")
+        access.setFloat(0, forKey: "contrastAmount")
+        access.setFloat(0, forKey: "detailAmount")
+        access.setFloat(0, forKey: "sharpnessAmount")
+        access.setFloat(0, forKey: "luminanceNoiseReductionAmount")
+        access.setFloat(0, forKey: "colorNoiseReductionAmount")
+        access.setFloat(0, forKey: "extendedDynamicRangeAmount")
+        access.setBool(false, forKey: "gamutMappingEnabled", setterSelector: "setGamutMappingEnabled:")
         // Optional deterministic sensor-buffer orientation (Stage 9B-Fix-1B2): the coordinator's
         // crop path passes `.up` so the linear texture is always the raw landscape sensor buffer
         // and `AspectCropper.captureCropGeometry` applies the single centered rotation + crop
         // identically in capture, Darkroom preview and export. `nil` leaves CIRAWFilter's default
         // (metadata) orientation intact for upright direct decoders (Process Zero, Film fallback).
         if let orientationOverride {
-            apply("setOrientation:") { rawFilter.orientation = orientationOverride }
+            access.setOrientation(orientationOverride)
         }
         // White balance: keep the camera's as-shot neutral unless a valid override is supplied.
         if let neutralChromaticity,
            neutralChromaticity.x.isFinite, neutralChromaticity.y.isFinite,
            neutralChromaticity.x > 0.05, neutralChromaticity.x < 0.95,
            neutralChromaticity.y > 0.05, neutralChromaticity.y < 0.95 {
-            apply("setNeutralChromaticity:") { rawFilter.neutralChromaticity = neutralChromaticity }
+            access.setNeutralChromaticity(neutralChromaticity, directPropertySetter: directChromaticitySetter)
         }
 
-        // Read back the effective look state. A missing getter falls back to what we just applied
-        // (or the Apple default when the setter was unavailable too).
-        let setBoost = responds("setBoostAmount:")
-        let setLocalToneMap = responds("setLocalToneMapAmount:")
-        let boost = readBoost() ?? (setBoost ? 0 : 1)
-        let localToneMapSupported = responds("localToneMapAmount") || responds("setLocalToneMapAmount:")
-        let localToneMap = readLocalToneMap() ?? (setLocalToneMap ? 0 : 1)
+        // Read back the effective look state through the same alias-aware helper. A missing
+        // getter cannot prove neutrality, so every unconfirmed control falls back to the
+        // non-neutral default (1.0), which also gates off the headroom decode.
+        let boost = access.float(forKey: "boostAmount") ?? 1.0
+        let boostShadow = access.float(forKey: "boostShadowAmount") ?? 1.0
+        let localToneMapReadback = access.float(forKey: "localToneMapAmount")
+        let localToneMapSupported = localToneMapReadback != nil
+        let localToneMap = localToneMapReadback ?? 1.0
         let transfer = resolveDecodeTransfer(
             boostAmount: boost,
+            boostShadowAmount: boostShadow,
             localToneMapAmount: localToneMap,
             localToneMapSupported: localToneMapSupported
         )
-        // Only the verified scene-linear branch decodes dark for highlight headroom; the
-        // display-referred fallback keeps exposure at 0 (its SDR curve already maps [0, 1]).
+        // Only the verified scene-linear branch (boost == 0, boostShadow == 0, localToneMap == 0
+        // all confirmed by readback) decodes dark for highlight headroom; the display-referred
+        // fallback keeps exposure at 0 and scale at 1 so a baked-in tone curve can never be
+        // amplified x8 into a milky shadow pedestal.
         let headroom = transfer == .sceneLinear ? max(headroomStops.isFinite ? headroomStops : 0, 0) : 0
         let desiredExposure: Float = headroom > 0 ? -headroom : 0
-        let setExposure = apply("setExposure:") { rawFilter.exposure = desiredExposure }
-        let appliedExposure = readExposure() ?? (setExposure ? desiredExposure : 0)
-        let baseline = readBaseline() ?? 0
+        let exposureApplied = access.setFloat(desiredExposure, forKey: "exposure")
+        let exposureReadback = access.float(forKey: "exposure")
+            ?? (exposureApplied ? desiredExposure : 0)
+        let appliedExposure = transfer == .sceneLinear ? exposureReadback : 0
+        let baseline = access.float(forKey: "baselineExposure") ?? 0
         return NeutralFilterReport(
             boostAmount: boost,
+            boostShadowAmount: boostShadow,
             localToneMapAmount: localToneMap,
             localToneMapSupported: localToneMapSupported,
             appliedExposureStops: appliedExposure,
             appliedBaselineExposure: baseline,
             transfer: transfer,
-            linearScale: linearScale(forAppliedExposureStops: appliedExposure)
+            linearScale: linearScale(forAppliedExposureStops: appliedExposure),
+            appliedKeys: access.applied,
+            skippedKeys: access.skipped
+        )
+    }
+
+    /// Core Image render destination color space for a verified transfer: linear sRGB for
+    /// confirmed scene-linear decodes, sRGB for display-referred decodes whose RGBAh pixels will
+    /// receive exactly one inverse sRGB EOTF.
+    static func renderDestinationColorSpace(for transfer: RawDecodeTransfer) -> CGColorSpace? {
+        CGColorSpace(name: transfer == .sceneLinear ? CGColorSpace.linearSRGB : CGColorSpace.sRGB)
+    }
+
+    /// Transfer policy for the rendered `RGBAh` pixels. Only a neutral filter (boost = 0,
+    /// boostShadow = 0, local tone map = 0 all confirmed) produces scene-linear RGBAh rendered
+    /// into the linear destination; when any look control could not be neutralized (e.g. an OS
+    /// build that omits both public selectors and `input*` keys), the filter output is
+    /// display-referred, rendered into an sRGB destination, and gets exactly one inverse sRGB
+    /// EOTF in `convertDecodedHalfFloatRGBAInPlace` — never a second pass on scene-linear pixels.
+    nonisolated static func transferForLinearRGBAh(_ report: NeutralFilterReport) -> RawDecodeTransfer {
+        resolveDecodeTransfer(
+            boostAmount: report.boostAmount,
+            boostShadowAmount: report.boostShadowAmount,
+            localToneMapAmount: report.localToneMapAmount,
+            localToneMapSupported: report.localToneMapSupported
         )
     }
 
     /// Decides whether a `CIRAWFilter` decode is scene-linear or fell back to Apple's
-    /// display-referred SDR rendering. Pure so the policy is testable on every platform.
+    /// display-referred SDR rendering. Neutrality requires `boostAmount`, `boostShadowAmount`
+    /// and `localToneMapAmount` all confirmed at zero (`localToneMapSupported == false` means the
+    /// readback was unavailable, so neutrality is not proven). Pure so the policy is testable on
+    /// every platform.
     static func resolveDecodeTransfer(
         boostAmount: Float,
+        boostShadowAmount: Float = 0,
         localToneMapAmount: Float,
         localToneMapSupported: Bool
     ) -> RawDecodeTransfer {
         let boostNeutral = boostAmount.isFinite && abs(boostAmount) <= 0.01
-        let localToneNeutral = !localToneMapSupported
-            || (localToneMapAmount.isFinite && abs(localToneMapAmount) <= 0.01)
-        return boostNeutral && localToneNeutral ? .sceneLinear : .displayReferredInverseSRGB
+        let boostShadowNeutral = boostShadowAmount.isFinite && abs(boostShadowAmount) <= 0.01
+        // localToneMapSupported == false means the local tone-map value could not be read back,
+        // so its neutrality is not confirmed (never assume zero from an absent property).
+        let localToneNeutral = localToneMapSupported
+            && localToneMapAmount.isFinite
+            && abs(localToneMapAmount) <= 0.01
+        return boostNeutral && boostShadowNeutral && localToneNeutral
+            ? .sceneLinear
+            : .displayReferredInverseSRGB
     }
 
     /// Exact linear gain that cancels an applied dark exposure decode (`2^-stops`).
@@ -451,7 +843,10 @@ enum RawDemosaic {
             return LinearExposureHealth(pixelCount: 0, meanLuma: 0, clippedFraction: 0, nonFiniteCount: 0)
         }
         let ceiling = max(maximumLinearValue, 1.0)
-        let scale = linearScale.isFinite && linearScale > 0 ? linearScale : 1
+        // Headroom gain only belongs to the verified scene-linear branch; a display-referred
+        // fallback is never amplified (that would turn a lifted black pedestal into milky grey).
+        let requestedScale = transfer == .sceneLinear ? linearScale : 1
+        let scale = requestedScale.isFinite && requestedScale > 0 ? requestedScale : 1
         var lumaSum: Double = 0
         var clippedCount = 0
         var nonFiniteCount = 0

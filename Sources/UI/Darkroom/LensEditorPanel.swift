@@ -46,6 +46,8 @@ struct LensEditorPanel: View {
                             Color.clear
                                 .frame(width: sideInset, height: 1)
                                 .id("lens-card-leading")
+                            noneLensCard
+                                .id(CameraNoneSelection.id)
                             ForEach(orderedLenses) { lens in
                                 lensCard(lens)
                                     .id(lens.id)
@@ -113,9 +115,48 @@ struct LensEditorPanel: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
+    /// Explicit `Lens: None` in Darkroom — skips Optical23 depth/bokeh/vignette/CA on export.
+    private var noneLensCard: some View {
+        let isSelected = darkroom.selectedLensId == CameraNoneSelection.id || darkroom.selectedLensId.isEmpty
+        return Button {
+            darkroom.selectLensNone()
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "circle.slash")
+                    .font(.system(size: 22, weight: .semibold))
+                    .frame(height: 34)
+                Text(CameraNoneSelection.displayName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                Text("No optical effect")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+                    .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.84))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+            .frame(width: cellWidth, height: cardHeight)
+            .background(
+                isSelected ? Color.white.opacity(0.10) : Color.white.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.12),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Lens None")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
     private func scrollToSelected(_ reader: ScrollViewProxy, animated: Bool) {
-        let activeID = darkroom.selectedLensId
-        guard orderedLenses.contains(where: { $0.id == activeID }) else { return }
+        let activeID = darkroom.selectedLensId.isEmpty ? CameraNoneSelection.id : darkroom.selectedLensId
+        guard activeID == CameraNoneSelection.id || orderedLenses.contains(where: { $0.id == activeID }) else { return }
         if animated {
             withAnimation(
                 reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.32, bounce: 0.08)

@@ -5,9 +5,15 @@
 .DESCRIPTION
     Compiles every CineGlass Metal shader with the Windows Metal Developer Tools
     (metal.exe / metallib.exe) into build\metal\default.metallib, syncs the repo
-    into a persistent WSL2 ext4 directory, builds + signs a local .ipa with
-    `xtool dev build --sign --ipa`, copies it to build\local-ipa\CineGlass-local.ipa
-    and (unless -SkipDeploy) installs it wirelessly with pymobiledevice3.
+    into a persistent WSL2 ext4 directory, builds a local .ipa and signs it with
+    zsign using your own .p12 certificate + .mobileprovision profile, copies it to
+    build\local-ipa\CineGlass-local.ipa and (unless -SkipDeploy) installs it
+    wirelessly with pymobiledevice3.
+
+    Certificate signing is REQUIRED: when no certificate/profile is found the
+    script aborts instead of silently falling back to `xtool --sign` (free
+    personal team, capped at 3 installed apps per device and missing kernel
+    memory entitlements). Pass -AllowFreeTeamFallback to opt in explicitly.
 
     This script NEVER touches project.yml, XcodeGen, .github/workflows, or app
     Swift/Metal sources. Xcode CI remains owned by project.yml.
@@ -24,15 +30,24 @@
     Optional path to a .p12 signing certificate (Windows path). When provided
     together with -ProvisionPath, the unsigned .ipa is built with xtool and then
     signed with zsign in WSL using the supplied certificate + provisioning
-    profile. Falls back to the env var CINEGLASS_P12_PATH.
+    profile. Falls back to the CINEGLASS_P12_PATH environment variable (Process
+    scope first, then User scope).
 
 .PARAMETER ProvisionPath
     Optional path to a .mobileprovision profile (Windows path). Required when
-    -P12Path is supplied. Falls back to CINEGLASS_PROVISION_PATH.
+    -P12Path is supplied. Falls back to CINEGLASS_PROVISION_PATH (Process scope
+    first, then User scope).
 
 .PARAMETER P12Password
     Password for the .p12 (never logged or printed). Falls back to the env var
-    CINEGLASS_P12_PASSWORD.
+    CINEGLASS_P12_PASSWORD (Process scope first, then User scope).
+
+.PARAMETER AllowFreeTeamFallback
+    Explicit opt-in to the free personal iCloud-team signing fallback
+    (`xtool dev build --sign --ipa`) when no certificate/profile is configured.
+    Without this switch and without a certificate, the script aborts with an
+    error instead of silently using the free-team profile (3-app device cap,
+    no kernel memory entitlements).
 
 .PARAMETER SkipDeploy
     Build (and sign) the .ipa only; skip the pymobiledevice3 wireless install.
@@ -43,6 +58,9 @@
 .NOTES
     Windows PowerShell 5.1 compatible. Run from anywhere:
       .\scripts\build-local-windows.ps1 -Configuration Release -SkipDeploy
+    Signing uses your own .p12 + .mobileprovision via zsign (parameters or
+    CINEGLASS_P12_* env vars in Process or User scope). Without a certificate
+    the script aborts unless -AllowFreeTeamFallback is passed explicitly.
 #>
 [CmdletBinding()]
 param(
@@ -56,6 +74,8 @@ param(
     [string]$ProvisionPath,
 
     [string]$P12Password,
+
+    [switch]$AllowFreeTeamFallback,
 
     [switch]$SkipDeploy,
 
@@ -71,14 +91,35 @@ $WslBuildDirName = 'cineglass-local-build'
 
 # Optional certificate/credential inputs come only from parameters or env vars.
 # Never hardcode paths or passwords here, and never write the password to logs.
+# Environment variables are read from the Process scope first and then the User
+# scope, so values set with [Environment]::SetEnvironmentVariable(..., 'User')
+# are picked up even in a shell whose process environment predates them.
+function Get-CineGlassCredentialEnv {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    $value = [Environment]::GetEnvironmentVariable($Name, 'Process')
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        $value = [Environment]::GetEnvironmentVariable($Name, 'User')
+    }
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return $null
+    }
+    return $value
+}
+
 if (-not $PSBoundParameters.ContainsKey('P12Path')) {
-    $P12Path = [Environment]::GetEnvironmentVariable('CINEGLASS_P12_PATH')
+    $P12Path = Get-CineGlassCredentialEnv 'CINEGLASS_P12_PATH'
 }
 if (-not $PSBoundParameters.ContainsKey('ProvisionPath')) {
-    $ProvisionPath = [Environment]::GetEnvironmentVariable('CINEGLASS_PROVISION_PATH')
+    $ProvisionPath = Get-CineGlassCredentialEnv 'CINEGLASS_PROVISION_PATH'
 }
 if (-not $PSBoundParameters.ContainsKey('P12Password')) {
-    $P12Password = [Environment]::GetEnvironmentVariable('CINEGLASS_P12_PASSWORD')
+    $P12Password = Get-CineGlassCredentialEnv 'CINEGLASS_P12_PASSWORD'
+    if ($null -eq $P12Password) {
+        $P12Password = [Environment]::GetEnvironmentVariable('CINEGLASS_P12_PASSWORD', 'Process')
+    }
 }
 
 $UseZSign = $false
@@ -98,6 +139,26 @@ if ($P12Path -or $ProvisionPath) {
         $P12Password = ''
     }
     $UseZSign = $true
+}
+
+if (-not $UseZSign) {
+    if (-not $AllowFreeTeamFallback) {
+        throw @'
+No signing certificate / provisioning profile configured.
+
+Refusing to silently fall back to "xtool --sign" (free personal iCloud team):
+free-team profiles are capped at 3 installed apps per device and omit the
+kernel memory / virtual-address entitlements (increased-memory-limit).
+
+Provide your certificate + profile either as parameters:
+  -P12Path '<path-to-cert.p12>' -ProvisionPath '<path-to-profile.mobileprovision>' [-P12Password '<password>']
+or via environment variables (Process or User scope):
+  CINEGLASS_P12_PATH, CINEGLASS_PROVISION_PATH, CINEGLASS_P12_PASSWORD
+
+If you really want the free-team fallback, re-run with -AllowFreeTeamFallback.
+'@
+    }
+    Write-Warning "No signing certificate/profile found; -AllowFreeTeamFallback is set - building with the free-team xtool --sign fallback (3-app device cap, no kernel memory entitlements)."
 }
 
 # ---------------------------------------------------------------------------
@@ -163,7 +224,7 @@ function Invoke-Native {
     $proc.StartInfo = $psi
     [void]$proc.Start()
     if ($RedirectStdin) {
-        # Pass secrets (e.g. the P12 password) over stdin only — never argv/logs.
+        # Pass secrets (e.g. the P12 password) over stdin only - never argv/logs.
         $proc.StandardInput.Write($StandardInputText)
         $proc.StandardInput.Close()
     }
@@ -561,7 +622,7 @@ if ($UseZSign) {
     Write-Host "==> WSL2 xtool unsigned build ($Configuration, distro: $selectedDistro)"
 }
 else {
-    Write-Host "==> WSL2 xtool build + sign ($Configuration, distro: $selectedDistro)"
+    Write-Host "==> WSL2 xtool FREE-TEAM fallback build + sign (-AllowFreeTeamFallback, $Configuration, distro: $selectedDistro)"
 }
 $buildResult = Invoke-Native -FilePath 'wsl.exe' -Arguments @(
     '-d', $selectedDistro, '-u', $WslUser, '--', 'bash', '-c',
@@ -583,7 +644,7 @@ trap 'rm -f /tmp/.cineglass-zsign-run.sh' EXIT
 
 echo "Signing unsigned IPA with zsign ..."
 if ! command -v zsign >/dev/null 2>&1; then
-  echo "zsign not found on PATH for WSL user $(whoami). Install zsign or rerun without -P12Path/-ProvisionPath to use the xtool --sign fallback." >&2
+  echo "zsign not found on PATH for WSL user $(whoami). Install zsign (required for certificate signing) or re-run with -AllowFreeTeamFallback to use the free-team xtool --sign fallback." >&2
   exit 41
 fi
 

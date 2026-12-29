@@ -556,6 +556,15 @@ def convert_lens(lens_id: str, rel_path: str, data: dict, license_info: dict, fa
         "distortionK1": round(-0.012 if marketing_focal <= 28 else 0.004, 4),
         "distortionK2": round(0.004 if marketing_focal <= 28 else -0.001, 4),
     }
+    if marketing_focal <= 28.0:
+        # Slice 9D-Fix-1: align ultra-wide Stage 21 falloff 1:1 with the live Metal viewfinder's
+        # character-driven vignette (`vig = 1 - w*(0.26 r^2 + 0.20 r^4)`, parameterized by
+        # `characterOverrides.vignette`) instead of the bare cos^4(theta) field-angle term, which
+        # crushes 12–28mm corners far darker than the live preview and sibling 28mm lenses.
+        live_w = clamp(0.22 + 0.62 * (vignette / 100.0), 0.0, 1.0)
+        finishing["vignetteCos4Weight"] = 0.0
+        finishing["mechanicalVignetteK1"] = round(live_w * 0.26, 3)
+        finishing["mechanicalVignetteK2"] = round(live_w * 0.20, 3)
     overrides = {
         "character": character,
         "anamorphicOval": oval,

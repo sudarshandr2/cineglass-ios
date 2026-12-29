@@ -48,6 +48,8 @@ struct FilmStockStripView: View {
                         Color.clear
                             .frame(width: sideInset, height: 1)
                             .id("film-strip-leading")
+                        noneFilmCell
+                            .id(CameraNoneSelection.id)
                         ForEach(stocks) { stock in
                             canisterCell(stock)
                                 .id(stock.id)
@@ -70,11 +72,41 @@ struct FilmStockStripView: View {
                 .onAppear {
                     scrollToActive(reader, animated: false)
                 }
-                .onChange(of: appState.selectedFilmStockProfile?.id ?? appState.selectedFilmStockID ?? "") { _, _ in
+                .onChange(of: appState.selectedFilmStockProfile?.id ?? CameraNoneSelection.id) { _, _ in
                     scrollToActive(reader, animated: true)
                 }
             }
         }
+    }
+
+    /// Explicit `Film: None` bypass cell — disables film LUT / emulsion / grain / halation.
+    private var noneFilmCell: some View {
+        let isSelected = appState.selectedFilmStockProfile == nil
+        return Button {
+            appState.selectFilmStockNone()
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "circle.slash")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+                    .frame(height: 44)
+                Text(CameraNoneSelection.displayName)
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.58)
+            }
+            .frame(width: cellWidth, height: cellHeight)
+            .background(
+                Color.white.opacity(isSelected ? 0.10 : 0.05),
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Film None, clean neutral output")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private func canisterCell(_ stock: FilmStockProfile) -> some View {
@@ -107,8 +139,8 @@ struct FilmStockStripView: View {
     }
 
     private func scrollToActive(_ reader: ScrollViewProxy, animated: Bool) {
-        let activeID = appState.selectedFilmStockProfile?.id ?? appState.selectedFilmStockID
-        guard let activeID, stocks.contains(where: { $0.id == activeID }) else { return }
+        let activeID = appState.selectedFilmStockProfile?.id ?? CameraNoneSelection.id
+        guard activeID == CameraNoneSelection.id || stocks.contains(where: { $0.id == activeID }) else { return }
         if animated {
             withAnimation(
                 reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.32, bounce: 0.08)

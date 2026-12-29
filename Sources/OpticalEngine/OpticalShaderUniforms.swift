@@ -173,11 +173,11 @@ struct CoCUniforms: Sendable, Equatable {
 struct GuidedDepthUniforms: Sendable, Equatable {
     /// x=fullWidth, y=fullHeight, z=coarseWidth, w=coarseHeight
     var image: SIMD4<UInt32>
-    /// x=radius (coarse texels), y=flags (bit0 enabled), z=reserved, w=reserved
+    /// x=radius (legacy working px), y=flags (bit0 enabled), z=workingWidth, w=workingHeight
     var params: SIMD4<UInt32>
-    /// x=sigmaSpatial (coarse cells), y=sigmaRange (encoded RGB), z=strength, w=reserved
+    /// x=eps legacy, y=sigmaRange (encoded RGB), z=strength, w=reserved
     var options: SIMD4<Float>
-    /// Reserved.
+    /// x=matteWidth, y=matteHeight, z=hasMatte (>0.5), w=reserved (Vision person alpha matte).
     var extra: SIMD4<Float>
 
     static func make(

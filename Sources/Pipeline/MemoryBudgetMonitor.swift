@@ -63,20 +63,22 @@ enum MemoryBudgetMonitor {
 
     // MARK: - Full Cinema Export working-resolution cap (Stage 9B-Fix-2)
 
-    /// Working long-edge cap for `.fullCinemaExport` on ≥ 10 GB RAM devices (~24 MP at 3:2).
-    static let fullExportHighMemoryLongEdge = 6000
+    /// Working long-edge cap for `.fullCinemaExport` on ≥ 10 GB RAM devices: `8192 px` lets a
+    /// full 48MP 4:3 frame (`8064×6048`) and full cropped 3:2 48MP exports render uncapped while
+    /// leaving the strict 12MP default (`4032×3024`) completely unchanged.
+    static let fullExportHighMemoryLongEdge = 8192
     /// Working long-edge cap on 8 GB RAM devices.
     static let fullExportStandardMemoryLongEdge = 3072
     /// Working long-edge cap on ≤ 6 GB RAM devices.
     static let fullExportLowMemoryLongEdge = 2048
-    /// Physical RAM threshold for the 6000 px (~24 MP) full export cap.
+    /// Physical RAM threshold for the 8192 px (48MP-class) full export cap.
     static let highMemoryFullExportThresholdBytes: UInt64 = 10_000_000_000
     /// Physical RAM threshold for the 3072 px cap (8 GB class devices).
     static let standardMemoryFullExportThresholdBytes: UInt64 = 8_000_000_000
 
     /// Working long-edge cap for `.fullCinemaExport`:
-    /// * **≥ 10 GB RAM** → **6000 px** (~24 MP at 3:2; Depth Pro 2 is unloaded before export and
-    ///   the optical arena aliases consumed transients so peak stays below Jetsam limits).
+    /// * **≥ 10 GB RAM** → **8192 px** (full 48MP 4:3 `8064×6048`; Depth Pro 2 is unloaded before
+    ///   export and the optical arena aliases consumed transients so peak stays below Jetsam).
     /// * **8 GB RAM** → **3072 px**.
     /// * **≤ 6 GB RAM** → **2048 px**.
     static func fullExportWorkingLongEdge(totalPhysicalBytes: UInt64) -> Int {

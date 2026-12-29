@@ -603,6 +603,26 @@ kernel void psfLayerCompositeKernel(
     compositeOut.write(float4(rgb, 1.0f), gid);
 }
 
+// Foreground bokeh spill coverage: max over far-to-near layers of the filtered layer alpha.
+// `bokehFieldCompositeKernel` uses this so an in-focus background pixel inside an out-of-focus
+// foreground layer's bokeh spill keeps the blurred foreground over it instead of snapping to a
+// sharp background rim (focus background, dark foreground edge).
+kernel void foregroundCoverageAccumulateKernel(
+    texture2d<float, access::read> coverageIn [[texture(0)]],
+    texture2d<float, access::read> layerRGBA [[texture(1)]],
+    texture2d<float, access::write> coverageOut [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = coverageIn.get_width();
+    uint height = coverageIn.get_height();
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    float previous = clamp(coverageIn.read(gid).r, 0.0f, 1.0f);
+    float alpha = clamp(layerRGBA.read(gid).a, 0.0f, 1.0f);
+    coverageOut.write(float4(max(previous, alpha), 0.0f, 0.0f, 1.0f), gid);
+}
+
 // ---------------------------------------------------------------------------
 // High-resolution bokeh field resolve (4000x6000 / 24 MP export):
 //   * bokehFieldCocDownsampleKernel — full-res signed CoC (px) → field-res CoC scaled
@@ -668,6 +688,7 @@ kernel void bokehFieldCompositeKernel(
     constant BlurUniforms& u [[buffer(0)]],
     texture2d<float, access::write> compositeOut [[texture(3)]],
     texture2d<float, access::sample> fullRGBSample [[texture(4)]],
+    texture2d<float, access::read> fieldForegroundCoverage [[texture(5)]],
     constant uint2& band [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -691,6 +712,10 @@ kernel void bokehFieldCompositeKernel(
     if (!isfinite(blurred.x) || !isfinite(blurred.y) || !isfinite(blurred.z)) {
         blurred = sharp;
     }
+    float foregroundCoverage = clamp(psfBilinearRead(fieldForegroundCoverage, float2(sx, sy)).r, 0.0f, 1.0f);
+    if (!isfinite(foregroundCoverage)) {
+        foregroundCoverage = 0.0f;
+    }
     float centerCoc = fullCoc.read(coord).r;
     if (!isfinite(centerCoc)) {
         centerCoc = 0.0f;
@@ -701,6 +726,15 @@ kernel void bokehFieldCompositeKernel(
     float handoffMax = max(u.params.z, handoffMin + 1e-4f);
 
     float tField = psfSmoothstep(handoffMin, handoffMax, cocMag);
+    // Background-focused pixels adjacent to an out-of-focus dark foreground have CoC ≈ 0, but
+    // the foreground layer's bokeh spill (coverage > 0) must darken them through the field bokeh.
+    // Keeping the raw sharp pixel there produced a thin bright white cutout rim around the
+    // foreground silhouette. Foreground pixels with a large negative CoC already have tField = 1;
+    // focused foreground pixels are not in a foreground layer so coverage stays 0.
+    if (centerCoc >= -low) {
+        float coverageBlend = psfSmoothstep(0.01f, 0.20f, foregroundCoverage);
+        tField = max(tField, coverageBlend);
+    }
     float3 nearMixed = sharp;
     if (cocMag > low && tField < 0.999f) {
         float microHigh = max(low * 2.0f, low + 0.25f);
@@ -739,7 +773,10 @@ kernel void bokehFieldCompositeKernel(
             acc += tap;
             accepted += 1.0f;
         }
-        float3 micro = accepted > 0.5f ? (acc / accepted) : sharp;
+        // Near a sharp depth discontinuity most micro-disc taps can be rejected; averaging only
+        // a handful of surviving taps stipples the edge, so fall back to the native pixel until
+        // at least half the 16 taps (8) are valid.
+        float3 micro = accepted >= 8.0f ? (acc / accepted) : sharp;
         nearMixed = mix(sharp, micro, tMicro);
     }
     float3 result = mix(nearMixed, blurred, tField);

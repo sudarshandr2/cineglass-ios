@@ -1,32 +1,55 @@
+import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Stage 9B-Fix-2 Model Installer sheet for Apple's `apple/DepthPro2-coreml` packages
-/// (`S` / `B` / `L` / `H+` depth tiers + one shared `depthpro2-fov_512x896` head, research
-/// license `apple-amlr`).
+/// Photographer-friendly Settings sheet opened from the viewfinder gear.
 ///
-/// Obsidian canvas + floating refractive Liquid Glass cards:
-/// * **Primary 1-tap CTA** — installs the selected capacity tier straight from the public Hugging
-///   Face Hub tree listing (no archive mirror, zero HTTP 404s).
-/// * **Shared FOV head card** — one 91 MB `depthpro2-fov` install reused by every tier.
-/// * **Depth Resolution picker** — `Auto (Safe)` plus five explicit presets, 640×360 up to
-///   1280×720.
-/// * **Secondary glass options** tucked underneath — Import from Files (`.zip` / `.mlpackage` /
-///   `.mlmodelc`) and an expandable Custom Mirror URL + optional SHA-256.
-/// * Live `ModelAssetState` status card with amber byte progress, error banners, storage removal,
-///   and the license footnote.
+/// Layout (top to bottom):
+/// * **Viewfinder** — live depth radio list (`Off` / `AI Depth` / `AI Fast` / `LiDAR`) with the
+///   strict activation gate intact, plus `Lens Blur` | `Depth Map` preview mode when active.
+/// * **Darkroom & Export** — Portrait Hair Refinement, Depth Engine 2×2 selector and Detail Level
+///   menu picker.
+/// * **Storage** — downloaded size summary and confirmed removal of all models.
+/// * **Advanced** — collapsed `DisclosureGroup` with the performance pill, compact live model
+///   (`AI Fast`) installer, manual Files + mirror install, active model/FOV reinstall rows,
+///   engine runtime tools and Debug Logs.
 struct ModelDownloadSheet: View {
     @Bindable var installer: ModelInstallerModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsFileImporter = false
+    @State private var compactImportPending = false
     @State private var showsRemoveConfirmation = false
     @State private var showsCustomMirror = false
     @State private var showsDebugLogs = false
     @State private var importErrorMessage: String?
     @State private var incompleteBreadcrumb: String?
+    @State private var isAdvancedExpanded = false
+    @State private var liveDepth = LiveDepthCoordinator.shared
+    /// Darkroom depth refinement toggle (persisted, default ON).
+    @State private var visionPersonMattingEnabled = VisionPersonDepthFusion.isVisionPersonMattingEnabled()
 
-    /// `.zip` archives plus CoreML package / folder types for direct `.mlpackage` / `.mlmodelc` import.
+    /// Quiet grouped surfaces used across the Settings sheet.
+    enum Palette {
+        /// #141416 — primary grouped card surface.
+        static let surface = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 22.0 / 255.0)
+        /// #1C1C1F — elevated rows, fields and pills.
+        static let elevated = Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 31.0 / 255.0)
+        /// Subtle 0.5–1 pt hairline border.
+        static let hairline = Color.white.opacity(0.08)
+        static let cornerRadius: CGFloat = 16
+    }
+
+    private enum ScrollAnchor: Hashable {
+        case advanced
+    }
+
+    private var settingsAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.22)
+    }
+
+    /// `.zip` archives plus CoreML package / folder types accepted by the Files importer.
     private static let importContentTypes: [UTType] = {
         var types: [UTType] = [.zip, .package, .folder]
         if let mlpackage = UTType(filenameExtension: "mlpackage") {
@@ -42,37 +65,34 @@ struct ModelDownloadSheet: View {
         ZStack {
             ThemeTokens.obsidian.ignoresSafeArea()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    header
-                    if let crumb = incompleteBreadcrumb {
-                        DarkroomBannerView(
-                            kind: .error,
-                            message: "Previous session stopped during \(crumb)."
-                        ) {
-                            ActionBreadcrumb.clear()
-                            incompleteBreadcrumb = nil
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        header
+                        if let crumb = incompleteBreadcrumb {
+                            DarkroomBannerView(
+                                kind: .error,
+                                message: "Previous session stopped during \(crumb)."
+                            ) {
+                                ActionBreadcrumb.clear()
+                                incompleteBreadcrumb = nil
+                            }
+                            .accessibilityLabel("Previous session stopped during \(crumb)")
                         }
-                        .accessibilityLabel("Previous session stopped during \(crumb)")
+                        messageBanners
+                        viewfinderSection(scrollProxy: scrollProxy)
+                        darkroomExportSection
+                        storageSection
+                        advancedSection
+                        licenseFootnote
                     }
-                    diagnosticsCard
-                    DepthRuntimeCard(installer: installer)
-                    tierSelectorCard
-                    VStack(alignment: .leading, spacing: 14) {
-                        sharedFOVCard
-                        statusCard
-                    }
-                    messageBanners
-                    primaryDownloadButton
-                    secondaryOptionsCard
-                    storageCard
-                    licenseFootnote
+                    .padding(.horizontal, ThemeTokens.Spacing.lg)
+                    .padding(.top, 12)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, ThemeTokens.Spacing.lg)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollIndicators(.hidden)
         }
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -86,11 +106,9 @@ struct ModelDownloadSheet: View {
             }
         }
         .onChange(of: installer.downloadURLString) { _, _ in
-            installer.markFieldsEdited()
             importErrorMessage = nil
         }
         .onChange(of: installer.sha256Hex) { _, _ in
-            installer.markFieldsEdited()
             importErrorMessage = nil
         }
         .fileImporter(
@@ -100,696 +118,1084 @@ struct ModelDownloadSheet: View {
         ) { result in
             handleImport(result)
         }
-        .confirmationDialog(
-            "Remove Depth Pro 2?",
-            isPresented: $showsRemoveConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Remove Model", role: .destructive) {
-                Task { await installer.removeModel() }
+        .alert(liveDepthBlockedAlertTitle, isPresented: liveDepthBlockedAlertBinding) {
+            switch installer.liveDepthBlockedReason {
+            case .modelMissingS:
+                Button("Download") {
+                    Task { await installer.downloadPendingLiveDepthModel() }
+                }
+                Button("Cancel", role: .cancel) {
+                    installer.cancelLiveDepthBlockedPrompt()
+                }
+            case .modelMissingCompact:
+                Button("Download") {
+                    Task { await installer.downloadPendingLiveDepthModel() }
+                }
+                Button("Import Model") {
+                    Task { @MainActor in
+                        // Let the alert finish dismissing before presenting Files.
+                        try? await Task.sleep(for: .milliseconds(250))
+                        compactImportPending = true
+                        showsFileImporter = true
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    installer.cancelLiveDepthBlockedPrompt()
+                }
+            case .hardwareDeviceUnavailable:
+                Button("OK", role: .cancel) {
+                    installer.cancelLiveDepthBlockedPrompt()
+                }
+            default:
+                Button("OK", role: .cancel) {
+                    installer.cancelLiveDepthBlockedPrompt()
+                }
             }
-            Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes every installed Depth Pro 2 package (S / B / L / H+) plus the shared FOV head and frees their storage. CineGlass falls back to AVDepthData or a smooth metric plane until you reinstall.")
+            Text(liveDepthBlockedAlertMessage)
         }
         .sheet(isPresented: $showsDebugLogs) {
             DebugLogsSheet()
         }
     }
 
-    // MARK: - Diagnostics (crash breadcrumb context + persistent Debug Logs viewer)
+    // MARK: - Header
 
-    private var diagnosticsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("DIAGNOSTICS")
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .foregroundStyle(ThemeTokens.tungstenAmber)
+    private var header: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text("Settings")
+                .font(.title.weight(.bold))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .accessibilityAddTraits(.isHeader)
-            Text("Capture, camera, Depth Pro 2 and export events persist to Application Support/CineGlassLogs across the current and previous session.")
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
-                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
             Button {
-                showsDebugLogs = true
+                dismiss()
             } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Debug Logs")
-                            .font(.footnote.weight(.bold))
-                            .foregroundStyle(ThemeTokens.opticalWhite)
-                        Text("Current · Previous · System (OSLog)")
-                            .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.74))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
+                    .background(Palette.elevated, in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(Palette.hairline, lineWidth: 0.75)
                     }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.7))
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .background(ThemeTokens.obsidianElevated.opacity(0.9), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(Circle())
             }
             .buttonStyle(CineGlassPressStyle())
-            .accessibilityLabel("Debug Logs")
-            .accessibilityValue("Opens current, previous and system logs with copy all, share and clear")
+            .accessibilityLabel("Close settings")
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas)
+        .padding(.top, 4)
     }
 
-    // MARK: - Package tier selector (S / B / L / H+)
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 4)
+    }
 
-    private var tierSelectorCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Text("MODEL PACKAGE")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                Text("TARGET \(installer.activeResolutionLabel)")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.88))
+    private var rowSeparator: some View {
+        Rectangle()
+            .fill(Palette.hairline)
+            .frame(height: 0.5)
+            .accessibilityHidden(true)
+    }
+
+    private var messageBanners: some View {
+        Group {
+            if let error = importErrorMessage ?? installer.lastError {
+                DarkroomBannerView(kind: .error, message: error) {
+                    importErrorMessage = nil
+                    installer.clearMessages()
+                }
+            } else if let info = installer.infoMessage {
+                DarkroomBannerView(kind: .success, message: info)
             }
+        }
+    }
+
+    // MARK: - 1. Viewfinder
+
+    private func viewfinderSection(scrollProxy: ScrollViewProxy) -> some View {
+        let hardwareAvailable = CameraActor.hardwareDepthDeviceAvailable()
+        let hardwareReady = hardwareAvailable && liveDepth.hardwareFormatCompatible
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Viewfinder")
+            VStack(spacing: 0) {
+                ForEach(LiveDepthApproach.allCases) { approach in
+                    liveDepthRow(
+                        approach,
+                        hardwareAvailable: hardwareAvailable,
+                        hardwareReady: hardwareReady,
+                        scrollProxy: scrollProxy
+                    )
+                    if approach != .hardwareDepth {
+                        rowSeparator.padding(.leading, 16)
+                    }
+                }
+            }
+            .settingsCard()
+
+            if liveDepth.mode != .off {
+                previewModePicker
+                    .transition(.opacity)
+            }
+            if liveDepth.mode == .hardwareDepth, !liveDepth.hardwareFormatCompatible {
+                Text("LiDAR depth needs 12 MP HEIF.")
+                    .font(.caption)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .animation(settingsAnimation, value: liveDepth.mode != .off)
+    }
+
+    private func liveDepthRow(
+        _ approach: LiveDepthApproach,
+        hardwareAvailable: Bool,
+        hardwareReady: Bool,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        let isSelected = liveDepth.mode == approach
+        let badge = liveDepthBadgeText(
+            for: approach,
+            hardwareAvailable: hardwareAvailable,
+            hardwareReady: hardwareReady
+        )
+        return Button {
+            requestLiveDepth(approach, scrollProxy: scrollProxy)
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(liveDepthTitle(for: approach))
+                        .font(.body.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(liveDepthSubtitle(for: approach))
+                        .font(.footnote)
+                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if let badge {
+                    Text(badge)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Palette.elevated, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(Palette.hairline, lineWidth: 0.75)
+                        }
+                }
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .disabled(installer.isBusy)
+        .opacity(installer.isBusy ? 0.55 : 1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(liveDepthTitle(for: approach))
+        .accessibilityValue(liveDepthAccessibilityValue(isSelected: isSelected, badge: badge))
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityHint(liveDepthSubtitle(for: approach))
+    }
+
+    private func requestLiveDepth(_ approach: LiveDepthApproach, scrollProxy: ScrollViewProxy) {
+        if approach == .compactDepthPro2S, !installer.isCompactLiveModelInstalled {
+            withAnimation(settingsAnimation) {
+                isAdvancedExpanded = true
+                scrollProxy.scrollTo(ScrollAnchor.advanced, anchor: .top)
+            }
+        }
+        Task { await installer.requestLiveDepthMode(approach) }
+    }
+
+    private func liveDepthTitle(for approach: LiveDepthApproach) -> String {
+        switch approach {
+        case .off: "Off"
+        case .depthPro2S: "AI Depth"
+        case .compactDepthPro2S: "AI Fast"
+        case .hardwareDepth: "LiDAR"
+        }
+    }
+
+    private func liveDepthSubtitle(for approach: LiveDepthApproach) -> String {
+        switch approach {
+        case .off: "Standard sharp viewfinder"
+        case .depthPro2S: "Smooth neural blur on any lens"
+        case .compactDepthPro2S: "Faster low-latency neural preview"
+        case .hardwareDepth: "Instant hardware depth · 12 MP HEIF"
+        }
+    }
+
+    private func liveDepthBadgeText(
+        for approach: LiveDepthApproach,
+        hardwareAvailable: Bool,
+        hardwareReady: Bool
+    ) -> String? {
+        switch approach {
+        case .off:
+            return nil
+        case .depthPro2S:
+            return installer.installedTiers.contains(.s) ? "Ready" : "51 MB"
+        case .compactDepthPro2S:
+            return installer.isCompactLiveModelInstalled ? "Ready" : "Not Installed"
+        case .hardwareDepth:
+            if hardwareReady { return "Ready" }
+            return hardwareAvailable ? "12 MP HEIF" : "Unavailable"
+        }
+    }
+
+    private func liveDepthAccessibilityValue(isSelected: Bool, badge: String?) -> String {
+        let status: String
+        if let badge {
+            status = isSelected ? "Selected, \(badge)" : badge
+        } else {
+            status = isSelected ? "Selected" : "Not selected"
+        }
+        return status
+    }
+
+    private var previewModePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Preview Mode")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ThemeTokens.secondaryInk)
+                .padding(.horizontal, 4)
+            HStack(spacing: 4) {
+                ForEach(LiveDepthVisualization.allCases) { mode in
+                    previewModeButton(mode)
+                }
+            }
+            .padding(4)
+            .settingsCard()
+        }
+    }
+
+    private func previewModeButton(_ mode: LiveDepthVisualization) -> some View {
+        let isSelected = liveDepth.visualization == mode
+        return Button {
+            liveDepth.setVisualization(mode)
+        } label: {
+            Text(previewModeTitle(mode))
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.82))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(
+                    isSelected ? ThemeTokens.tungstenAmber.opacity(0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel(previewModeTitle(mode))
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private func previewModeTitle(_ mode: LiveDepthVisualization) -> String {
+        switch mode {
+        case .bokeh: "Lens Blur"
+        case .heatmap: "Depth Map"
+        }
+    }
+
+    private var liveDepthBlockedAlertBinding: Binding<Bool> {
+        Binding(
+            get: {
+                guard let reason = installer.liveDepthBlockedReason else { return false }
+                return !reason.isHUDNoticeOnly
+            },
+            set: { presented in
+                if !presented {
+                    installer.dismissLiveDepthBlockedPromptPresentation()
+                }
+            }
+        )
+    }
+
+    private var liveDepthBlockedAlertTitle: String {
+        switch installer.liveDepthBlockedReason {
+        case .modelMissingS: "AI Depth Needs a Model"
+        case .modelMissingCompact: "AI Fast Needs a Model"
+        case .hardwareDeviceUnavailable: "LiDAR Unavailable"
+        default: "Live Depth"
+        }
+    }
+
+    private var liveDepthBlockedAlertMessage: String {
+        switch installer.liveDepthBlockedReason {
+        case .modelMissingS:
+            "Download the 51 MB AI Depth model to use it in the viewfinder."
+        case .modelMissingCompact:
+            "Download or import the Compact Live Model to use AI Fast."
+        case .hardwareDeviceUnavailable:
+            "Hardware depth isn't available on this iPhone."
+        case .hardwareFormatIncompatible:
+            "Switch to 12 MP HEIF to use LiDAR depth."
+        case nil:
+            ""
+        }
+    }
+
+    // MARK: - 2. Darkroom & Export
+
+    private var darkroomExportSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Darkroom & Export")
+            VStack(alignment: .leading, spacing: 0) {
+                hairRefinementRow
+                rowSeparator.padding(.leading, 16)
+                depthEngineBlock
+                rowSeparator.padding(.leading, 16)
+                detailLevelBlock
+            }
+            .settingsCard()
+        }
+    }
+
+    private var hairRefinementRow: some View {
+        Toggle(isOn: $visionPersonMattingEnabled) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Portrait Hair Refinement")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text("Keeps dark hair and portrait edges crisp.")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(ThemeTokens.tungstenAmber)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .onChange(of: visionPersonMattingEnabled) { _, enabled in
+            VisionPersonDepthFusion.setVisionPersonMattingEnabled(enabled)
+        }
+        .accessibilityLabel("Portrait Hair Refinement")
+        .accessibilityValue(visionPersonMattingEnabled ? "On" : "Off")
+        .accessibilityHint("Keeps dark hair and portrait edges crisp.")
+    }
+
+    private var depthEngineBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Depth Engine")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ThemeTokens.secondaryInk)
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
                 spacing: 8
             ) {
                 ForEach(DepthPro2ModelTier.allCases) { tier in
-                    tierButton(tier)
+                    depthTierTile(tier)
                 }
             }
-            if let warning = installer.selectedTier.highRAMWarning {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(ThemeTokens.danger)
-                        .accessibilityHidden(true)
-                    Text(warning)
-                        .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.9))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ThemeTokens.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(ThemeTokens.danger.opacity(0.45), lineWidth: 1)
-                }
-                .accessibilityElement(children: .combine)
+            if installer.selectedTier == .l || installer.selectedTier == .h {
+                Text("Works best on high-memory iPhones.")
+                    .font(.caption)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
-                .accessibilityHidden(true)
-            resolutionPicker
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 
-    // MARK: - Shared FOV head (one package reused by every tier)
-
-    private var sharedFOVCard: some View {
-        let fov = DepthPro2FOVModel.shared
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text("SHARED FOV HEAD")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                HStack(spacing: 4) {
-                    Image(systemName: installer.isFOVModelInstalled ? "checkmark.circle.fill" : "circle.dashed")
-                        .font(.caption2.weight(.bold))
-                        .accessibilityHidden(true)
-                    Text(installer.isFOVModelInstalled ? "INSTALLED" : "OPTIONAL")
-                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(installer.isFOVModelInstalled ? ThemeTokens.success : ThemeTokens.opticalWhite.opacity(0.82))
-            }
-            Text(fov.summary)
-                .font(.caption2)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                Task { await installer.downloadFOVFromHuggingFace() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "viewfinder")
-                        .font(.footnote.weight(.semibold))
-                        .accessibilityHidden(true)
-                    Text(installer.fovDownloadButtonTitle)
-                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.68)
-                }
-                .foregroundStyle(installer.isBusy ? ThemeTokens.opticalWhite.opacity(0.55) : ThemeTokens.tungstenAmber)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(
-                    Capsule().fill(ThemeTokens.tungstenAmber.opacity(installer.isBusy ? 0.05 : 0.14))
-                )
-                .overlay {
-                    Capsule().strokeBorder(
-                        ThemeTokens.tungstenAmber.opacity(installer.isBusy ? 0.24 : 0.72),
-                        lineWidth: 1
-                    )
-                }
-                .contentShape(Capsule())
-            }
-            .buttonStyle(CineGlassPressStyle())
-            .disabled(installer.isBusy)
-            .accessibilityLabel(installer.isFOVModelInstalled
-                ? "Reinstall shared Depth Pro 2 field of view head"
-                : "Download shared Depth Pro 2 field of view head")
-            .accessibilityValue(installer.isFOVModelInstalled ? "Installed" : "Not installed")
-            .accessibilityHint("Installs one 91 megabyte depthpro2 fov package reused by S, B, L and H+ tiers.")
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas, isActive: installer.isFOVModelInstalled)
-    }
-
-    // MARK: - Depth Resolution picker (Auto + 5 presets, persisted alongside the active tier)
-
-    private var resolutionPicker: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("DEPTH RESOLUTION · 5 PRESETS")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                Text("PREVIEW \(installer.activeResolutionLabel) · EXPORT \(installer.exportResolutionLabel)")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.62)
-            }
-            resolutionButton(.auto)
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-                spacing: 8
-            ) {
-                ForEach(DepthPro2ResolutionPreference.presets) { preference in
-                    resolutionButton(preference)
-                }
-            }
-            Text("Auto (Safe) keeps S/B at 640×360 preview + 854×480 export and L/H+ at 640×360. The five explicit presets run from 640×360 fast preview to 1280×720 full high-detail; buckets whose estimated resident footprint exceeds 55% of device RAM step down automatically to protect against Jetsam/OOM.")
-                .font(.caption2)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.76))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func resolutionButton(_ preference: DepthPro2ResolutionPreference) -> some View {
-        let isSelected = installer.selectedResolutionPreference == preference
+    private func depthTierTile(_ tier: DepthPro2ModelTier) -> some View {
+        let isSelected = installer.selectedTier == tier
+        let isInstalled = installer.installedTiers.contains(tier)
+        let isDownloading = installer.downloadingTier == tier
         return Button {
-            Task { await installer.selectResolutionPreference(preference) }
+            Task { await installOrSelectTier(tier) }
         } label: {
-            HStack(spacing: 4) {
-                Text(preference.displayName)
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.66)
-                Spacer(minLength: 0)
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption2.weight(.bold))
-                        .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(tierTitle(tier))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 0)
+                    if isDownloading {
+                        progressRing(fraction: installer.progressFraction ?? 0)
+                    } else if isInstalled {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.72))
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ThemeTokens.tungstenAmber)
+                            .accessibilityHidden(true)
+                    }
                 }
+                Text(tierSizeLabel(tier))
+                    .font(.caption)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
-            .padding(.horizontal, 9)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
             .background(
-                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
+                isSelected ? ThemeTokens.tungstenAmber.opacity(0.10) : Palette.elevated,
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16),
-                        lineWidth: 1
+                        isSelected ? ThemeTokens.tungstenAmber.opacity(0.55) : Palette.hairline,
+                        lineWidth: 0.75
                     )
             }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())
-        .disabled(installer.isBusy)
-        .opacity(installer.isBusy ? 0.6 : 1)
-        .accessibilityLabel("Depth resolution \(preference.displayName)")
-        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .disabled(installer.isBusy || installer.downloadingTier != nil)
+        .opacity((installer.isBusy || installer.downloadingTier != nil) && !isDownloading ? 0.55 : 1)
+        .accessibilityLabel("\(tierTitle(tier)) depth engine, \(tierSizeLabel(tier))")
+        .accessibilityValue(tierAccessibilityValue(isSelected: isSelected, isInstalled: isInstalled, isDownloading: isDownloading))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-        .accessibilityHint("Persists this CoreML resolution function alongside the active package tier.")
+        .accessibilityHint(isInstalled ? "Selects this depth engine." : "Downloads and installs this depth engine.")
     }
 
-    private func tierButton(_ tier: DepthPro2ModelTier) -> some View {
-        let isSelected = installer.selectedTier == tier
-        let isInstalled = installer.installedTiers.contains(tier)
-        let isRecommended = installer.recommendedTier == tier
-        let label = tierButtonLabel(
-            tier: tier,
-            isSelected: isSelected,
-            isInstalled: isInstalled,
-            isRecommended: isRecommended
-        )
-        return Button {
-            Task { await installer.selectTier(tier) }
-        } label: {
-            label
+    private func installOrSelectTier(_ tier: DepthPro2ModelTier) async {
+        guard !installer.isBusy else { return }
+        if installer.selectedTier != tier {
+            await installer.selectTier(tier)
         }
-        .buttonStyle(CineGlassPressStyle())
-        .disabled(installer.isBusy)
-        .opacity(installer.isBusy ? 0.6 : 1.0)
-        .accessibilityLabel(tierAccessibilityLabel(tier))
-        .accessibilityValue(tierAccessibilityValue(tier, isSelected: isSelected, isInstalled: isInstalled, isRecommended: isRecommended))
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-        .accessibilityHint(tierAccessibilityHint(tier))
-    }
-
-    private func tierButtonLabel(
-        tier: DepthPro2ModelTier,
-        isSelected: Bool,
-        isInstalled: Bool,
-        isRecommended: Bool
-    ) -> some View {
-        let fill: AnyShapeStyle = isSelected
-            ? AnyShapeStyle(ThemeTokens.tungstenAmber)
-            : AnyShapeStyle(Color.white.opacity(0.07))
-        let border: Color = isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16)
-        let foreground: Color = isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite
-        let badgeText: String = isRecommended ? "RECOMMENDED" : tier.displayName
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 3) {
-                Text(tier.shortName)
-                    .font(ThemeTokens.monoDigits(.footnote, weight: .heavy))
-                if isInstalled {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption2.weight(.bold))
-                        .accessibilityHidden(true)
-                }
-                Spacer(minLength: 0)
-            }
-            Text(tier.packageSizeLabel)
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(badgeText)
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .opacity(0.86)
+        if !installer.installedTiers.contains(tier) {
+            await installer.downloadFromHuggingFace()
         }
-        .foregroundStyle(foreground)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(border, lineWidth: 1)
+    }
+
+    private func tierTitle(_ tier: DepthPro2ModelTier) -> String {
+        switch tier {
+        case .s: "Light"
+        case .b: "Pro"
+        case .l: "Ultra"
+        case .h: "Max"
         }
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private func tierAccessibilityLabel(_ tier: DepthPro2ModelTier) -> String {
-        "Depth Pro 2 \(tier.displayName), \(tier.packageSizeLabel)"
+    private func tierSizeLabel(_ tier: DepthPro2ModelTier) -> String {
+        switch tier {
+        case .s: "51 MB"
+        case .b: "188 MB · Recommended"
+        case .l: "891 MB"
+        case .h: "1.6 GB"
+        }
     }
 
-    private func tierAccessibilityValue(
-        _ tier: DepthPro2ModelTier,
-        isSelected: Bool,
-        isInstalled: Bool,
-        isRecommended: Bool
-    ) -> String {
-        var parts: [String] = []
-        parts.append(isSelected ? "Selected" : "Not selected")
-        parts.append(isInstalled ? "installed" : "not installed")
-        if isRecommended {
-            parts.append("recommended for this device")
+    private func tierAccessibilityValue(isSelected: Bool, isInstalled: Bool, isDownloading: Bool) -> String {
+        var parts: [String] = [isSelected ? "Selected" : "Not selected"]
+        if isDownloading {
+            parts.append("downloading")
+        } else {
+            parts.append(isInstalled ? "installed" : "not installed")
         }
         return parts.joined(separator: ", ")
     }
 
-    private func tierAccessibilityHint(_ tier: DepthPro2ModelTier) -> String {
-        let defaults = DepthPro2TierPolicy.defaultResolutionSummary(tier: tier, preference: installer.selectedResolutionPreference)
-        if let warning = tier.highRAMWarning {
-            return "\(tier.summary) \(defaults). \(warning)"
-        }
-        return "\(tier.summary) Runs \(defaults)."
-    }
-
-    // MARK: - Header
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("DEPTH PRO 2")
-                    .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
-                Text("Model Installer")
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            Spacer(minLength: 4)
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
-                    .cineGlassPill(tone: .canvas)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(CineGlassPressStyle())
-            .accessibilityLabel("Close model installer")
-        }
-    }
-
-    // MARK: - Status
-
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(statusTint.opacity(0.16))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: statusSymbol)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(statusTint)
-                }
-                .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(installer.statusTitle)
-                        .font(.headline)
-                        .foregroundStyle(ThemeTokens.opticalWhite)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(statusCaption)
-                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            if let fraction = installer.progressFraction {
-                progressBar(fraction: fraction)
-            }
-            Text(installer.statusDetail)
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
-                .fixedSize(horizontal: false, vertical: true)
-            metaChips
-        }
-        .padding(ThemeTokens.Spacing.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas, isActive: installer.isReady)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func progressBar(fraction: Double) -> some View {
+    private func progressRing(fraction: Double) -> some View {
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
-        return GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.12))
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [ThemeTokens.tungstenAmber.opacity(0.85), ThemeTokens.tungstenAmber],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(proxy.size.width * clamped, 6))
-                    .shadow(color: ThemeTokens.tungstenAmber.opacity(0.45), radius: 5)
-            }
+        return ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.12), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: max(clamped, 0.06))
+                .stroke(ThemeTokens.tungstenAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
         }
-        .frame(height: 6)
+        .frame(width: 16, height: 16)
         .accessibilityHidden(true)
     }
 
-    private var metaChips: some View {
-        HStack(spacing: 6) {
-            metaChip(installer.selectedTier.packageSizeLabel)
-            metaChip("Apple CoreML")
-            metaChip(installer.activeResolutionLabel)
-            metaChip("CPU+GPU")
-        }
-    }
-
-    private func metaChip(_ text: String) -> some View {
-        Text(text)
-            .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.92))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.white.opacity(0.08), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+    private var detailLevelBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Detail Level")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Spacer(minLength: 8)
+                detailLevelMenu
             }
-    }
-
-    @ViewBuilder
-    private var messageBanners: some View {
-        if let error = importErrorMessage ?? installer.lastError {
-            DarkroomBannerView(kind: .error, message: error) {
-                importErrorMessage = nil
-                installer.clearMessages()
+            if let capped = detailLevelCappedFootnote {
+                Text(capped)
+                    .font(.caption)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-        } else if let info = installer.infoMessage {
-            DarkroomBannerView(kind: .success, message: info)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 
-    // MARK: - Primary 1-tap Hugging Face install
-
-    private var primaryDownloadButton: some View {
-        Button {
-            Task { await installer.downloadFromHuggingFace() }
-        } label: {
-            HStack(spacing: 9) {
-                if installer.isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(ThemeTokens.obsidian)
-                } else {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.body.weight(.bold))
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(installer.primaryButtonTitle)
-                        .font(.footnote.weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.68)
-                    if !installer.isBusy {
-                        Text("1-tap · apple/DepthPro2-coreml · \(installer.selectedTier.packageDirectoryName)")
-                            .font(.caption2.weight(.medium))
-                            .opacity(0.80)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.66)
+    private var detailLevelMenu: some View {
+        Menu {
+            ForEach(DepthPro2ResolutionPreference.allCases) { preference in
+                Button {
+                    Task { await installer.selectResolutionPreference(preference) }
+                } label: {
+                    if preference == installer.selectedResolutionPreference {
+                        Label(detailLevelName(preference), systemImage: "checkmark")
+                    } else {
+                        Text(detailLevelName(preference))
                     }
                 }
-                Spacer(minLength: 0)
             }
-            .foregroundStyle(ThemeTokens.obsidian)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 58)
-            .background(
-                LinearGradient(
-                    colors: [
-                        ThemeTokens.tungstenAmber,
-                        Color(red: 0.92, green: 0.60, blue: 0.11)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                in: Capsule()
-            )
+        } label: {
+            HStack(spacing: 5) {
+                Text(detailLevelName(installer.selectedResolutionPreference))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+            .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
-                Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Palette.hairline, lineWidth: 0.75)
             }
-            .shadow(color: ThemeTokens.tungstenAmber.opacity(0.32), radius: 12, y: 5)
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(CineGlassPressStyle())
         .disabled(installer.isBusy)
-        .opacity(installer.isBusy ? 0.82 : 1)
-        .accessibilityLabel(installer.primaryButtonTitle)
-        .accessibilityHint("Downloads \(installer.selectedTier.packageDirectoryName) from Hugging Face, verifies every file, and compiles it for CoreML on the CPU+GPU backend.")
+        .accessibilityLabel("Detail Level")
+        .accessibilityValue(detailLevelName(installer.selectedResolutionPreference))
     }
 
-    // MARK: - Secondary options (Files import + custom mirror)
+    private func detailLevelName(_ preference: DepthPro2ResolutionPreference) -> String {
+        switch preference {
+        case .auto: "Auto"
+        case .res640x360: "Fast"
+        case .res854x480: "Balanced"
+        case .res896x512: "Sharp"
+        case .res1138x640: "High"
+        case .res1280x720: "Max"
+        }
+    }
 
-    private var secondaryOptionsCard: some View {
+    private var detailLevelCappedFootnote: String? {
+        let preference = installer.selectedResolutionPreference
+        guard preference != .auto, let desired = preference.function else { return nil }
+        guard installer.activeResolutionLabel != desired.label else { return nil }
+        let actualFunction = DepthPro2ResolutionFunction.allCases.first { $0.label == installer.activeResolutionLabel }
+        let actualName = actualFunction.map { detailLevelName(DepthPro2ResolutionPreference(function: $0)) } ?? "Auto"
+        return "Adjusted to \(actualName) on this iPhone to protect memory."
+    }
+
+    // MARK: - 3. Storage
+
+    private var storageSection: some View {
+        let canRemove = canRemoveModels
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Storage")
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Downloaded Models")
+                        .font(.body)
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                    Text(installedStorageSummary)
+                        .font(.footnote)
+                        .foregroundStyle(ThemeTokens.secondaryInk)
+                }
+                Button {
+                    showsRemoveConfirmation = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash")
+                            .font(.footnote.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("Remove Downloaded Models")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(canRemove ? ThemeTokens.danger : ThemeTokens.danger.opacity(0.45))
+                    .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                    .background(
+                        ThemeTokens.danger.opacity(canRemove ? 0.09 : 0.04),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(ThemeTokens.danger.opacity(canRemove ? 0.32 : 0.14), lineWidth: 0.75)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(CineGlassPressStyle())
+                .disabled(!canRemove)
+                .accessibilityLabel("Remove downloaded models")
+                .accessibilityHint("Removes every downloaded depth model from this iPhone after confirmation.")
+            }
+            .padding(16)
+            .settingsCard()
+        }
+        .alert("Remove Downloaded Models?", isPresented: $showsRemoveConfirmation) {
+            Button("Remove Models", role: .destructive) {
+                Task { await installer.removeModel() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes every downloaded depth model from this iPhone. You can download them again anytime.")
+        }
+    }
+
+    private var hasAnyInstalledModel: Bool {
+        !installer.installedTiers.isEmpty || installer.isFOVModelInstalled || installer.isCompactLiveModelInstalled
+    }
+
+    private var canRemoveModels: Bool {
+        hasAnyInstalledModel && !installer.isBusy
+    }
+
+    private var installedStorageSummary: String {
+        var totalMB = installer.installedTiers.reduce(0) { $0 + $1.packageSizeMB }
+        if installer.isFOVModelInstalled {
+            totalMB += DepthPro2FOVModel.shared.packageSizeMB
+        }
+        let hasCompact = installer.isCompactLiveModelInstalled
+        guard totalMB > 0 || hasCompact else { return "No models downloaded" }
+        if totalMB == 0, hasCompact {
+            return "AI Fast model downloaded on device"
+        }
+        let sizeText: String = totalMB >= 1000
+            ? String(format: "%.1f GB", Double(totalMB) / 1000.0)
+            : "\(totalMB) MB"
+        if hasCompact {
+            return "\(sizeText) + AI Fast downloaded on device"
+        }
+        return "\(sizeText) downloaded on device"
+    }
+
+    // MARK: - 4. Advanced
+
+    private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("OTHER INSTALL OPTIONS")
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .foregroundStyle(ThemeTokens.tungstenAmber)
+            DisclosureGroup(isExpanded: $isAdvancedExpanded) {
+                VStack(alignment: .leading, spacing: 14) {
+                    performancePillCard
+                    compactLiveModelCard
+                    manualModelInstallCard
+                    activeModelAndFOVCard
+                    DepthRuntimeCard(installer: installer)
+                    debugLogsCard
+                }
+                .padding(.top, 12)
+            } label: {
+                HStack {
+                    Text("Advanced")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget, alignment: .leading)
+                .contentShape(Rectangle())
                 .accessibilityAddTraits(.isHeader)
+            }
+            .tint(ThemeTokens.secondaryInk)
+            .padding(.horizontal, 4)
+        }
+        .id(ScrollAnchor.advanced)
+    }
 
+    private var performancePillCard: some View {
+        Toggle(isOn: Binding(
+            get: { liveDepth.showsTelemetryPill },
+            set: { liveDepth.setShowsTelemetryPill($0) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Live Performance Pill")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text("FPS · ms overlay on the viewfinder")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+            }
+        }
+        .tint(ThemeTokens.tungstenAmber)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .settingsCard()
+        .accessibilityLabel("Live Performance Pill")
+        .accessibilityValue(liveDepth.showsTelemetryPill ? "On" : "Off")
+    }
+
+    private var compactLiveModelCard: some View {
+        let installed = installer.isCompactLiveModelInstalled
+        let downloadDisabled = installer.isBusy || !installer.isCompactModelURLValid
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Compact Live Model")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                    Text("Used by AI Fast")
+                        .font(.footnote)
+                        .foregroundStyle(ThemeTokens.secondaryInk)
+                }
+                Spacer(minLength: 8)
+                if installed {
+                    Image(systemName: "checkmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .accessibilityHidden(true)
+                    Text("Installed")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+                } else {
+                    Text("Not Installed")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ThemeTokens.secondaryInk)
+                }
+            }
+            fieldLabel("HTTPS .zip URL")
+            settingsTextField(
+                placeholder: "https://example.com/model.zip",
+                text: $installer.compactModelURLString,
+                keyboard: .URL,
+                accessibilityLabel: "Compact live model URL"
+            )
+            .onChange(of: installer.compactModelURLString) { _, _ in
+                installer.saveCompactModelURL()
+                importErrorMessage = nil
+            }
+            if !installer.compactModelURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let validation = installer.compactModelURLValidationMessage {
+                Text(validation)
+                    .font(.caption)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let fraction = installer.compactDownloadProgress {
+                progressBar(fraction: fraction)
+            }
             Button {
+                Task { await installer.downloadCompactLiveModelFromURL() }
+            } label: {
+                HStack(spacing: 6) {
+                    if installer.isInstallingCompact {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(ThemeTokens.tungstenAmber)
+                    } else {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(ThemeTokens.tungstenAmber)
+                            .accessibilityHidden(true)
+                    }
+                    Text("Download")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                }
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(downloadDisabled)
+            .opacity(downloadDisabled ? 0.5 : 1)
+            .accessibilityLabel("Download compact live model")
+            .accessibilityHint("Downloads the HTTPS .zip archive and installs it for AI Fast.")
+            Button {
+                compactImportPending = true
                 showsFileImporter = true
             } label: {
-                optionRow(
-                    icon: "folder.badge.plus",
-                    title: "Import from Files",
-                    detail: "Offline .zip, .mlpackage, or .mlmodelc"
-                )
+                secondaryButtonLabel(icon: "folder.badge.plus", title: "Import from Files")
             }
             .buttonStyle(CineGlassPressStyle())
             .disabled(installer.isBusy)
             .opacity(installer.isBusy ? 0.5 : 1)
-            .accessibilityLabel("Import from Files")
-            .accessibilityHint("Choose a zipped or unzipped Depth Pro 2 package to compile offline.")
+            .accessibilityLabel("Import compact live model from Files")
+            .accessibilityHint("Installs a local model file for AI Fast.")
+        }
+        .padding(16)
+        .settingsCard()
+    }
 
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
-                .accessibilityHidden(true)
-
+    private var manualModelInstallCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Manual Model Install")
+                .font(.body.weight(.medium))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 8)
             Button {
-                withAnimation(.easeOut(duration: 0.22)) {
+                compactImportPending = false
+                showsFileImporter = true
+            } label: {
+                optionRowLabel(icon: "folder.badge.plus", title: "Import from Files")
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(installer.isBusy)
+            .opacity(installer.isBusy ? 0.55 : 1)
+            .accessibilityLabel("Import model from Files")
+            .accessibilityHint("Installs a local model file for the active depth engine.")
+            rowSeparator.padding(.leading, 16)
+            Button {
+                withAnimation(settingsAnimation) {
                     showsCustomMirror.toggle()
                 }
             } label: {
-                optionRow(
+                optionRowLabel(
                     icon: "link",
                     title: "Custom Mirror URL",
-                    detail: trimmedURL.isEmpty ? "Optional .zip archive or self-hosted mirror" : trimmedURL,
-                    showsDisclosure: true
+                    chevron: showsCustomMirror ? "chevron.up" : "chevron.down"
                 )
             }
             .buttonStyle(CineGlassPressStyle())
             .accessibilityLabel("Custom Mirror URL")
             .accessibilityValue(showsCustomMirror ? "Expanded" : "Collapsed")
-            .accessibilityHint("Shows the optional archive URL and SHA-256 fields.")
-
+            .accessibilityHint("Shows the archive URL and optional integrity check fields.")
             if showsCustomMirror {
                 customMirrorFields
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
                     .transition(.opacity)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas)
+        .settingsCard()
     }
 
-    private func optionRow(
+    private func optionRowLabel(
         icon: String,
         title: String,
-        detail: String,
-        showsDisclosure: Bool = false
+        chevron: String? = nil
     ) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.tungstenAmber)
-                .frame(width: 30, height: 30)
-                .background(ThemeTokens.tungstenAmber.opacity(0.14), in: Circle())
+                .frame(width: 28, height: 28)
+                .background(Palette.elevated, in: Circle())
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 4)
-            if showsDisclosure {
-                Image(systemName: showsCustomMirror ? "chevron.up" : "chevron.down")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.82))
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+            Spacer(minLength: 8)
+            if let chevron {
+                Image(systemName: chevron)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.secondaryInk)
                     .accessibilityHidden(true)
             }
         }
+        .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
         .contentShape(Rectangle())
     }
 
     private var customMirrorFields: some View {
         VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Archive URL (.zip → \(installer.selectedTier.archiveFileName))")
-            glassTextField(
-                placeholder: "https://…/\(installer.selectedTier.archiveFileName)",
+            fieldLabel("Archive URL")
+            settingsTextField(
+                placeholder: "https://example.com/model.zip",
                 text: $installer.downloadURLString,
                 keyboard: .URL,
                 accessibilityLabel: "Model archive URL"
             )
             fieldLabel("SHA-256 (optional)")
-            glassTextField(
-                placeholder: "64 hex characters · empty skips verification",
+            settingsTextField(
+                placeholder: "64 hex characters",
                 text: $installer.sha256Hex,
                 keyboard: .asciiCapable,
                 accessibilityLabel: "Expected SHA-256 digest, optional"
             )
-            Text("Used only for mirror installs. The 1-tap Hugging Face installer verifies Git LFS SHA-256 digests automatically.")
-                .font(.caption2)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.76))
-                .fixedSize(horizontal: false, vertical: true)
             Button {
                 Task { await installer.download() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.to.line")
                         .font(.footnote.weight(.semibold))
-                    Text("DOWNLOAD FROM MIRROR")
-                        .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(canUseMirror ? ThemeTokens.tungstenAmber : ThemeTokens.tungstenAmber.opacity(0.4))
+                        .accessibilityHidden(true)
+                    Text("Download from Mirror")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(canUseMirror ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.45))
                 }
-                .foregroundStyle(canUseMirror ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.5))
-                .frame(maxWidth: .infinity, minHeight: 46)
-                .background(
-                    Capsule().fill(ThemeTokens.tungstenAmber.opacity(canUseMirror ? 0.14 : 0.05))
-                )
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
-                    Capsule().strokeBorder(
-                        ThemeTokens.tungstenAmber.opacity(canUseMirror ? 0.80 : 0.22),
-                        lineWidth: 1
-                    )
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
                 }
-                .contentShape(Capsule())
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(CineGlassPressStyle())
             .disabled(!canUseMirror)
             .accessibilityLabel("Download and install from custom mirror")
         }
-        .padding(.top, 2)
+    }
+
+    private var activeModelAndFOVCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            activeModelRow
+            rowSeparator.padding(.leading, 16)
+            fovHeadRow
+        }
+        .settingsCard()
+    }
+
+    private var activeModelRow: some View {
+        let tier = installer.selectedTier
+        let installed = installer.installedTiers.contains(tier)
+        let busy = installer.isBusy
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Active Model")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text("\(tierTitle(tier)) · \(tierSizeLabel(tier))")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await installer.downloadFromHuggingFace() }
+            } label: {
+                actionPillLabel(
+                    icon: installed ? "arrow.clockwise" : "arrow.down",
+                    title: installed ? "Reinstall" : "Install",
+                    isBusy: busy
+                )
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(busy)
+            .opacity(busy ? 0.55 : 1)
+            .accessibilityLabel(installed ? "Reinstall active depth model" : "Install active depth model")
+            .accessibilityValue(installed ? "Installed" : "Not installed")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 60)
+    }
+
+    private var fovHeadRow: some View {
+        let installed = installer.isFOVModelInstalled
+        let busy = installer.isBusy
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Perspective Calibration")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text(installed ? "FOV Head · Installed" : "FOV Head · 91 MB")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await installer.downloadFOVFromHuggingFace() }
+            } label: {
+                actionPillLabel(
+                    icon: installed ? "arrow.clockwise" : "arrow.down",
+                    title: installed ? "Reinstall" : "Install",
+                    isBusy: busy
+                )
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .disabled(busy)
+            .opacity(busy ? 0.55 : 1)
+            .accessibilityLabel(installed ? "Reinstall perspective calibration" : "Install perspective calibration")
+            .accessibilityValue(installed ? "Installed" : "Not installed")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 60)
+    }
+
+    private func actionPillLabel(icon: String, title: String, isBusy: Bool) -> some View {
+        HStack(spacing: 5) {
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(ThemeTokens.tungstenAmber)
+            } else {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .accessibilityHidden(true)
+            }
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+        .background(Palette.elevated, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Palette.hairline, lineWidth: 0.75)
+        }
+        .contentShape(Capsule())
+    }
+
+    private var debugLogsCard: some View {
+        Button {
+            showsDebugLogs = true
+        } label: {
+            optionRowLabel(
+                icon: "doc.text.magnifyingglass",
+                title: "Debug Logs",
+                chevron: "chevron.right"
+            )
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .settingsCard()
+        .accessibilityLabel("Debug Logs")
+        .accessibilityValue("Opens current, previous and system logs with copy, share and clear")
+    }
+
+    private var licenseFootnote: some View {
+        Text("Depth models are published by Apple under the Apple Machine Learning Research Model License for non-commercial research use. CineGlass never bundles model weights.")
+            .font(.caption)
+            .foregroundStyle(ThemeTokens.secondaryInk)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4)
+    }
+
+    // MARK: - Shared field / button helpers
+
+    private var trimmedURL: String {
+        installer.downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canUseMirror: Bool {
+        !installer.isBusy && !trimmedURL.isEmpty
     }
 
     private func fieldLabel(_ text: String) -> some View {
         Text(text)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.84))
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ThemeTokens.secondaryInk)
     }
 
-    private func glassTextField(
+    private func settingsTextField(
         placeholder: String,
         text: Binding<String>,
         keyboard: UIKeyboardType,
@@ -804,119 +1210,84 @@ struct ModelDownloadSheet: View {
             .textContentType(keyboard == .URL ? .URL : nil)
             .submitLabel(.done)
             .padding(.horizontal, 12)
-            .frame(minHeight: 46)
-            .background(
-                Color.black.opacity(0.42),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+            .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Palette.hairline, lineWidth: 0.75)
             }
             .disabled(installer.isBusy)
             .accessibilityLabel(accessibilityLabel)
     }
 
-    // MARK: - Storage
-
-    private var storageCard: some View {
-        let canRemove = installer.isReady && !installer.isBusy
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("STORAGE")
-                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+    private func secondaryButtonLabel(icon: String, title: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(ThemeTokens.tungstenAmber)
-                .accessibilityAddTraits(.isHeader)
-            Text(installer.isReady
-                ? "The compiled model lives in Application Support/Models/DepthPro2 and powers every Darkroom depth pass."
-                : "No compiled Depth Pro 2 model is installed. CineGlass keeps working with AVDepthData or the smooth metric-plane fallback.")
-                .font(.footnote)
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                showsRemoveConfirmation = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "trash")
-                        .font(.footnote.weight(.semibold))
-                    Text("Remove Model")
-                        .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
-                }
-                .foregroundStyle(canRemove ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.5))
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(ThemeTokens.cinemaCrimson.opacity(canRemove ? 0.28 : 0.08), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(
-                        ThemeTokens.cinemaCrimson.opacity(canRemove ? 0.78 : 0.24),
-                        lineWidth: 1
-                    )
-                }
-                .contentShape(Capsule())
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ThemeTokens.opticalWhite)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+        .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Palette.hairline, lineWidth: 0.75)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func progressBar(fraction: Double) -> some View {
+        let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.10))
+                Capsule()
+                    .fill(ThemeTokens.tungstenAmber)
+                    .frame(width: max(proxy.size.width * clamped, 4))
             }
-            .buttonStyle(CineGlassPressStyle())
-            .disabled(!canRemove)
-            .accessibilityLabel("Remove installed Depth Pro 2 model")
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cineGlassCard(cornerRadius: 24, tone: .canvas)
-    }
-
-    private var licenseFootnote: some View {
-        Text("Depth Pro 2 weights are published by Apple under the Apple Machine Learning Research Model License (apple-amlr) for non-commercial research use. CineGlass never bundles model weights; you choose when to install them.")
-            .font(.caption2)
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.68))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: - Helpers
-
-    private var trimmedURL: String {
-        installer.downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var canUseMirror: Bool {
-        !installer.isBusy && !trimmedURL.isEmpty
-    }
-
-    private var statusSymbol: String {
-        switch installer.assetState {
-        case .notInstalled: "cpu"
-        case .downloading: "arrow.down.circle"
-        case .verifying: "checkmark.shield"
-        case .compiling: "gearshape.2"
-        case .ready: "checkmark.seal.fill"
-        case .failed: "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var statusTint: Color {
-        switch installer.assetState {
-        case .ready: ThemeTokens.tungstenAmber
-        case .failed: ThemeTokens.danger
-        case .notInstalled: ThemeTokens.opticalWhite.opacity(0.82)
-        case .downloading, .verifying, .compiling: ThemeTokens.tungstenAmber
-        }
-    }
-
-    private var statusCaption: String {
-        switch installer.assetState {
-        case .notInstalled: "OPTIONAL · FALLBACK ACTIVE"
-        case .downloading: "HUGGING FACE · BYTE PROGRESS"
-        case .verifying: "VERIFYING PACKAGE FILES"
-        case .compiling: "COMPILING COREML"
-        case .ready: "READY FOR DARKROOM DEPTH"
-        case .failed: "INSTALL FAILED"
-        }
+        .frame(height: 4)
+        .accessibilityHidden(true)
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
+            guard let url = urls.first else {
+                compactImportPending = false
+                return
+            }
             importErrorMessage = nil
-            Task { await installer.importFromFiles(url) }
+            if compactImportPending {
+                compactImportPending = false
+                Task { await installer.importCompactLiveModel(url) }
+            } else {
+                Task { await installer.importFromFiles(url) }
+            }
         case .failure(let error):
+            compactImportPending = false
             importErrorMessage = error.localizedDescription
         }
+    }
+}
+
+extension View {
+    /// Quiet grouped Settings card: dark surface + subtle hairline border.
+    func settingsCard(
+        fill: Color = ModelDownloadSheet.Palette.surface,
+        cornerRadius: CGFloat = ModelDownloadSheet.Palette.cornerRadius
+    ) -> some View {
+        self
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
+            }
     }
 }

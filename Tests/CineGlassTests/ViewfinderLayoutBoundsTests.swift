@@ -53,15 +53,15 @@ struct ViewfinderLayoutBoundsTests {
 
     private static let portraitControlIDs: [ViewfinderElementID] = [
         .settingsButton, .flashButton, .filmStockPill, .aspectPill,
-        .modeMenuPill, .resolutionMenuPill, .histogramPill,
-        .focalCapsule, .cinemaGlassPill, .rawBadge, .telemetryCapsule, .focusModeButton,
+        .formatPickerPill, .histogramPill,
+        .focalCapsule, .cinemaGlassPill, .manualModeButton, .telemetryCapsule, .focusModeButton,
         .thumbnailButton, .opticsButton, .shutterButton, .gridButton, .reelButton
     ]
 
     private static let landscapeControlIDs: [ViewfinderElementID] = [
-        .settingsButton, .flashButton, .histogramPill, .filmStockPill, .aspectPill,
+        .settingsButton, .flashButton, .formatPickerPill, .histogramPill, .filmStockPill, .aspectPill,
         .railReelButton, .railISOPill, .railWBPill, .railShutterButton, .railLensButton,
-        .landscapeThumbnailButton, .landscapeRawBadge, .landscapeTelemetryCapsule,
+        .landscapeThumbnailButton, .landscapeManualModeButton, .landscapeTelemetryCapsule,
         .landscapeFocalCapsule, .landscapeFocusModeButton
     ]
 
@@ -107,7 +107,7 @@ struct ViewfinderLayoutBoundsTests {
             #expect(topGap >= 4 && topGap <= 16, "\(fixture) top deck starts \(topGap) pt below the safe area (expected 4...16 pt, no double safe-area inset)")
             #expect(layout.topBarRect.minY >= fixture.safeArea.top + 5.9, "\(fixture) top deck must keep 6 pt clearance below the Dynamic Island")
             #expect(layout.settingsButton.minY >= fixture.safeArea.top + 5.9)
-            #expect(layout.modeMenuPill.minY >= layout.topBarRect.minY)
+            #expect(layout.formatPickerPill.minY >= layout.topBarRect.minY)
             #expect(layout.topBarRect.height <= 92, "\(fixture) top chrome must stay compact (<= 92 pt), got \(layout.topBarRect.height)")
 
             let frames = layout.elementFrames
@@ -126,16 +126,13 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertNoOverlap(layout.flashButton, layout.filmStockPill, "\(fixture) flash/filmStock")
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
 
-            // Row B sits strictly below Row A: Mode · Resolution · tiny live Histogram.
-            #expect(layout.modeMenuPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1, "\(fixture) Row B must clear Row A")
-            #expect(layout.resolutionMenuPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1)
-            Self.assertNoOverlap(layout.modeMenuPill, layout.resolutionMenuPill, "\(fixture) mode/resolution")
-            Self.assertNoOverlap(layout.resolutionMenuPill, layout.histogramPill, "\(fixture) resolution/histogram")
+            // Row B sits strictly below Row A: consolidated Format picker · tiny live Histogram.
+            #expect(layout.formatPickerPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1, "\(fixture) Row B must clear Row A")
+            Self.assertNoOverlap(layout.formatPickerPill, layout.histogramPill, "\(fixture) format/histogram")
             #expect(layout.histogramPill.width >= 30, "\(fixture) histogram sparkline must stay visible")
             #expect(layout.filmStockPill.width >= 88, "\(fixture) film stock pill too narrow: \(layout.filmStockPill.width)")
-            #expect(layout.modeMenuPill.width >= 44 && layout.modeMenuPill.height >= ViewfinderLayoutMetrics.portraitResolutionRowHeight - 0.01)
-            #expect(layout.resolutionMenuPill.width >= 44 && layout.resolutionMenuPill.height >= ViewfinderLayoutMetrics.portraitResolutionRowHeight - 0.01)
-            #expect(layout.modeMenuPill.height <= 30.01 && layout.resolutionMenuPill.height <= 30.01, "\(fixture) Row B must be a slim 30 pt micro-pill strip")
+            #expect(layout.formatPickerPill.width >= 44 && layout.formatPickerPill.height >= ViewfinderLayoutMetrics.portraitResolutionRowHeight - 0.01)
+            #expect(layout.formatPickerPill.height <= 30.01, "\(fixture) Row B must be a slim 30 pt micro-pill strip")
             #expect(layout.settingsButton.width >= 44 && layout.settingsButton.height >= 44)
             #expect(layout.flashButton.width >= 44 && layout.flashButton.height >= 44)
 
@@ -169,10 +166,10 @@ struct ViewfinderLayoutBoundsTests {
             #expect(layout.focalCapsule.width >= 4 * 44, "\(fixture) focal strip too narrow: \(layout.focalCapsule.width)")
             #expect(layout.cinemaGlassPill.width >= 64 && layout.cinemaGlassPill.height >= 44)
             #expect(layout.focalCapsule.height == layout.cinemaGlassPill.height, "\(fixture) focal strip and Cinema Glass pill must share one compact height")
-            #expect(layout.rawBadge.minY >= layout.focalCapsule.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) exposure row must clear focal row")
-            Self.assertNoOverlap(layout.rawBadge, layout.telemetryCapsule, "\(fixture) raw/telemetry")
+            #expect(layout.manualModeButton.minY >= layout.focalCapsule.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) exposure row must clear focal row")
+            Self.assertNoOverlap(layout.manualModeButton, layout.telemetryCapsule, "\(fixture) manual/telemetry")
             Self.assertNoOverlap(layout.telemetryCapsule, layout.focusModeButton, "\(fixture) telemetry/focusMode")
-            #expect(layout.shutterButton.minY >= layout.rawBadge.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) shutter row must clear exposure row")
+            #expect(layout.shutterButton.minY >= layout.manualModeButton.maxY + ViewfinderLayoutMetrics.rowSpacing - 0.1, "\(fixture) shutter row must clear exposure row")
             #expect(layout.shutterButton.width >= 72 && layout.shutterButton.height >= 72)
             #expect(layout.thumbnailButton.width >= 44 && layout.thumbnailButton.height >= 44)
             #expect(layout.opticsButton.width >= 44 && layout.gridButton.width >= 44 && layout.reelButton.width >= 44)
@@ -228,7 +225,7 @@ struct ViewfinderLayoutBoundsTests {
             }
             Self.assertNoOverlap(layout.flashButton, layout.filmStockPill, "\(fixture) AX flash/filmStock")
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) AX filmStock/aspect")
-            Self.assertNoOverlap(layout.modeMenuPill, layout.resolutionMenuPill, "\(fixture) AX mode/resolution")
+            #expect(layout.formatPickerPill.minY >= layout.flashButton.maxY + ViewfinderLayoutMetrics.portraitTopRowSpacing - 0.1)
             #expect(!layout.viewfinderRect.intersects(layout.topBarRect))
             #expect(!layout.viewfinderRect.intersects(layout.portraitDeckRect))
             #expect(layout.shutterButton.width >= 72)
@@ -260,9 +257,11 @@ struct ViewfinderLayoutBoundsTests {
 
             // Top bar row order.
             Self.assertNoOverlap(layout.settingsButton, layout.flashButton, "\(fixture) settings/flash")
-            Self.assertNoOverlap(layout.flashButton, layout.histogramPill, "\(fixture) flash/histogram")
+            Self.assertNoOverlap(layout.flashButton, layout.formatPickerPill, "\(fixture) flash/format")
+            Self.assertNoOverlap(layout.formatPickerPill, layout.histogramPill, "\(fixture) format/histogram")
             Self.assertNoOverlap(layout.histogramPill, layout.filmStockPill, "\(fixture) histogram/filmStock")
             Self.assertNoOverlap(layout.filmStockPill, layout.aspectPill, "\(fixture) filmStock/aspect")
+            #expect(layout.formatPickerPill.width >= 44, "\(fixture) landscape format picker stays tappable")
             #expect(layout.histogramPill.width >= 44, "\(fixture) landscape histogram stays visible")
             #expect(layout.aspectPill.width >= 140, "\(fixture) landscape aspect pill shows the full lens engraving")
             #expect(layout.filmStockPill.width >= 150)
@@ -282,8 +281,8 @@ struct ViewfinderLayoutBoundsTests {
             }
 
             // Bottom bar row order and no overlaps with the rail.
-            Self.assertNoOverlap(layout.landscapeThumbnailButton, layout.landscapeRawBadge, "\(fixture) thumb/RAW")
-            Self.assertNoOverlap(layout.landscapeRawBadge, layout.landscapeTelemetryCapsule, "\(fixture) RAW/telemetry")
+            Self.assertNoOverlap(layout.landscapeThumbnailButton, layout.landscapeManualModeButton, "\(fixture) thumb/manual")
+            Self.assertNoOverlap(layout.landscapeManualModeButton, layout.landscapeTelemetryCapsule, "\(fixture) manual/telemetry")
             Self.assertNoOverlap(layout.landscapeTelemetryCapsule, layout.landscapeFocalCapsule, "\(fixture) telemetry/focal")
             Self.assertNoOverlap(layout.landscapeFocalCapsule, layout.landscapeFocusModeButton, "\(fixture) focal/AF")
             #expect(layout.landscapeFocalCapsule.width >= 6 * 44 + 8, "\(fixture) six focal stops in landscape")

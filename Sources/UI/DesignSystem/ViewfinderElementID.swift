@@ -9,8 +9,8 @@ enum ViewfinderElementID: String, Sendable, CaseIterable {
     case histogramPill
     case filmStockPill
     case aspectPill
-    case modeMenuPill
-    case resolutionMenuPill
+    /// Slice 9D consolidated Format + Resolution picker pill.
+    case formatPickerPill
 
     // Portrait Zone 2 framed optical window
     case viewfinderWindow
@@ -19,7 +19,8 @@ enum ViewfinderElementID: String, Sendable, CaseIterable {
     case portraitDeck
     case focalCapsule
     case cinemaGlassPill
-    case rawBadge
+    /// Slice 9D floating `A/M` manual overlay toggle (replaced the RAW toggle badge).
+    case manualModeButton
     case telemetryCapsule
     case focusModeButton
     case thumbnailButton
@@ -39,7 +40,7 @@ enum ViewfinderElementID: String, Sendable, CaseIterable {
     // Landscape bottom bar
     case landscapeBottomBar
     case landscapeThumbnailButton
-    case landscapeRawBadge
+    case landscapeManualModeButton
     case landscapeTelemetryCapsule
     case landscapeFocalCapsule
     case landscapeFocusModeButton

@@ -86,6 +86,7 @@ enum OpticalKernelName {
     static let psfWeightNormalize = "psfWeightNormalizeKernel"
     static let psfGather = "psfGatherKernel"
     static let psfLayerComposite = "psfLayerCompositeKernel"
+    static let foregroundCoverageAccumulate = "foregroundCoverageAccumulateKernel"
     static let bokehFieldCocDownsample = "bokehFieldCocDownsampleKernel"
     static let bokehFieldComposite = "bokehFieldCompositeKernel"
     // BokehSplatRL.metal
@@ -128,7 +129,7 @@ enum OpticalKernelName {
         mipDownsample, layerStatsHistogram, layerWeightedHistogram, layerAssign,
         layerMedian, layerFillIndex, layerCount, layerRemap,
         bgCocSeedInit, jfaStep, bgCocResolve, psfSupportSeedInit, psfSupportResolve,
-        psfWeightRaw, psfWeightNormalize, psfGather, psfLayerComposite,
+        psfWeightRaw, psfWeightNormalize, psfGather, psfLayerComposite, foregroundCoverageAccumulate,
         bokehFieldCocDownsample, bokehFieldComposite,
         rlPreparePatch, rlConvolve, rlRatio, rlUpdate, rlWriteback,
         bokehSplatNorm, bokehSplatLink, bokehSplatAccumulate,
@@ -803,24 +804,29 @@ actor OpticalPipeline {
     static let gatherBandPixelBudget = 512_000
     /// Pixel budget for one split `bokehSplatAccumulateKernel` row-band command buffer.
     static let splatBandPixelBudget = 512_000
-    /// Hard cap on specular points splatted (strongest by energy) for bounded scatter cost.
-    static let maximumSplatPoints = 2_048
+    /// Per-frame top-intensity cap on specular points splatted (strongest by peak luminance);
+    /// also applied right after detection so RL refinement and splat scatter stay bounded.
+    static let maximumSplatPoints = 384
     /// Hard cap on tile linked-list entries (8 B each) so the splat never balloons RAM.
     static let maximumSplatEntries = 2_000_000
     /// Points per `bokehSplatNormKernel` command buffer.
     static let splatNormChunkPoints = 256
     /// Hard timeout for any single optical Metal command buffer wait.
     static let commandBufferTimeoutSeconds: TimeInterval = 20.0
-    /// Stage 9B-Fix-3 specular extraction calibration: linear luminance above an exposure-
-    /// adapted threshold (~1.6× the scene's P70 mid-white, clamped to 0.15...2.0) and 1.8× the
-    /// local neighborhood mean, so indoor taskbar icons / LEDs / specular glints actually
-    /// populate `bgSpec > 0` instead of an unreachable fixed HDR threshold.
-    static let specularRelativeThreshold: Float = 1.8
+    /// True absolute scene-linear luminance floor for specular detection (`1.0` = diffuse scene
+    /// white). Backlit scenes have low P70; multiplying by 1.6 alone produced ~0.42 thresholds
+    /// that classified mesh holes / window grilles / sky fringe as thousands of white points.
+    static let specularAbsoluteFloor: Float = 1.0
+    /// Stage 9D-Fix-1 specular extraction calibration: linear luminance above the exposure-adapted
+    /// threshold (`max(absoluteFloor, 1.6× P70)`, clamped ≤ 2.0) AND 2.2× the local neighborhood
+    /// mean, plus the shader's local peak-isolation / foreground-discontinuity gates.
+    static let specularRelativeThreshold: Float = 2.2
 
-    /// Exposure-adapted absolute specular luminance threshold from the Stage 8 P70 guide scale.
+    /// Exposure-adapted absolute specular luminance threshold from the Stage 8 P70 guide scale,
+    /// never below the absolute scene-linear diffuse-white floor.
     nonisolated static func specularAbsThreshold(guideScale: Float) -> Float {
         let midWhite = guideScale.isFinite && guideScale > 0 ? guideScale : 0.18
-        return min(max(midWhite * 1.6, 0.15), 2.0)
+        return min(max(midWhite * 1.6, specularAbsoluteFloor), 2.0)
     }
 
     /// Scale applied to the working frame to obtain the bokeh-field resolution (`1.0` when the
@@ -860,6 +866,39 @@ actor OpticalPipeline {
         let fieldWeight = smooth(minCoc, maxCoc, magnitude)
         let micro = smooth(low, max(low * 2, low + 0.25), magnitude)
         return (micro, fieldWeight)
+    }
+
+    /// Pure mirror of `bokehFieldCompositeKernel`'s foreground bokeh-spill coverage blend
+    /// (`smoothstep(0.01, 0.20, coverage)`). Non-zero coverage on an in-focus background pixel
+    /// inside an out-of-focus foreground layer's spill keeps the blurred field instead of a
+    /// sharp CoC≈0 white cutout rim.
+    nonisolated static func bokehFieldCoverageBlend(foregroundCoverage: Float) -> Float {
+        let coverage = min(max(foregroundCoverage.isFinite ? foregroundCoverage : 0, 0), 1)
+        let t = min(max((coverage - 0.01) / 0.19, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Pure mirror of `bokehFieldCompositeKernel`'s effective field weight including the
+    /// foreground-spill coverage override (`centerCoc >= -inFocusCoC` only).
+    nonisolated static func bokehFieldEffectiveFieldWeight(
+        cocMagnitude: Float,
+        foregroundCoverage: Float,
+        centerCoc: Float,
+        inFocusCoC: Float = OpticalPipeline.bokehFieldInFocusCoC,
+        handoffMin: Float,
+        handoffMax: Float
+    ) -> Float {
+        let weights = bokehFieldCompositeWeights(
+            cocMagnitude: cocMagnitude,
+            inFocusCoC: inFocusCoC,
+            handoffMin: handoffMin,
+            handoffMax: handoffMax
+        )
+        let low = max(inFocusCoC, 0)
+        if centerCoc >= -low {
+            return max(weights.field, bokehFieldCoverageBlend(foregroundCoverage: foregroundCoverage))
+        }
+        return weights.field
     }
 
     /// Emits one `optical:<stage>` sub-stage log line with elapsed ms, accumulated GPU execution
@@ -1319,6 +1358,7 @@ actor OpticalPipeline {
                 coarseHeight: depthMap.height,
                 outputDepthMeters: refinedTexture,
                 options: guidedOptions,
+                personMatte: depthMap.personMatte,
                 commandBuffer: guidedBuffer
             )
             try await commitAndWait(guidedBuffer)
@@ -1498,6 +1538,9 @@ actor OpticalPipeline {
         let usesBokehField = fieldScale < 0.999
         let fieldWidth = max(Int((Double(width) * fieldScale).rounded()), 1)
         let fieldHeight = max(Int((Double(height) * fieldScale).rounded()), 1)
+        /// Reduced-resolution foreground bokeh-spill coverage used by `bokehFieldCompositeKernel`
+        /// so in-focus background pixels under an out-of-focus foreground bleed stay blurred.
+        var fieldForegroundCoverage: MTLTexture?
 
         // Pre-`optical:coc` breadcrumb: arena alias, tile-bounds copy and sampling/field policy
         // all completed with ZERO additional GPU command buffers in the `coc-join` → `coc-prep` window.
@@ -1542,7 +1585,21 @@ actor OpticalPipeline {
                 shared: false,
                 persistent: true
             )
+            let fieldCoverage = try makeWorkingTexture(
+                width: fieldWidth,
+                height: fieldHeight,
+                pixelFormat: .r32Float,
+                arena: arena,
+                transient: &transient,
+                shared: false,
+                persistent: true
+            )
             let resampleBuffer = try makeCommandBuffer()
+            let clearDims = SIMD4<UInt32>(UInt32(fieldWidth), UInt32(fieldHeight), 0, 0)
+            try encode2D(resampleBuffer, kernel: OpticalKernelName.opticalClear, width: fieldWidth, height: fieldHeight) { encoder in
+                bindUniform(clearDims, to: encoder, index: 0)
+                encoder.setTexture(fieldCoverage, index: 0)
+            }
             let rgbUniforms = BlurUniforms.make(width: fieldWidth, height: fieldHeight, radius: 0)
             try encode2D(resampleBuffer, kernel: OpticalKernelName.opticalResample, width: fieldWidth, height: fieldHeight) { encoder in
                 encoder.setTexture(workingTexture, index: 0)
@@ -1564,6 +1621,7 @@ actor OpticalPipeline {
             graphWidth = fieldWidth
             graphHeight = fieldHeight
             graphMaxCoCPx = maxCoCPx * Float(fieldScale)
+            fieldForegroundCoverage = fieldCoverage
         }
         let graphShortEdge = min(graphWidth, graphHeight)
         let maxSplatRadius = min(
@@ -1976,13 +2034,35 @@ actor OpticalPipeline {
                 encoder.setTexture(layerWithSpec, index: 1)
                 encoder.setTexture(compositeOut, index: 2)
             }
+            var releasedCoverage: MTLTexture?
+            if usesBokehField, let coverageIn = fieldForegroundCoverage {
+                let coverageOut = try makeWorkingTexture(
+                    width: graphWidth,
+                    height: graphHeight,
+                    pixelFormat: .r32Float,
+                    arena: arena,
+                    transient: &transient,
+                    shared: false,
+                    persistent: true
+                )
+                try encode2D(compositeBuffer, kernel: OpticalKernelName.foregroundCoverageAccumulate, width: graphWidth, height: graphHeight) { encoder in
+                    encoder.setTexture(coverageIn, index: 0)
+                    encoder.setTexture(layerWithSpec, index: 1)
+                    encoder.setTexture(coverageOut, index: 2)
+                }
+                fieldForegroundCoverage = coverageOut
+                releasedCoverage = coverageIn
+            }
             try await commitAndWait(compositeBuffer)
             composite = compositeOut
 
-            // Alias per-layer transients (plus the consumed composite input) before
+            // Alias per-layer transients (plus the consumed composite / coverage inputs) before
             // the next layer; the new composite output stays live for the next pass.
             var aliasable = transient
             aliasable.append(compositeInput)
+            if let releasedCoverage {
+                aliasable.append(releasedCoverage)
+            }
             arena.makeAliasable(aliasable)
             transient.removeAll()
         }
@@ -2002,6 +2082,9 @@ actor OpticalPipeline {
         // =====================================================================
         let compositeForFinishing: MTLTexture
         if usesBokehField {
+            guard let coverageTexture = fieldForegroundCoverage else {
+                throw OpticalPipelineError.invalidInput("Bokeh field foreground coverage texture was not allocated.")
+            }
             // Device-private result texture (never part of the arena) so the full-res composite
             // survives `makeAllAliasable()` and the arena returns to a clean zeroed heap for the
             // Stage 21/22 full-resolution transients.
@@ -2042,6 +2125,8 @@ actor OpticalPipeline {
                     encoder.setTexture(fullComposite, index: 3)
                     // Hardware-bilinear full-resolution guide for the 16-tap near-focus micro gather.
                     encoder.setTexture(workingTexture, index: 4)
+                    // Reduced-resolution foreground bokeh-spill coverage (prevents sharp CoC≈0 rim).
+                    encoder.setTexture(coverageTexture, index: 5)
                     bindUniform(compositeBand, to: encoder, index: 1)
                 }
                 try await commitAndWait(
@@ -3408,7 +3493,27 @@ private extension OpticalPipeline {
             encoder.setBuffer(counter, offset: 0, index: 2)
         }
         try await commitAndWait(commandBuffer)
-        return SpecularDetection(points: points, counter: counter, count: readCounter(counter))
+        let rawCount = min(readCounter(counter), maxPoints)
+        guard rawCount > Self.maximumSplatPoints else {
+            return SpecularDetection(points: points, counter: counter, count: rawCount)
+        }
+        // Per-frame top-intensity cap: keep only the strongest peak-luminance highlights so dense
+        // backlit mesh / edge fields can never fan out thousands of splats.
+        let records = readPointRecords(points, count: rawCount)
+        let ranked = records.enumerated().sorted { lhs, rhs in
+            if lhs.element.rgb.w != rhs.element.rgb.w {
+                return lhs.element.rgb.w > rhs.element.rgb.w
+            }
+            return lhs.offset < rhs.offset
+        }
+        let kept = ranked.prefix(Self.maximumSplatPoints).map(\.element)
+        let pruned = try buffers.make(length: kept.count * MemoryLayout<SpecularPointRecord>.stride)
+        kept.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                pruned.contents().copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        return SpecularDetection(points: pruned, counter: counter, count: kept.count)
     }
 
     func removeSpeculars(
@@ -5096,6 +5201,60 @@ extension OpticalPipeline {
         let rawIndex = Self.readSharedUInt32(result.layerIndexTexture) ?? []
         let layerIndex: [Int32] = rawIndex.map { $0 == 255 ? -1 : Int32($0) }
         return (layerIndex, result.centersCoc)
+    }
+
+    /// Runs the real Stage 12 / 18 specular detector with the production exposure-adapted
+    /// thresholds for unit tests (counts only; no splat / gather). `foreground == true` uses the
+    /// foreground sign gate + CoC discontinuity gate. `cocPx` lets tests inject depth edges.
+    func debugSpecularCount(
+        rgb: [Float],
+        width: Int,
+        height: Int,
+        guideScale: Float,
+        cocPx: [Float]? = nil,
+        foreground: Bool = false
+    ) async throws -> Int {
+        let rgbTexture = try makeSharedRGBATexture(rgb: rgb, width: width, height: height)
+        let defaultCoC: Float = foreground ? -3.0 : 40.0
+        let cocValues = cocPx ?? [Float](repeating: defaultCoC, count: width * height)
+        let cocTexture = try makeSharedScalarTexture(
+            values: cocValues,
+            width: width,
+            height: height,
+            pixelFormat: .r32Float
+        )
+        let buffers = OpticalBufferCache(device: device)
+        defer { buffers.clear() }
+        var transient: [MTLTexture] = []
+        let blurs = try await computeSpecularBlurs(
+            rgbSource: rgbTexture,
+            arena: nil,
+            transient: &transient,
+            shared: true,
+            buffers: buffers,
+            persistentOutputs: false
+        )
+        let params = SpecularExtractUniforms.make(
+            width: width,
+            height: height,
+            sign: foreground ? 1 : 0,
+            maxPoints: 65_536,
+            layerMaskEnable: false,
+            absThreshold: Self.specularAbsThreshold(guideScale: guideScale),
+            relThreshold: Self.specularRelativeThreshold
+        )
+        let detection = try await detectSpeculars(
+            rgbSource: rgbTexture,
+            coc: cocTexture,
+            luma: blurs.luma,
+            localMean: blurs.localMean,
+            logBlur: blurs.logBlur,
+            layerIndex: nil,
+            layerIndexValue: nil,
+            params: params,
+            buffers: buffers
+        )
+        return detection.count
     }
 
     /// Runs Stages 12, 13, 15 & 16 (background speculars, mips, gather, RL, splat).

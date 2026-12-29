@@ -139,12 +139,14 @@ struct LiveViewfinderAndAspectTests {
         let identityLUT = try #require(
             LiveFilmLUTTextureFactory.makeTexture(device: device, data: LiveFilmLUTBaker.identityData())
         )
+        let depthDummy = try Self.makeGlowTexture(device: device, width: 1, height: 1)
         encoder.setComputePipelineState(pso)
         encoder.setTexture(yTexture, index: 0)
         encoder.setTexture(cbcrTexture, index: 1)
         encoder.setTexture(glowTexture, index: 2)
         encoder.setTexture(output, index: 3)
         encoder.setTexture(identityLUT, index: 4)
+        encoder.setTexture(depthDummy, index: 5)
         encoder.setBytes(&uniforms, length: MemoryLayout<LivePreviewUniforms>.stride, index: 0)
         let tgWidth = 8
         let tgHeight = 8
@@ -296,7 +298,7 @@ struct LiveViewfinderAndAspectTests {
         // Missing lens falls back to a 3:2 full-frame default.
         let nilLens = LivePreviewConfiguration.make(
             processingMode: .processZero, rotationSteps: 3, focusPeaking: false,
-            lens: nil, aspectOption: .ratio239, orientation: .landscapeRight
+            lens: nil, aspectOption: .ratio239, orientation: .landscapeRight, filmNone: false
         )
         #expect(nilLens.workingAspectRatio == 2.39 && nilLens.rotationSteps == 3)
         #expect(nilLens.tintRGB == SIMD3<Float>(1, 1, 1))
@@ -320,7 +322,7 @@ struct LiveViewfinderAndAspectTests {
         let (device, queue, library) = try Self.makeDeviceAssets()
         // Building the real renderer proves all compute + fragment entry points compile.
         let renderer = try LivePreviewRenderer(device: device, commandQueue: queue, library: library)
-        #expect(LivePreviewRenderer.functionNames.count == 5)
+        #expect(LivePreviewRenderer.functionNames.count == 6)
         renderer.update(configuration: Self.cleanConfig())
         #expect(renderer.renderedFrameCount == 0)
         #expect(LiveMetalViewfinderView.isSupported == (MTLCreateSystemDefaultDevice() != nil))

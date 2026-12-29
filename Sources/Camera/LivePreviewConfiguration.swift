@@ -46,6 +46,19 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var physicalCameraBaseFocalMm: Double = 24
     /// Lightweight live film grain strength (`0` = bypass).
     var grainStrength: Float = 0.0
+    /// Live View Depth Experiment Lab bokeh focus plane in meters (tap-to-focus / MF).
+    var liveDepthFocusDistanceMeters: Float = 2.0
+    /// Active simulated lens aperture (`f/1.2`…`f/8`) for the live bokeh disc gather.
+    var liveDepthApertureFNumber: Float = 2.8
+    /// Physical base 35mm-equivalent focal length of the uncropped sensor feed (NOT the virtual
+    /// target crop focal). Drives both neural metric depth scaling and raw-frame live bokeh CoC so
+    /// the focal crop is never double-counted on the raw-oriented depth/bokeh textures.
+    var liveDepthFocalLengthMm: Float = 24.0
+    /// `false` when the Lens picker is `None`: disables live depth bokeh and all lens character.
+    var lensActive: Bool = true
+    /// `true` when the Film picker is `None`: bypasses film stock LUT / emulsion / legacy look so
+    /// the viewfinder stays clean neutral (no mode contrast trim, saturation, halation or grain).
+    var filmBypass: Bool = false
 
     /// Exact digital crop ratio from the selected focal length to the physical lens base.
     /// Single canonical formula (shared with `AppState.activeCropZoomFactor`, the capture
@@ -91,38 +104,68 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         stock: FilmStockProfile? = nil,
         targetFocalLength35mm: Double? = nil,
         physicalCameraBaseFocalMm: Double? = nil,
-        filmLab: FilmLabSettings? = nil
+        filmLab: FilmLabSettings? = nil,
+        focusDistanceMeters: Double? = nil,
+        aperture: Double? = nil,
+        filmNone: Bool = false
     ) -> LivePreviewConfiguration {
         var config = LivePreviewConfiguration()
         config.processingMode = processingMode
         config.rotationSteps = ((rotationSteps % 4) + 4) % 4
         config.focusPeaking = focusPeaking
-        let overrides = lens?.characterOverrides ?? LensCharacterOverrides()
-        let character = Float(overrides.resolvedCharacter / 100.0)
-        let flare = Float(overrides.resolvedFlare / 100.0)
-        let vignette = Float(overrides.resolvedVignette / 100.0)
-        config.vignette = min(max(0.22 + 0.62 * vignette, 0.0), 1.0)
-        if let tint = lens?.finishing.glassTintRGB, tint.count == 3 {
-            config.tintRGB = SIMD3(Float(tint[0]), Float(tint[1]), Float(tint[2]))
+        if let lens {
+            config.lensActive = true
+            let overrides = lens.characterOverrides ?? LensCharacterOverrides()
+            let character = Float(overrides.resolvedCharacter / 100.0)
+            let flare = Float(overrides.resolvedFlare / 100.0)
+            let vignette = Float(overrides.resolvedVignette / 100.0)
+            config.vignette = min(max(0.22 + 0.62 * vignette, 0.0), 1.0)
+            let tint = lens.finishing.glassTintRGB
+            if tint.count == 3 {
+                config.tintRGB = SIMD3(Float(tint[0]), Float(tint[1]), Float(tint[2]))
+            }
+            config.tintStrength = 0.45 + 0.35 * character
+            config.glareStrength = min(max(0.14 + 0.45 * flare, 0.0), 0.8)
+            config.distortionK1 = Float(lens.finishing.distortionK1)
+            config.halationStrength = 0.18 + 0.34 * character
+            config.halationThreshold = 0.86
+            config.halationRadius = 2.0 + 1.5 * character
+        } else {
+            // Lens: None — no simulated bokeh, vignette, tint, swirl or chromatic aberration.
+            config.lensActive = false
+            config.vignette = 0
+            config.tintRGB = SIMD3(1.0, 1.0, 1.0)
+            config.tintStrength = 0
+            config.glareStrength = 0
+            config.distortionK1 = 0
+            config.halationStrength = 0
+            config.halationThreshold = 0.99
+            config.halationRadius = 1.0
         }
-        config.tintStrength = 0.45 + 0.35 * character
-        config.glareStrength = min(max(0.14 + 0.45 * flare, 0.0), 0.8)
-        config.distortionK1 = Float(lens?.finishing.distortionK1 ?? 0.0)
-        config.halationStrength = 0.18 + 0.34 * character
-        config.halationThreshold = 0.86
-        config.halationRadius = 2.0 + 1.5 * character
-        config.contrast = processingMode == .nativeFilm ? 1.08 : (processingMode == .processZero ? 1.0 : 1.02)
-        config.glowTintStrength = processingMode == .nativeFilm ? 1.0 : 0.55
+        config.filmBypass = filmNone
+        config.contrast = filmNone
+            ? 1.0
+            : (processingMode == .nativeFilm ? 1.08 : (processingMode == .processZero ? 1.0 : 1.02))
+        config.glowTintStrength = filmNone
+            ? 0
+            : (processingMode == .nativeFilm ? 1.0 : 0.55)
         let guide = lens?.aspectRatioGuide ?? "3:2"
         config.workingAspectRatio = AspectCropper.resolvedLandscapeAspectRatio(option: aspectOption, lensNativeGuide: guide)
         let resolvedTarget = targetFocalLength35mm ?? lens?.equivalentFocalLength35mm ?? 24
         let resolvedBase = physicalCameraBaseFocalMm ?? resolvedTarget
         config.targetFocalLengthMm = resolvedTarget
         config.physicalCameraBaseFocalMm = resolvedBase
+        let resolvedFocus = (focusDistanceMeters ?? 2.0)
+        config.liveDepthFocusDistanceMeters = Float(resolvedFocus.isFinite && resolvedFocus > 0.1 ? resolvedFocus : 2.0)
+        let resolvedAperture = (aperture ?? 2.8)
+        config.liveDepthApertureFNumber = Float(resolvedAperture.isFinite && resolvedAperture >= 1.2 ? resolvedAperture : 2.8)
+        // Raw sensor feed is uncropped: use the physical base focal (not the virtual crop target)
+        // for neural metric scaling and raw-frame bokeh CoC.
+        config.liveDepthFocalLengthMm = Float(resolvedBase.isFinite && resolvedBase > 0 ? resolvedBase : 24.0)
         if let filmLab {
             config.filmOverrides = filmLab.toOverrides()
         }
-        if let stock {
+        if let stock, !filmNone {
             config.filmStock = stock
             config.halationThreshold = Float(min(max(stock.halation.threshold, 0.45), 0.99))
             config.halationStrength = Float(min(max(stock.halation.strength, 0.04), 1.0))
@@ -137,6 +180,12 @@ struct LivePreviewConfiguration: Sendable, Equatable {
             let grainScale = config.filmOverrides.grainEnabled ? max(config.filmOverrides.grainScale, 0) : 0
             let sigma = stock.grain.sigmaRGB.max() ?? 0
             config.grainStrength = Float(min(max(sigma * 4.0 * Double(grainScale), 0.0), 0.16))
+        } else if filmNone {
+            // Film: None — clean neutral output: no emulsion LUT, grain, or halation.
+            config.halationStrength = 0
+            config.grainStrength = 0
+            config.filmStock = nil
+            config.stockSaturation = 1.0
         }
         return config
     }

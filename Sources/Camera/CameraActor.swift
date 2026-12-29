@@ -62,6 +62,15 @@ actor CameraActor {
     /// `true` when the session rolled back to `.photo` + built-in wide after an aggressive failure.
     private(set) var didUseSafeFallback = false
 
+    // MARK: Live View Depth Experiment Lab Approach 3 (hardware depth)
+
+    private var hardwareDepthExperimentEnabled = false
+    private(set) var hardwareDepthAvailability: HardwareDepthAvailability = .disabled
+    /// Physical device active before we switched to the depth-capable virtual device, restored on
+    /// disable.
+    private var deviceBeforeHardwareDepth: AVCaptureDevice?
+    private var activePhysicalLensIDBeforeHardwareDepth: String?
+
     // MARK: Stage 9A physical hardware state
 
     private var devicesByID: [String: AVCaptureDevice] = [:]
@@ -346,6 +355,276 @@ actor CameraActor {
         flashMode = mode
     }
 
+    // MARK: - Live View Depth Experiment Lab Approach 3 (AVCaptureDepthDataOutput)
+
+    /// `true` when the current device exposes a depth-capable virtual rear camera.
+    nonisolated static func hardwareDepthDeviceAvailable() -> Bool {
+        preferredHardwareDepthDevice() != nil
+    }
+
+    /// Picks the best depth-capable virtual rear device (`LiDAR` → `Triple` → `DualWide`).
+    /// Never falls back to a plain wide camera (which cannot feed `AVCaptureDepthDataOutput`).
+    nonisolated static func preferredHardwareDepthDevice() -> AVCaptureDevice? {
+        let candidates: [AVCaptureDevice.DeviceType] = [
+            .builtInLiDARDepthCamera,
+            .builtInTripleCamera,
+            .builtInDualWideCamera
+        ]
+        for type in candidates {
+            if let device = AVCaptureDevice.default(type, for: .video, position: .back) {
+                return device
+            }
+        }
+        return nil
+    }
+
+    /// Enables or disables Approach 3. Enabling switches the capture session to a depth-capable
+    /// virtual device and attaches `AVCaptureDepthDataOutput` inside one configuration block.
+    /// Every failure is returned as a typed availability state — the actor never substitutes a
+    /// different depth source.
+    @discardableResult
+    func setHardwareDepthExperimentEnabled(_ enabled: Bool) async -> HardwareDepthAvailability {
+        if !enabled {
+            hardwareDepthExperimentEnabled = false
+            let sessionBox = self.sessionBox
+            let frameBroker = self.frameBroker
+            _ = try? await sessionQueue.run {
+                let session = sessionBox.value
+                if frameBroker.depthAttached {
+                    session.beginConfiguration()
+                    frameBroker.detachDepth(from: session)
+                    session.commitConfiguration()
+                }
+                return true
+            }
+            let previous = deviceBeforeHardwareDepth
+            let previousID = activePhysicalLensIDBeforeHardwareDepth
+            deviceBeforeHardwareDepth = nil
+            activePhysicalLensIDBeforeHardwareDepth = nil
+            var restoreFailure: String?
+            if let previous, let current = device, current.uniqueID != previous.uniqueID {
+                do {
+                    try await activatePhysicalDevice(previous)
+                } catch {
+                    restoreFailure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }
+            }
+            if let restoreFailure {
+                hardwareDepthAvailability = .unsupportedFormat("physical camera restore failed: \(restoreFailure)")
+                return hardwareDepthAvailability
+            }
+            if let previousID {
+                activePhysicalLensID = previousID
+            }
+            // Re-apply the user's capture mode / resolution (strict 12MP, RAW, HEIF, 24/48MP)
+            // and manual controls to the restored physical device.
+            let mode = captureMode
+            let resolution = captureResolution ?? .mp12
+            await ensureRawPipeline(
+                prefersProRAW: prefersProRAW(
+                    mode: mode,
+                    resolution: resolution,
+                    zoomFactor: Double(device?.videoZoomFactor ?? 1.0)
+                )
+            )
+            _ = await ensureCaptureFormat(
+                for: resolution,
+                mode: mode,
+                descriptor: activePhysicalLens()
+            )
+            if let activeDevice = device {
+                applyDeviceControls(on: activeDevice)
+            }
+            updateActiveDescriptorCapabilities()
+            await warmPreparedPhotoSettings()
+            hardwareDepthAvailability = .disabled
+            return .disabled
+        }
+        if hardwareDepthExperimentEnabled, hardwareDepthAvailability.isReady, let activeDevice = device,
+           activeDevice.uniqueID == Self.preferredHardwareDepthDevice()?.uniqueID || frameBroker.depthAttached {
+            return .ready
+        }
+        guard let virtualDevice = Self.preferredHardwareDepthDevice() else {
+            hardwareDepthAvailability = .unsupportedDevice
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .warning,
+                "camera:depth-output unavailable reason=no-depth-device",
+                flushImmediately: true
+            )
+            return .unsupportedDevice
+        }
+        guard isConfigured else {
+            hardwareDepthAvailability = .unsupportedDevice
+            return .unsupportedDevice
+        }
+        if device?.uniqueID != virtualDevice.uniqueID {
+            deviceBeforeHardwareDepth = device
+            activePhysicalLensIDBeforeHardwareDepth = activePhysicalLensID
+        }
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let frameBroker = self.frameBroker
+        let targetBox = QueueConfinedBox(virtualDevice)
+        let previousInputBox = deviceInput.map { QueueConfinedBox($0) }
+        let rotation = videoRotationAngle
+
+        struct HardwareDepthConfigResult: Sendable {
+            let attached: Bool
+            let input: QueueConfinedBox<AVCaptureDeviceInput>
+        }
+        let result: HardwareDepthConfigResult
+        do {
+            result = try await sessionQueue.run {
+                let session = sessionBox.value
+                let pipeline = pipelineBox.value
+                let target = targetBox.value
+                let previousInput = previousInputBox?.value
+                let input: AVCaptureDeviceInput
+                do {
+                    input = try AVCaptureDeviceInput(device: target)
+                } catch {
+                    throw CameraError.configurationFailed(
+                        "Unable to open the depth-capable camera input: \(error.localizedDescription)"
+                    )
+                }
+                session.beginConfiguration()
+                let previousPreset = session.sessionPreset
+                var configurationError: CameraError?
+                var attached = false
+                func restorePreviousInputIfNeeded() {
+                    if let previousInput, !session.inputs.contains(previousInput), session.canAddInput(previousInput) {
+                        session.addInput(previousInput)
+                    }
+                    if session.canSetSessionPreset(previousPreset) {
+                        session.sessionPreset = previousPreset
+                    }
+                }
+                do {
+                    if session.canSetSessionPreset(.inputPriority) {
+                        session.sessionPreset = .inputPriority
+                    }
+                    if let previousInput, session.inputs.contains(previousInput) {
+                        session.removeInput(previousInput)
+                    }
+                    guard session.canAddInput(input) else {
+                        restorePreviousInputIfNeeded()
+                        throw CameraError.configurationFailed(
+                            "The capture session rejected the depth-capable camera input."
+                        )
+                    }
+                    session.addInput(input)
+                    Self.applyBestDepthPhotoFormat(on: target)
+                    if let clamped = Self.clampedPhotoDimensions(of: target) {
+                        pipeline.prepareForActiveFormat(
+                            maxPhotoDimensions: clamped,
+                            activeFormatSupported: Self.photoDimensions(from: target.activeFormat.supportedMaxPhotoDimensions)
+                        )
+                    }
+                    pipeline.updateVideoRotationAngle(rotation)
+                    attached = frameBroker.configureDepth(with: session)
+                    if !attached {
+                        session.removeInput(input)
+                        restorePreviousInputIfNeeded()
+                    }
+                } catch let error as CameraError {
+                    restorePreviousInputIfNeeded()
+                    configurationError = error
+                } catch {
+                    restorePreviousInputIfNeeded()
+                    configurationError = CameraError.configurationFailed(error.localizedDescription)
+                }
+                session.commitConfiguration()
+                if let configurationError { throw configurationError }
+                return HardwareDepthConfigResult(attached: attached, input: QueueConfinedBox(input))
+            }
+        } catch {
+            await rollbackFailedHardwareDepthEnable()
+            hardwareDepthAvailability = .unsupportedFormat(error.localizedDescription)
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .warning,
+                "camera:depth-output unavailable reason=\(error.localizedDescription)",
+                flushImmediately: true
+            )
+            return hardwareDepthAvailability
+        }
+        guard result.attached else {
+            await rollbackFailedHardwareDepthEnable()
+            hardwareDepthAvailability = .unsupportedFormat("AVCaptureDepthDataOutput was rejected by the session")
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .warning,
+                "camera:depth-output unavailable reason=session-rejected-output",
+                flushImmediately: true
+            )
+            return hardwareDepthAvailability
+        }
+        device = virtualDevice
+        deviceInput = result.input.value
+        hardwareDepthExperimentEnabled = true
+        hardwareDepthAvailability = .ready
+        _ = try? await sessionQueue.run {
+            _ = pipelineBox.value.refreshCapabilities()
+            return true
+        }
+        updateActiveDescriptorCapabilities()
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:depth-output enabled device=\(virtualDevice.deviceType.rawValue) filtered=true format=heif-12mp",
+            flushImmediately: true
+        )
+        return .ready
+    }
+
+    /// Rolls back actor + pipeline state after a failed Approach 3 enable: the previous input was
+    /// already restored inside the configuration block; reset bookkeeping and re-advertise the
+    /// previous device's photo capabilities.
+    private func rollbackFailedHardwareDepthEnable() async {
+        deviceBeforeHardwareDepth = nil
+        activePhysicalLensIDBeforeHardwareDepth = nil
+        hardwareDepthExperimentEnabled = false
+        let previousDevice = device
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let previousDeviceBox = previousDevice.map { QueueConfinedBox($0) }
+        _ = try? await sessionQueue.run {
+            let pipeline = pipelineBox.value
+            if let previousDevice = previousDeviceBox?.value,
+               let clamped = Self.clampedPhotoDimensions(of: previousDevice) {
+                pipeline.prepareForActiveFormat(
+                    maxPhotoDimensions: clamped,
+                    activeFormatSupported: Self.photoDimensions(from: previousDevice.activeFormat.supportedMaxPhotoDimensions)
+                )
+            }
+            _ = pipeline.refreshCapabilities()
+            _ = sessionBox.value
+            return true
+        }
+        updateActiveDescriptorCapabilities()
+        if let previousDevice {
+            applyDeviceControls(on: previousDevice)
+        }
+    }
+
+    /// Applies the highest-resolution photo format that still supports depth data on a virtual
+    /// depth device, and selects its first depth data format.
+    private static func applyBestDepthPhotoFormat(on target: AVCaptureDevice) {
+        let depthCapable = target.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
+        let pool = depthCapable.isEmpty ? target.formats : depthCapable
+        guard let best = pool.max(by: { formatPixelCount($0) < formatPixelCount($1) }) else { return }
+        do {
+            try target.lockForConfiguration()
+            target.activeFormat = best
+            if let depthFormat = best.supportedDepthDataFormats.first {
+                target.activeDepthDataFormat = depthFormat
+            }
+            target.unlockForConfiguration()
+        } catch {
+            // Keep the device's current format; the session still validates the depth output.
+        }
+    }
+
     /// Stream of 64 normalized luminance bins (~6 fps max) sampled off the preview path
     /// (produced by the same `LiveFrameBroker` callback that feeds the 60 fps Metal frames).
     nonisolated func liveHistogramStream() -> AsyncStream<[Float]> {
@@ -400,9 +679,21 @@ actor CameraActor {
                     zoomFactor: Double(device?.videoZoomFactor ?? 1.0)
                 )
             )
+            // Explicit 24MP / 48MP must switch to a format whose supportedMaxPhotoDimensions
+            // actually contains the target (and turn responsive capture off) before any capture.
+            let formatChanged = await ensureCaptureFormat(
+                for: resolved,
+                mode: mode,
+                descriptor: activePhysicalLens()
+            )
+            if formatChanged, let activeDevice = device {
+                updateActiveDescriptorCapabilities()
+                applyDeviceControls(on: activeDevice)
+            }
             if mode == .appleMaxProcessed {
                 await ensureDepthDeliveryIfSupported()
             }
+            await warmPreparedPhotoSettings()
         }
         return resolved
     }
@@ -654,14 +945,31 @@ actor CameraActor {
         return makeTelemetry()
     }
 
+    /// Result of a hardware tap-to-focus request (`afSupported` feeds `camera:tap-focus` logs).
+    struct FocusExposeOutcome: Sendable {
+        let telemetry: CameraTelemetry
+        let afSupported: Bool
+        let aeSupported: Bool
+    }
+
+    /// Tap-to-focus + tap-to-expose at an AVFoundation normalized device point.
     @discardableResult
-    func setFocusPoint(_ devicePoint: CGPoint) throws -> CameraTelemetry {
+    func focusAndExpose(at devicePoint: CGPoint) throws -> FocusExposeOutcome {
         guard let device else { throw CameraError.cameraUnavailable }
-        try ManualExposureController.focusAndExpose(on: device, at: devicePoint)
+        let outcome = try ManualExposureController.focusAndExpose(on: device, at: devicePoint)
         controlState.focusMode = .auto
         controlState.focusLensPosition = nil
         controlState.focusDistanceMeters = nil
-        return makeTelemetry()
+        return FocusExposeOutcome(
+            telemetry: makeTelemetry(),
+            afSupported: outcome.afSupported,
+            aeSupported: outcome.aeSupported
+        )
+    }
+
+    @discardableResult
+    func setFocusPoint(_ devicePoint: CGPoint) throws -> CameraTelemetry {
+        try focusAndExpose(at: devicePoint).telemetry
     }
 
     /// Returns to continuous autofocus at the frame center (AF mode).
@@ -711,6 +1019,75 @@ actor CameraActor {
         try ManualExposureController.configureAutoWhiteBalance(on: device)
         controlState.whiteBalanceMode = .auto
         return makeTelemetry()
+    }
+
+    // MARK: - Floating A/M manual mode (Slice 9D)
+
+    /// Enters Manual mode from the floating A/M toggle: locks exposure, white balance and focus to
+    /// the current live hardware state, strictly clamped to the active format's supported ISO and
+    /// exposure-duration limits so `setExposureModeCustom` can never throw.
+    @discardableResult
+    func enterManualMode() throws -> CameraTelemetry {
+        guard let device else { throw CameraError.cameraUnavailable }
+        let limits = Self.exposureLimits(for: device)
+        let liveShutter = CMTimeGetSeconds(device.exposureDuration)
+        let liveISO = device.iso
+        let clampedISO = limits.clampedISO(liveISO > 0 ? liveISO : controlState.iso)
+        let clampedShutter = limits.clampedShutterSeconds(liveShutter > 0 ? liveShutter : controlState.shutterSeconds)
+        let duration = CMTime(seconds: clampedShutter, preferredTimescale: 1_000_000_000)
+        let applied = try ManualExposureController.configureManualExposure(
+            on: device,
+            duration: duration,
+            iso: clampedISO
+        )
+        controlState.isExposureManual = true
+        controlState.iso = applied.iso
+        controlState.shutterSeconds = applied.seconds
+        if device.isWhiteBalanceModeSupported(.locked) {
+            let gains = device.deviceWhiteBalanceGains
+            try? ManualExposureController.lockWhiteBalanceGains(on: device, gains: gains)
+            let temperature = device.temperatureAndTintValues(for: gains)
+            controlState.whiteBalanceMode = .manual
+            controlState.whiteBalanceKelvin = Double(min(max(temperature.temperature, 2000), 10000))
+            controlState.whiteBalanceTint = Double(min(max(temperature.tint, -150), 150))
+        }
+        if device.isFocusModeSupported(.locked) {
+            let livePosition = ManualExposureController.clampedLensPosition(device.lensPosition)
+            _ = try? ManualExposureController.lockFocus(on: device, lensPosition: livePosition)
+            controlState.focusMode = .manual
+            controlState.focusLensPosition = livePosition
+            controlState.focusDistanceMeters = ManualExposureController.approximateFocusDistanceMeters(
+                lensPosition: livePosition
+            )
+        }
+        return makeTelemetry()
+    }
+
+    /// Releases Manual mode back to continuous AE (with EV bias), continuous AWB and continuous AF.
+    @discardableResult
+    func releaseManualMode() throws -> CameraTelemetry {
+        guard let device else { throw CameraError.cameraUnavailable }
+        try ManualExposureController.configureAutoExposure(on: device, biasEV: controlState.exposureBiasEV)
+        try? ManualExposureController.configureAutoWhiteBalance(on: device)
+        _ = try? ManualExposureController.focusAndExpose(on: device, at: CGPoint(x: 0.5, y: 0.5))
+        controlState.isExposureManual = false
+        controlState.whiteBalanceMode = .auto
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
+        return makeTelemetry()
+    }
+
+    /// Active `AVCaptureDevice.activeFormat` exposure limits (or the reference descriptor's
+    /// capabilities before a device is bound).
+    private static func exposureLimits(for device: AVCaptureDevice) -> ManualExposureLimits {
+        let format = device.activeFormat
+        return ManualExposureLimits(
+            minISO: format.minISO,
+            maxISO: format.maxISO,
+            minShutterSeconds: CMTimeGetSeconds(format.minExposureDuration),
+            maxShutterSeconds: CMTimeGetSeconds(format.maxExposureDuration)
+        )
     }
 
     // MARK: - Capture
@@ -774,6 +1151,17 @@ actor CameraActor {
               liveDevice.uniqueID == device.uniqueID,
               isConfigured, isRunning else {
             throw CameraError.captureFailed("The camera changed during capture; tap the shutter again.")
+        }
+        // Explicit 24MP / 48MP: guarantee the active format contains the target frame and that
+        // responsive capture is disabled before building settings (12MP default stays fast).
+        let formatChanged = await ensureCaptureFormat(
+            for: resolvedResolution,
+            mode: mode,
+            descriptor: activeDescriptor
+        )
+        if formatChanged {
+            updateActiveDescriptorCapabilities()
+            applyDeviceControls(on: liveDevice)
         }
         let shutterSeconds = CMTimeGetSeconds(device.exposureDuration)
         let iso = device.iso
@@ -861,16 +1249,20 @@ actor CameraActor {
                                 throw CameraError.captureFailed("The active lens changed before capture; tap the shutter again.")
                             }
                             let supported = Self.photoDimensions(from: liveDevice.activeFormat.supportedMaxPhotoDimensions)
-                            if let clamped = CameraSessionPolicy.clampedPhotoDimensions(nil, supported: supported) {
+                            let desired = Self.targetPhotoDimensions(
+                                for: requestBox.value.resolution,
+                                supported: supported
+                            ) ?? CameraSessionPolicy.clampedPhotoDimensions(nil, supported: supported)
+                            if let desired {
                                 let current = pipeline.photoOutput.maxPhotoDimensions
                                 let isExactMember = supported.contains {
                                     $0.width == Int(current.width) && $0.height == Int(current.height)
                                 }
                                 if !isExactMember
-                                    || current.width != Int32(clamping: clamped.width)
-                                    || current.height != Int32(clamping: clamped.height) {
+                                    || current.width != Int32(clamping: desired.width)
+                                    || current.height != Int32(clamping: desired.height) {
                                     session.beginConfiguration()
-                                    _ = pipeline.syncMaxPhotoDimensions(clamped, activeFormatSupported: supported)
+                                    _ = pipeline.syncMaxPhotoDimensions(desired, activeFormatSupported: supported)
                                     session.commitConfiguration()
                                 }
                             }
@@ -886,6 +1278,29 @@ actor CameraActor {
                                 lens: descriptorBox.value,
                                 context: context
                             )
+                            let activeMax = Self.largestPhotoDimension(of: liveDevice.activeFormat)
+                            let outputMax = pipeline.photoOutput.maxPhotoDimensions
+                            let settingsMax = settings.maxPhotoDimensions
+                            AppSessionLogger.shared.log(
+                                .camera,
+                                "camera:photo-dims activeFormatMax=\(activeMax.width)x\(activeMax.height) outputMax=\(Int(outputMax.width))x\(Int(outputMax.height)) settingsMax=\(Int(settingsMax.width))x\(Int(settingsMax.height)) mode=\(requestBox.value.mode.rawValue) resolution=\(requestBox.value.resolution?.label ?? "none")",
+                                flushImmediately: true
+                            )
+                            if let requested = requestBox.value.resolution,
+                               requested == .mp24 || requested == .mp48 {
+                                let target = Self.targetPhotoDimensions(for: requested, supported: supported)
+                                let reached = target.map {
+                                    Int(settingsMax.width) >= $0.width && Int(settingsMax.height) >= $0.height
+                                } ?? false
+                                if !reached {
+                                    AppSessionLogger.shared.log(
+                                        .camera,
+                                        level: .error,
+                                        "camera:photo-dims-mismatch requested=\(requested.label) target=\(target.map { "\($0.width)x\($0.height)" } ?? "unavailable") activeFormatMax=\(activeMax.width)x\(activeMax.height) outputMax=\(Int(outputMax.width))x\(Int(outputMax.height)) settingsMax=\(Int(settingsMax.width))x\(Int(settingsMax.height)) — explicit high-resolution capture did not reach the requested frame",
+                                        flushImmediately: true
+                                    )
+                                }
+                            }
                             captureIDBox.set(settings.uniqueID)
                             pipeline.startCapture(
                                 settings: settings,
@@ -1139,6 +1554,10 @@ actor CameraActor {
         device = fallbackDevice
         deviceInput = result.input.value
         activePhysicalLensID = fallbackDevice.uniqueID
+        hardwareDepthExperimentEnabled = false
+        hardwareDepthAvailability = .disabled
+        deviceBeforeHardwareDepth = nil
+        activePhysicalLensIDBeforeHardwareDepth = nil
         didUseSafeFallback = true
         deferredStartEnabled = false
         deferredStartArmed = false
@@ -1256,6 +1675,288 @@ actor CameraActor {
         return CameraSessionPolicy.clampedPhotoDimensions(nil, supported: supported)
     }
 
+    /// Minimum full photo frame size required to honour each explicit resolution class
+    /// (48MP ≥ `8064×6048`, 24MP ≥ `5712×4284`, 12MP ≥ ~12MP class).
+    nonisolated static func minimumPhotoDimensions(
+        for resolution: CaptureProcessingMode.Resolution
+    ) -> PhotoDimensions {
+        switch resolution {
+        case .mp12: PhotoDimensions(width: 4000, height: 3000)
+        case .mp24: PhotoDimensions(width: 5712, height: 4284)
+        case .mp48: PhotoDimensions(width: 8064, height: 6048)
+        }
+    }
+
+    /// Resolves the exact `PhotoDimensions` (later `CMVideoDimensions`) that must be set on
+    /// `photoOutput.maxPhotoDimensions` and `photoSettings.maxPhotoDimensions` for `resolution`.
+    /// Returns `nil` when `supported` has no frame large enough for the requested class.
+    nonisolated static func targetPhotoDimensions(
+        for resolution: CaptureProcessingMode.Resolution?,
+        supported: [PhotoDimensions]
+    ) -> PhotoDimensions? {
+        let valid = supported.filter(\.isValid)
+        guard !valid.isEmpty else { return nil }
+        guard let resolution else {
+            return CameraSessionPolicy.clampedPhotoDimensions(nil, supported: valid)
+        }
+        let minimum = minimumPhotoDimensions(for: resolution)
+        let candidates = valid.filter { $0.width >= minimum.width && $0.height >= minimum.height }
+        guard !candidates.isEmpty else { return nil }
+        return candidates.sorted { lhs, rhs in
+            let lhsExact = lhs.resolutionClass == resolution
+            let rhsExact = rhs.resolutionClass == resolution
+            if lhsExact != rhsExact { return lhsExact }
+            let lhsRatio = Double(lhs.longEdge) / Double(max(lhs.shortEdge, 1))
+            let rhsRatio = Double(rhs.longEdge) / Double(max(rhs.shortEdge, 1))
+            let lhs43 = abs(lhsRatio - 4.0 / 3.0) < 0.08
+            let rhs43 = abs(rhsRatio - 4.0 / 3.0) < 0.08
+            if lhs43 != rhs43 { return lhs43 }
+            if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount < rhs.pixelCount }
+            return lhs.id < rhs.id
+        }.first
+    }
+
+    /// Exact `CMVideoDimensions` mirror of `targetPhotoDimensions(for:supported:)` for
+    /// `photoOutput.maxPhotoDimensions` / `photoSettings.maxPhotoDimensions`.
+    nonisolated static func targetCMVideoDimensions(
+        for resolution: CaptureProcessingMode.Resolution?,
+        supported: [PhotoDimensions]
+    ) -> CMVideoDimensions? {
+        guard let dims = targetPhotoDimensions(for: resolution, supported: supported) else {
+            return nil
+        }
+        return CMVideoDimensions(
+            width: Int32(clamping: dims.width),
+            height: Int32(clamping: dims.height)
+        )
+    }
+
+    /// Best device format whose `supportedMaxPhotoDimensions` actually contains a frame for
+    /// `resolution`. Prefers highest-photo-quality, full-sensor 4:3 formats with the exact class.
+    private static func bestPhotoFormat(
+        on device: AVCaptureDevice,
+        supporting resolution: CaptureProcessingMode.Resolution
+    ) -> AVCaptureDevice.Format? {
+        let candidates = device.formats.filter { format in
+            let supported = photoDimensions(from: format.supportedMaxPhotoDimensions)
+            return targetPhotoDimensions(for: resolution, supported: supported) != nil
+        }
+        func score(_ format: AVCaptureDevice.Format) -> (Int, Int, Int, Int, Int) {
+            let supported = photoDimensions(from: format.supportedMaxPhotoDimensions)
+            let target = targetPhotoDimensions(for: resolution, supported: supported)
+            let exact = target?.resolutionClass == resolution ? 1 : 0
+            return (
+                format.isHighestPhotoQualitySupported ? 1 : 0,
+                isFullSensor4By3(format) ? 1 : 0,
+                exact,
+                largestPhotoDimension(of: format).pixelCount,
+                formatPixelCount(format)
+            )
+        }
+        return candidates.max { lhs, rhs in
+            let l = score(lhs)
+            let r = score(rhs)
+            if l.0 != r.0 { return l.0 < r.0 }
+            if l.1 != r.1 { return l.1 < r.1 }
+            if l.2 != r.2 { return l.2 < r.2 }
+            if l.3 != r.3 { return l.3 < r.3 }
+            return l.4 < r.4
+        }
+    }
+
+    private struct FormatChangeOutcome: Sendable {
+        let changed: Bool
+        let detachedDepth: Bool
+        let reattachedDepth: Bool
+    }
+
+    /// Picks the best photo format that supports both `resolution` and `AVCaptureDepthDataOutput`.
+    private static func bestDepthFormat(
+        on device: AVCaptureDevice,
+        supporting resolution: CaptureProcessingMode.Resolution
+    ) -> AVCaptureDevice.Format? {
+        let candidates = device.formats.filter { format in
+            guard !format.supportedDepthDataFormats.isEmpty else { return false }
+            let supported = photoDimensions(from: format.supportedMaxPhotoDimensions)
+            return targetPhotoDimensions(for: resolution, supported: supported) != nil
+        }
+        return candidates.max { lhs, rhs in
+            let l = max(largestPhotoDimension(of: lhs).pixelCount, formatPixelCount(lhs))
+            let r = max(largestPhotoDimension(of: rhs).pixelCount, formatPixelCount(rhs))
+            if l != r { return l < r }
+            return !lhs.isHighestPhotoQualitySupported && rhs.isHighestPhotoQualitySupported
+        }
+    }
+
+    /// Ensures `device.activeFormat` + `photoOutput.maxPhotoDimensions` + responsive capture and
+    /// prepared settings match the requested `12MP` / `24MP` / `48MP` class. Explicit 24MP / 48MP
+    /// switches `activeFormat` (inside `beginConfiguration()/commitConfiguration()`) to a format
+    /// whose `supportedMaxPhotoDimensions` contains the target, disables responsive capture (iOS
+    /// can silently downgrade high-resolution requests to 12MP otherwise), and syncs
+    /// `photoOutput.maxPhotoDimensions` to the exact supported frame. When Approach 3 hardware
+    /// depth is active, the depth output is detached before any `activeFormat` mutation (avoids
+    /// the uncatchable Obj-C `NSInvalidArgumentException`) and reattached only for processed HEIF
+    /// 12MP depth-capable formats. Returns `true` when the active format changed so the caller can
+    /// re-clamp manual exposure to the new format limits.
+    private func ensureCaptureFormat(
+        for resolution: CaptureProcessingMode.Resolution?,
+        mode: CaptureProcessingMode,
+        descriptor: PhysicalLensDescriptor?
+    ) async -> Bool {
+        let target = resolution ?? .mp12
+        let sessionBox = self.sessionBox
+        let pipelineBox = QueueConfinedBox(pipeline)
+        let descriptorBox = QueueConfinedBox(descriptor)
+        let frameBroker = self.frameBroker
+        let hardwareDepthActive = hardwareDepthExperimentEnabled
+        let hardwareCompatible = HardwareDepthCompatibility.isFormatCompatible(mode: mode, resolution: target)
+        let flash = flashMode
+        let outcome: FormatChangeOutcome? = try? await sessionQueue.run {
+            let session = sessionBox.value
+            let pipeline = pipelineBox.value
+            guard session.isRunning,
+                  let liveDevice = session.inputs
+                      .compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
+                      .first,
+                  let connection = pipeline.photoOutput.connection(with: .video),
+                  connection.isActive else {
+                return FormatChangeOutcome(changed: false, detachedDepth: false, reattachedDepth: false)
+            }
+            let currentFormat = liveDevice.activeFormat
+            let currentSupported = Self.photoDimensions(from: currentFormat.supportedMaxPhotoDimensions)
+            let currentTarget = Self.targetPhotoDimensions(for: target, supported: currentSupported)
+            let currentFormatSupportsDepth = !currentFormat.supportedDepthDataFormats.isEmpty
+            var candidateFormat: AVCaptureDevice.Format? = currentTarget == nil
+                ? Self.bestPhotoFormat(on: liveDevice, supporting: target)
+                : nil
+            if hardwareDepthActive, hardwareCompatible,
+               currentTarget == nil || !currentFormatSupportsDepth {
+                if let depthFormat = Self.bestDepthFormat(on: liveDevice, supporting: target) {
+                    candidateFormat = depthFormat
+                }
+            }
+            let nextFormat = candidateFormat ?? currentFormat
+            let formatWillChange = candidateFormat != nil && candidateFormat != currentFormat
+            let depthAttached = frameBroker.depthAttached
+            let nextFormatSupportsDepth = !nextFormat.supportedDepthDataFormats.isEmpty
+            let willDetachDepth = depthAttached
+                && (formatWillChange || !hardwareDepthActive || !hardwareCompatible)
+            let willAttachDepth = hardwareDepthActive
+                && hardwareCompatible
+                && nextFormatSupportsDepth
+                && (!depthAttached || willDetachDepth)
+            let isHighResolution = target == .mp24 || target == .mp48
+            let wantsResponsive = !isHighResolution
+            let responsiveNeedsChange = pipeline.photoOutput.isResponsiveCaptureSupported
+                && pipeline.photoOutput.isResponsiveCaptureEnabled != wantsResponsive
+            let resultingSupported = Self.photoDimensions(
+                from: nextFormat.supportedMaxPhotoDimensions
+            )
+            let desiredDimensions = currentTarget
+                ?? Self.targetPhotoDimensions(for: target, supported: resultingSupported)
+            let outputDims = pipeline.photoOutput.maxPhotoDimensions
+            let dimsNeedSync = desiredDimensions.map {
+                Int(outputDims.width) != $0.width || Int(outputDims.height) != $0.height
+            } ?? false
+            guard formatWillChange || responsiveNeedsChange || dimsNeedSync || willDetachDepth || willAttachDepth else {
+                return FormatChangeOutcome(changed: false, detachedDepth: false, reattachedDepth: false)
+            }
+
+            session.beginConfiguration()
+            var detachedDepth = false
+            var reattachedDepth = false
+            if willDetachDepth, frameBroker.depthAttached {
+                frameBroker.detachDepth(from: session)
+                detachedDepth = true
+            }
+            if formatWillChange, let newFormat = candidateFormat {
+                if session.canSetSessionPreset(.inputPriority) {
+                    session.sessionPreset = .inputPriority
+                }
+                do {
+                    try liveDevice.lockForConfiguration()
+                    liveDevice.activeFormat = newFormat
+                    if let depthFormat = newFormat.supportedDepthDataFormats.first {
+                        liveDevice.activeDepthDataFormat = depthFormat
+                    }
+                    liveDevice.unlockForConfiguration()
+                } catch {
+                    // Keep the active format if the device rejects the switch; telemetry below
+                    // surfaces the resulting dimensions, and a loud error records the failure.
+                    AppSessionLogger.shared.log(
+                        .camera,
+                        level: .error,
+                        "camera:photo-format-failed target=\(target.label) reason=\(error.localizedDescription)",
+                        flushImmediately: true
+                    )
+                }
+            }
+            let finalFormat = liveDevice.activeFormat
+            if hardwareDepthActive, hardwareCompatible, !frameBroker.depthAttached,
+               !finalFormat.supportedDepthDataFormats.isEmpty {
+                if let depthFormat = finalFormat.supportedDepthDataFormats.first {
+                    try? liveDevice.lockForConfiguration()
+                    liveDevice.activeDepthDataFormat = depthFormat
+                    liveDevice.unlockForConfiguration()
+                }
+                reattachedDepth = frameBroker.configureDepth(with: session)
+            }
+            if responsiveNeedsChange {
+                pipeline.setResponsiveCaptureEnabled(wantsResponsive)
+            }
+            let finalSupported = Self.photoDimensions(from: liveDevice.activeFormat.supportedMaxPhotoDimensions)
+            let finalTarget = Self.targetPhotoDimensions(for: target, supported: finalSupported)
+            if let finalTarget {
+                _ = pipeline.syncMaxPhotoDimensions(finalTarget, activeFormatSupported: finalSupported)
+            }
+            session.commitConfiguration()
+            _ = pipeline.refreshCapabilities()
+            let didChangeFormat = liveDevice.activeFormat != currentFormat
+            if let descriptor = descriptorBox.value {
+                let context = CaptureOutputContext(
+                    isSessionRunning: session.isRunning,
+                    isVideoConnectionActive: connection.isActive,
+                    activeFormatMaxPhotoDimensions: finalSupported,
+                    videoZoomFactor: Double(liveDevice.videoZoomFactor)
+                )
+                let request = CapturePipelineRequest(
+                    mode: mode,
+                    resolution: target,
+                    flashMode: flash,
+                    lensSupportsDepthData: descriptor.capabilities.supportsDepthData
+                )
+                if let settings = try? pipeline.makeSettings(
+                    for: request,
+                    lens: descriptor,
+                    context: context
+                ) {
+                    pipeline.preparePhotoSettings(settings)
+                } else {
+                    pipeline.clearPreparedPhotoSettings()
+                }
+            }
+            let activeMax = Self.largestPhotoDimension(of: liveDevice.activeFormat)
+            let syncedOutput = pipeline.photoOutput.maxPhotoDimensions
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:photo-format target=\(target.label) formatChanged=\(didChangeFormat) activeFormatMax=\(activeMax.width)x\(activeMax.height) outputMax=\(Int(syncedOutput.width))x\(Int(syncedOutput.height)) responsive=\(pipeline.photoOutput.isResponsiveCaptureEnabled) mode=\(mode.rawValue)",
+                flushImmediately: true
+            )
+            return FormatChangeOutcome(
+                changed: didChangeFormat,
+                detachedDepth: detachedDepth,
+                reattachedDepth: reattachedDepth
+            )
+        }
+        guard let outcome else { return false }
+        if outcome.detachedDepth, !outcome.reattachedDepth {
+            hardwareDepthAvailability = .unsupportedFormat("depth output detached for incompatible capture format")
+        } else if outcome.reattachedDepth {
+            hardwareDepthAvailability = .ready
+        }
+        return outcome.changed
+    }
+
     private struct DeviceActivationResult: Sendable {
         let input: QueueConfinedBox<AVCaptureDeviceInput>
         let inspected: PhysicalLensDescriptor
@@ -1274,6 +1975,8 @@ actor CameraActor {
         let targetBox = QueueConfinedBox(target)
         let previousInputBox = deviceInput.map { QueueConfinedBox($0) }
         let rotation = videoRotationAngle
+        let frameBroker = self.frameBroker
+        let shouldDetachHardwareDepth = hardwareDepthExperimentEnabled
 
         let result: DeviceActivationResult
         do {
@@ -1296,6 +1999,9 @@ actor CameraActor {
                 // `.inputPriority` before assigning the new physical lens's activeFormat.
                 if session.canSetSessionPreset(.inputPriority) {
                     session.sessionPreset = .inputPriority
+                }
+                if shouldDetachHardwareDepth, frameBroker.depthAttached {
+                    frameBroker.detachDepth(from: session)
                 }
                 if let previousInput, session.inputs.contains(previousInput) {
                     session.removeInput(previousInput)
@@ -1332,6 +2038,12 @@ actor CameraActor {
         device = target
         deviceInput = result.input.value
         activePhysicalLensID = target.uniqueID
+        if shouldDetachHardwareDepth {
+            hardwareDepthExperimentEnabled = false
+            hardwareDepthAvailability = .lensUnsupported(LiveDepthBlockReason.hardwareFormatIncompatible.message)
+            deviceBeforeHardwareDepth = nil
+            activePhysicalLensIDBeforeHardwareDepth = nil
+        }
         pipeline.updateVideoRotationAngle(videoRotationAngle)
 
         // Post-commit: probe RAW / depth capabilities for the new input + format and toggle
@@ -1555,12 +2267,21 @@ actor CameraActor {
             )
         }
         if controlState.isExposureManual {
-            let duration = CMTime(seconds: controlState.shutterSeconds, preferredTimescale: 1_000_000_000)
-            _ = try? ManualExposureController.configureManualExposure(
+            // Lens switch / hardware restart: re-clamp ISO and shutter to the NEW active format's
+            // supported range so `setExposureModeCustom` never throws on a narrower lens.
+            let limits = Self.exposureLimits(for: device)
+            let clamped = limits.clamp(iso: controlState.iso, shutterSeconds: controlState.shutterSeconds)
+            controlState.iso = clamped.iso
+            controlState.shutterSeconds = clamped.shutterSeconds
+            let duration = CMTime(seconds: clamped.shutterSeconds, preferredTimescale: 1_000_000_000)
+            if let applied = try? ManualExposureController.configureManualExposure(
                 on: device,
                 duration: duration,
-                iso: controlState.iso
-            )
+                iso: clamped.iso
+            ) {
+                controlState.iso = applied.iso
+                controlState.shutterSeconds = applied.seconds
+            }
         } else {
             _ = try? ManualExposureController.configureAutoExposure(
                 on: device,
@@ -1583,7 +2304,8 @@ actor CameraActor {
                 iso: controlState.iso,
                 shutterSeconds: controlState.shutterSeconds,
                 rawAvailable: false,
-                depthAvailable: false
+                depthAvailable: false,
+                exposureLimits: activePhysicalLens()?.capabilities.exposureLimits ?? .fallback
             )
         }
 
@@ -1608,7 +2330,8 @@ actor CameraActor {
             iso: iso,
             shutterSeconds: shutterSeconds,
             rawAvailable: pipeline.hasRawSupport,
-            depthAvailable: pipeline.isDepthEnabled
+            depthAvailable: pipeline.isDepthEnabled,
+            exposureLimits: Self.exposureLimits(for: device)
         )
     }
 }

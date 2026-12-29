@@ -3,7 +3,7 @@ import UIKit
 
 /// Rounded-square Last Capture thumbnail (48 × 48 pt default) with a crisp refractive glass
 /// border. Shows a downsampled thumbnail of the last captured HEIF or the aperture glyph when
-/// there is no capture yet. Opens the Darkroom editor.
+/// there is no capture yet. Opens the Photo Grid Gallery.
 struct CaptureThumbnailButton: View {
     let thumbnailData: Data?
     /// Lightweight identity of the last capture (timestamp) so `.task(id:)` never compares
@@ -77,8 +77,8 @@ struct CaptureThumbnailButton: View {
         }
         .accessibilityLabel(
             summaryText == nil
-                ? "Open Darkroom, no captures yet"
-                : "Last capture, open Darkroom editor"
+                ? "Open Photo Grid Gallery, no captures yet"
+                : "Last capture, open Photo Grid Gallery"
         )
         .accessibilityValue(accessibilityValueText)
     }

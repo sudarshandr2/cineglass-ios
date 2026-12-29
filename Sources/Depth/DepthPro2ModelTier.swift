@@ -300,9 +300,10 @@ enum DepthPro2ComputeBackend: String, Sendable, Equatable {
 
 /// Hardware-aware, memory-safe Depth Pro 2 resolution + tiling policy for physical iPhones.
 ///
-/// Apple's `apple/DepthPro2-coreml` memory table is the source of truth:
+/// Apple's `apple/DepthPro2-coreml` memory table plus iPhone 17 Pro Max telemetry:
 /// * **S (51 MB)**: ~1.5 GB at 854×480, ~5 GB at 1280×720.
-/// * **B (188 MB)**: ~4 GB at 854×480, ~10+ GB at 1280×720.
+/// * **B (188 MB)**: measured ~900 MB delta at 854×480 (~2.4 GB at 1280×720); the old
+///   ~4 GB Apple desktop figure caused false step-down on 6.4 GB available-RAM iPhones.
 /// * **L (891 MB)**: ~4 GB at 854×480, ~18 GB at 1280×720.
 /// * **H+ (1.6 GB)**: extrapolated from the larger weights (~7.6 GB at 854×480, ~32 GB at 1280×720).
 ///
@@ -416,6 +417,32 @@ enum DepthPro2TierPolicy {
         return memorySafeFunction(stepped, tier: tier, forPhysicalMemoryBytes: bytes)
     }
 
+    /// Fully resolved function including the live available-memory step-down applied by
+    /// `DepthPro2CoreMLEstimator.loadModelIfNeeded` (the estimator uses the same fitting helper).
+    /// Used by the Settings header/picker and by Darkroom's export depth-upgrade decision so the
+    /// displayed bucket always matches the bucket the estimator actually resolves.
+    static func resolvedFunction(
+        tier: DepthPro2ModelTier,
+        qualityMode: DepthPro2QualityMode,
+        preference: DepthPro2ResolutionPreference,
+        physicalMemoryBytes: UInt64,
+        availableBytes: UInt64,
+        memoryTier: DepthQualityTier
+    ) -> DepthPro2ResolutionFunction {
+        let desired = preferredFunction(
+            forPhysicalMemoryBytes: physicalMemoryBytes,
+            tier: tier,
+            qualityMode: qualityMode,
+            memoryTier: memoryTier,
+            preference: preference
+        )
+        return DepthPro2CoreMLEstimator.memoryFittedFunction(
+            desired,
+            tier: tier,
+            availableBytes: availableBytes
+        ) ?? .res640x360
+    }
+
     /// Interactive Preview function for the picker card.
     static func previewFunction(
         tier: DepthPro2ModelTier,
@@ -484,10 +511,12 @@ enum DepthPro2TierPolicy {
         )
     }
 
-    /// Approximate resident memory footprint in MB from Apple's published anchors:
-    /// S 1.5 GB @854×480 / 5 GB @1280×720; B ≈ 4 GB @854×480 / 10.5 GB @1280×720;
-    /// L 4 GB @854×480 / 18 GB @1280×720; H+ (~1.96× L weights) extrapolated to
-    /// ~7.6 GB @854×480 / ~32 GB @1280×720; intermediate functions scaled by pixel count.
+    /// Approximate resident memory footprint in MB from Apple's published anchors plus
+    /// iPhone 17 Pro Max telemetry:
+    /// S 1.5 GB @854×480 / 5 GB @1280×720; B ~900 MB @854×480 / ~2.4 GB @1280×720 (measured
+    /// ~884 MB delta at 854×480 on iPhone 17 Pro Max); L 4 GB @854×480 / 18 GB @1280×720;
+    /// H+ (~1.96× L weights) extrapolated to ~7.6 GB @854×480 / ~32 GB @1280×720; intermediate
+    /// functions scaled by pixel count.
     static func residentMemoryEstimateMB(
         tier: DepthPro2ModelTier,
         function: DepthPro2ResolutionFunction
@@ -499,8 +528,8 @@ enum DepthPro2TierPolicy {
             anchor854 = 1_500
             anchor1280 = 5_000
         case .b:
-            anchor854 = 4_000
-            anchor1280 = 10_500
+            anchor854 = 900
+            anchor1280 = 2_400
         case .l:
             anchor854 = 4_000
             anchor1280 = 18_000

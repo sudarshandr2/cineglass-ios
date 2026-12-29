@@ -21,9 +21,9 @@
     "astigmatismRatio": 1.145
   },
   "finishing": {
-    "vignetteCos4Weight": 0.58,
-    "mechanicalVignetteK1": 0.292,
-    "mechanicalVignetteK2": 0.2,
+    "vignetteCos4Weight": 0.0,
+    "mechanicalVignetteK1": 0.154,
+    "mechanicalVignetteK2": 0.118,
     "glassTintRGB": [
       1.0,
       0.998,

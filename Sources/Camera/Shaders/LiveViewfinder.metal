@@ -16,8 +16,11 @@ using namespace metal;
 //
 // Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4).
 // extra.w carries the selected film stock's saturation (legacy fallback),
-// meta.z bit0 = full range / bit1 = 33³ Film V2 3D LUT active, and
-// meta.w carries the live film grain strength as float bits.
+// meta.z bit0 = full range / bit1 = 33³ Film V2 3D LUT active / bit2 = live
+// depth bokeh or heatmap texture (texture 4) active / bit3 = raw depth heatmap
+// (bypasses look/LUT/vignette/glow so the overlay reads as calibrated depth) /
+// bit4 = Film: None bypass (skips legacy mode look + stock saturation for neutral
+// output), and meta.w carries the live film grain strength as float bits.
 // ===========================================================================
 
 struct LivePreviewUniforms {
@@ -180,6 +183,7 @@ inline float4 liveCompositePixel(
     texture2d<float, access::sample> cbcrTex,
     texture2d<float, access::sample> glowTex,
     texture3d<float, access::sample> lutTex,
+    texture2d<float, access::sample> depthBokehTex,
     constant LivePreviewUniforms& u
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -246,10 +250,22 @@ inline float4 liveCompositePixel(
     float2 rotatedUV = clamp(pRotated + float2(0.5f), float2(0.0f), float2(1.0f));
     float2 rawUV = liveRawFromCentered(pRotated, steps);
 
-    // YCbCr -> display-encoded -> scene-linear.
+    // YCbCr -> display-encoded -> scene-linear. When the Live View Depth Experiment Lab is
+    // active, the raw-oriented live bokeh / heatmap texture (already display-encoded) replaces
+    // the sharp YCbCr colour while every framing / look / LUT / peaking stage stays identical.
     float ySample = yTex.sample(s, rawUV).r;
-    float2 cbcrSample = cbcrTex.sample(s, rawUV).rg;
-    float3 displayIn = clamp(liveYCbCrToDisplay(ySample, cbcrSample, fullRange), float3(0.0f), float3(1.0f));
+    bool useDepthBokeh = (u.meta.z & 4u) != 0u;
+    float3 displayIn;
+    if (useDepthBokeh) {
+        displayIn = clamp(depthBokehTex.sample(s, rawUV).rgb, float3(0.0f), float3(1.0f));
+        if ((u.meta.z & 8u) != 0u) {
+            // Depth heatmap overlay: display the calibrated Inferno ramp directly.
+            return float4(displayIn, 1.0f);
+        }
+    } else {
+        float2 cbcrSample = cbcrTex.sample(s, rawUV).rg;
+        displayIn = clamp(liveYCbCrToDisplay(ySample, cbcrSample, fullRange), float3(0.0f), float3(1.0f));
+    }
 
     int mode = int(u.look.x + 0.5f);
     float contrast = max(u.extra.y, 0.5f);
@@ -266,9 +282,13 @@ inline float4 liveCompositePixel(
         linear = liveDecodeSRGB(filmDisplay);
     } else {
         linear = liveDecodeSRGB(displayIn);
+        bool filmBypass = (u.meta.z & 16u) != 0u;
 
         // Legacy synchronous look when no film stock LUT is bound (modes / unit tests).
-        if (mode == 1) {
+        // Film: None (bit 4) bypasses every film-emulsion look stage for clean neutral output.
+        if (filmBypass) {
+            // neutral: keep decoded linear light untouched
+        } else if (mode == 1) {
             linear *= 1.04f;
             float y = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
             float3 logc = log2(max(linear, float3(1e-5f)) / 0.18f) * contrast;
@@ -287,7 +307,7 @@ inline float4 liveCompositePixel(
 
         // Film stock saturation from the selected catalog profile (legacy/unstocked paths).
         float stockSaturation = clamp(u.extra.w, 0.0f, 1.5f);
-        if (abs(stockSaturation - 1.0f) > 1e-4f) {
+        if (!filmBypass && abs(stockSaturation - 1.0f) > 1e-4f) {
             float luma = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
             linear = max(float3(luma) + (linear - float3(luma)) * stockSaturation, float3(0.0f));
         }
@@ -376,9 +396,10 @@ fragment float4 liveViewfinderFragment(
     texture2d<float, access::sample> yTex    [[texture(0)]],
     texture2d<float, access::sample> cbcrTex [[texture(1)]],
     texture2d<float, access::sample> glowTex [[texture(2)]],
-    texture3d<float, access::sample> lutTex  [[texture(3)]]
+    texture3d<float, access::sample> lutTex  [[texture(3)]],
+    texture2d<float, access::sample> depthBokehTex [[texture(4)]]
 ) {
-    return liveCompositePixel(in.uv, yTex, cbcrTex, glowTex, lutTex, u);
+    return liveCompositePixel(in.uv, yTex, cbcrTex, glowTex, lutTex, depthBokehTex, u);
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +411,7 @@ kernel void liveViewfinderTestKernel(
     texture2d<float, access::sample> glowTex [[texture(2)]],
     texture2d<float, access::write>  outTex  [[texture(3)]],
     texture3d<float, access::sample> lutTex  [[texture(4)]],
+    texture2d<float, access::sample> depthBokehTex [[texture(5)]],
     constant LivePreviewUniforms&    u       [[buffer(0)]],
     uint2                            gid     [[thread_position_in_grid]]
 ) {
@@ -397,5 +419,5 @@ kernel void liveViewfinderTestKernel(
         return;
     }
     float2 uv = (float2(gid) + 0.5f) / float2(outTex.get_width(), outTex.get_height());
-    outTex.write(liveCompositePixel(uv, yTex, cbcrTex, glowTex, lutTex, u), gid);
+    outTex.write(liveCompositePixel(uv, yTex, cbcrTex, glowTex, lutTex, depthBokehTex, u), gid);
 }

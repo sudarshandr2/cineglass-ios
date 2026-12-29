@@ -11,6 +11,9 @@ struct CameraTelemetry: Sendable, Equatable {
     var shutterSeconds: Double
     var rawAvailable: Bool
     var depthAvailable: Bool
+    /// Slice 9D: active physical lens hardware exposure range (`activeFormat` min/max ISO and
+    /// exposure duration) used to clamp the floating manual overlay before custom exposure calls.
+    var exposureLimits: ManualExposureLimits = .fallback
 
     static let idle = CameraTelemetry(
         isRunning: false,

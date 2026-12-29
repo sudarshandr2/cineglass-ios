@@ -12,7 +12,7 @@ struct FocusReticleView: View {
     @State private var isSettled = false
 
     private var reticleColor: Color {
-        state.isLocked ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite
+        ThemeTokens.tungstenAmber
     }
 
     var body: some View {

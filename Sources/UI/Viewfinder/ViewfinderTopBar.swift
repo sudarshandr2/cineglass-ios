@@ -5,11 +5,10 @@ import SwiftUI
 /// * **Portrait (sleek 84 pt deck starting 8 pt below the status bar / Dynamic Island):**
 ///   - Row A (46 pt): Settings/Model gear (amber dot when Depth Pro 2 isn't installed), Flash
 ///     toggle, compact Film Stock canister pill, Aspect Ratio pill.
-///   - Row B (30 pt ultra-compact matte-glass micro-pill strip): Mode menu (`NATIVE FILM` /
-///     `PROCESS 0` / `PRORAW MAX` / `APPLE MAX`), dynamic Resolution menu (`12MP` / `24MP` /
-///     `48MP`), and a compact horizontal live-histogram sparkline. Micro-pills never glow amber:
-///     active state is a hairline rim + amber text so focus stays on the optical viewfinder.
-/// * **Landscape:** the single glass row (settings, flash, histogram, film stock, aspect + lens).
+///   - Row B (30 pt ultra-compact matte-glass micro-pill strip): consolidated Mode + Resolution
+///     picker (`FILM · 12MP` / `NORMAL · 12MP`) and a compact horizontal live-histogram sparkline.
+/// * **Landscape:** the single glass row (settings, flash, format picker, histogram, film stock,
+///   aspect + lens).
 struct ViewfinderTopBar: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -30,12 +29,11 @@ struct ViewfinderTopBar: View {
             aspectPill
                 .viewfinderPlacement(layout.aspectPill)
 
-            if layout.orientation == .portrait {
-                modeMenu
-                    .viewfinderPlacement(layout.modeMenuPill)
-                resolutionMenu
-                    .viewfinderPlacement(layout.resolutionMenuPill)
-            }
+            FormatPickerPill(
+                appState: appState,
+                isCompact: layout.orientation == .portrait
+            )
+            .viewfinderPlacement(layout.formatPickerPill)
 
             if layout.histogramPill.width > 0 {
                 LiveHistogramPill(
@@ -174,92 +172,5 @@ struct ViewfinderTopBar: View {
         let lensName = appState.selectedLens?.engravingLabel ?? "No lens"
         let aperture = ParameterScale.formatAperture(appState.controlState.aperture)
         return "\(guide), \(lensName), \(aperture)"
-    }
-
-    // MARK: - Portrait Row B — capture mode menu
-
-    private var modeMenu: some View {
-        Menu {
-            ForEach(CaptureProcessingMode.allCases) { mode in
-                Button {
-                    appState.setCaptureMode(mode)
-                } label: {
-                    Text("\(appState.captureMode == mode ? "✓ " : "")\(mode.displayName) · \(mode.badgeLabel)")
-                }
-            }
-        } label: {
-            capturePillLabel(
-                title: appState.captureMode.shortLabel,
-                systemImage: "camera.filters",
-                highlighted: appState.captureMode != .nativeFilm
-            )
-        }
-        .accessibilityLabel("Capture mode")
-        .accessibilityValue("\(appState.captureMode.displayName). \(appState.captureMode.accessibilityDescription)")
-        .accessibilityHint("Opens the Process Zero, Native Film, ProRAW Max, and Apple Max capture modes.")
-    }
-
-    // MARK: - Portrait Row B — dynamic resolution menu
-
-    private var resolutionMenu: some View {
-        let available = appState.availableResolutionsForCaptureMode
-        return Menu {
-            if available.isEmpty {
-                Text("No resolution available for this mode on this lens")
-            } else {
-                ForEach(available) { resolution in
-                    Button {
-                        appState.setCaptureResolution(resolution)
-                    } label: {
-                        Text("\(appState.effectiveCaptureResolution == resolution ? "✓ " : "")\(resolution.label)")
-                    }
-                }
-            }
-        } label: {
-            capturePillLabel(
-                title: appState.effectiveCaptureResolutionLabel,
-                systemImage: "rectangle.and.text.magnifyingglass",
-                highlighted: appState.effectiveCaptureResolution != .mp12
-            )
-        }
-        .accessibilityLabel("Capture resolution")
-        .accessibilityValue(appState.effectiveCaptureResolutionLabel)
-        .accessibilityHint("Opens the 12, 24, and 48 megapixel choices supported by this mode and lens.")
-    }
-
-    private func capturePillLabel(
-        title: String,
-        systemImage: String,
-        highlighted: Bool
-    ) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: systemImage)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.80))
-                .accessibilityHidden(true)
-            Text(title)
-                .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-                .foregroundStyle(highlighted ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite)
-                .lineLimit(1)
-                .minimumScaleFactor(0.66)
-            Spacer(minLength: 1)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 7, weight: .heavy))
-                .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
-                .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 7)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Slim matte-glass micro-pill: crisp hairline border, never a glowing orange fill.
-        .cineGlassPill(isActive: false, tone: .control, hasShadow: false)
-        .overlay {
-            Capsule()
-                .strokeBorder(
-                    highlighted ? ThemeTokens.tungstenAmber.opacity(0.55) : Color.white.opacity(0.16),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-        }
-        .contentShape(Capsule())
     }
 }

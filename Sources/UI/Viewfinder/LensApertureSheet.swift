@@ -17,7 +17,7 @@ struct LensApertureSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             GlassPanelHeader(
                 title: "Lens & Aperture",
-                subtitle: appState.selectedLens?.displayName ?? "Choose a calibrated lens",
+                subtitle: appState.selectedLens?.displayName ?? "Lens: None · no lens simulation",
                 trailingText: ParameterScale.formatAperture(appState.controlState.aperture),
                 onClose: { appState.dismissPanel() }
             )
@@ -40,11 +40,52 @@ struct LensApertureSheet: View {
 
     private var lensGrid: some View {
         LazyVGrid(columns: columns, spacing: 8) {
+            noneLensChip
             ForEach(appState.focalOrderedLenses) { lens in
                 lensChip(lens)
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private var noneLensChip: some View {
+        let isSelected = appState.selectedLens == nil
+        return Button {
+            appState.selectLensNone()
+        } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(CameraNoneSelection.displayName)
+                        .font(.caption.weight(.bold))
+                    Spacer(minLength: 0)
+                    Text("BYPASS")
+                        .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                        .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.72) : ThemeTokens.tungstenAmber)
+                }
+                Text("No bokeh · vignette · swirl · CA")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+                    .foregroundStyle(isSelected ? ThemeTokens.obsidian.opacity(0.78) : ThemeTokens.opticalWhite.opacity(0.84))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .background(
+                isSelected ? AnyShapeStyle(ThemeTokens.tungstenAmber) : AnyShapeStyle(Color.white.opacity(0.07)),
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous)
+                    .strokeBorder(isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.14), lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.tile, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Lens None")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private func lensChip(_ lens: LensProfile) -> some View {

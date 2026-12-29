@@ -29,6 +29,8 @@ final class AppState {
     let photoSaver: PhotoKitSaver
     /// Non-destructive Darkroom session store (`Application Support/DarkroomSessions`).
     let sessionStore: DarkroomSessionStore
+    /// Live View Depth Experiment Lab coordinator (canonical owner of live depth modes).
+    let liveDepth: LiveDepthCoordinator
 
     // MARK: Camera & control state
 
@@ -59,6 +61,9 @@ final class AppState {
     var selectedFrameGuide: FrameGuideMode = .lensNative
     var showsRuleOfThirds = false
     var focusReticle: FocusReticleState?
+    /// Live View Depth Experiment Lab focus plane (meters): updated by tap-to-focus / manual
+    /// focus and kept after the reticle fades so the live bokeh disc gather stays focused.
+    var liveDepthFocusPlaneMeters: Double = 2.0
     /// Floating `HC 80 · 51mm AUTO` pill; token-based so rapid lens switches stay cancellation-safe.
     var autoZoomToast: AutoZoomToast?
     var selectedFilmStock: FilmStockOption = .default
@@ -73,15 +78,25 @@ final class AppState {
     /// Last resolved interface orientation.
     var interfaceOrientation: CameraInterfaceOrientation = .portrait
     var flashMode: CameraFlashMode = .off
-    /// User preference for RAW capture; tap the `RAW` badge to toggle RAW ↔ HEIF.
-    var isRAWEnabled = true
     /// Capture render pipeline (`Cinema Full` / `Optical Only` / `Film Only`).
+    /// (Slice 9D retired the standalone `RAW` badge toggle — the consolidated top-bar Format
+    /// picker now owns format + resolution.)
     var pipelineMode: PipelineMode = .cinemaFull
+    /// Slice 9D floating `A/M` manual overlay state: `false` = Auto (continuous AE/AWB/AF),
+    /// `true` = Manual (overlay expanded above the shutter deck).
+    var isManualModeEnabled = false
     /// Quick Film Lab look applied to captures (printer lights, halation, grain, fades, exposure offset).
     var filmLab = FilmLabSettings()
 
     // MARK: Stage 9A capture modes & universal physical hardware
 
+    /// Two clean user-facing camera modes (`Film` / `Normal`). Internal `captureMode` below is
+    /// derived from the active mode + Lens/Film selection (format/resolution stay decoupled).
+    var cameraMode: CameraMode = .film
+    /// Last chosen Lens / Film per mode (`"none"` = explicit None). `Normal` defaults to
+    /// `None` + `None` on first launch; `Film` defaults to the active lens + first stock.
+    @ObservationIgnored private var modeLensSelection: [CameraMode: String] = [:]
+    @ObservationIgnored private var modeFilmSelection: [CameraMode: String] = [:]
     /// Four capture & processing modes (Process Zero / Native Film / ProRAW Max / Apple Max).
     var captureMode: CaptureProcessingMode = .nativeFilm
     /// Requested resolution class for the next capture (`12MP` / `24MP` / `48MP`), filtered per
@@ -129,12 +144,15 @@ final class AppState {
     /// Sequence whose quick preview currently populates `lastQuickPreviewJPEGData` (guards
     /// against pairing an in-flight capture with a stale preview from an earlier shot).
     @ObservationIgnored private var lastQuickPreviewSequence: Int?
-    /// Exact capture-time look/framing of the newest shot for the Darkroom launch handoff.
-    @ObservationIgnored private var latestLaunchSnapshot: (sequence: Int, snapshot: DarkroomLaunchSnapshot)?
     /// `true` while the full-screen Darkroom editor is presented (camera session paused).
     @ObservationIgnored private var isDarkroomPresented = false
+    /// `true` while the full-screen Photo Grid Gallery is presented (camera session paused).
+    @ObservationIgnored private var isGalleryPresented = false
     @ObservationIgnored private var shutterGeneration = 0
     @ObservationIgnored private var resolutionSwitchGeneration = 0
+    /// `true` only after the user explicitly picked 24MP / 48MP through `setCaptureResolution`.
+    /// Format / mode switches clear it so the strict 12MP default always wins.
+    @ObservationIgnored private var hasExplicitResolutionSelection = false
     @ObservationIgnored private var captureBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var isAppInBackground = false
 
@@ -176,6 +194,7 @@ final class AppState {
         self.haptics = haptics
         self.photoSaver = photoSaver
         self.sessionStore = sessionStore
+        self.liveDepth = LiveDepthCoordinator.shared
         self.lenses = loadedLenses
         self.lensCatalog = loadedLensCatalog
         self.filmStocks = loadedFilmStocks
@@ -186,6 +205,14 @@ final class AppState {
         self.selectedFilmStockID = defaultStockID
         self.selectedFilmStock = FilmStockOption(rawValue: defaultStockID) ?? .default
         self.selectedLens = initialLens
+        self.modeLensSelection = [
+            .film: initialLens?.id ?? CameraNoneSelection.id,
+            .normal: CameraNoneSelection.id
+        ]
+        self.modeFilmSelection = [
+            .film: defaultStockID,
+            .normal: CameraNoneSelection.id
+        ]
         self.controlState = initialControlState
         self.geometry = initialGeometry
         self.mapping = initialMapping
@@ -288,30 +315,14 @@ final class AppState {
         let previewJPEGData: Data?
         let pendingCaptureSequence: Int?
         let snapshot: DarkroomLaunchSnapshot?
+        /// Slice 9D: Photos asset local identifier linked to the launched session (if already saved).
+        let photosAssetIdentifier: String?
+        /// Gallery → Darkroom import of a non-CineGlass photo tile.
+        var importPhotoData: Data? = nil
+        var importAssetIdentifier: String? = nil
     }
 
-    func makeDarkroomLaunch() -> DarkroomLaunch {
-        let snapshotForLatest = latestLaunchSnapshot?.sequence == latestCaptureSequence
-            ? latestLaunchSnapshot?.snapshot
-            : nil
-        // A capture is in flight (shutter fired, session not persisted yet): ALWAYS wait for that
-        // exact sequence — never fall back to `lastCaptureSessionId` (the previous photo).
-        if latestCaptureSequence > lastCompletedCaptureSequence {
-            let preview = lastQuickPreviewSequence == latestCaptureSequence ? lastQuickPreviewJPEGData : nil
-            return DarkroomLaunch(
-                sessionId: nil,
-                previewJPEGData: preview,
-                pendingCaptureSequence: latestCaptureSequence,
-                snapshot: snapshotForLatest
-            )
-        }
-        return DarkroomLaunch(
-            sessionId: lastCaptureSessionId,
-            previewJPEGData: nil,
-            pendingCaptureSequence: nil,
-            snapshot: snapshotForLatest
-        )
-    }
+
 
     /// Pauses the live capture stack while the full-screen Darkroom is presented: stops the
     /// `AVCaptureSession` (camera indicator off, frame broker streams finished), telemetry and
@@ -319,6 +330,18 @@ final class AppState {
     func suspendCameraForDarkroom() {
         guard !isDarkroomPresented else { return }
         isDarkroomPresented = true
+        suspendCamera(reason: "darkroom")
+    }
+
+    /// Pauses the live camera while the full-screen Photo Grid Gallery is presented.
+    func suspendCameraForGallery() {
+        guard !isGalleryPresented else { return }
+        isGalleryPresented = true
+        suspendCamera(reason: "gallery")
+    }
+
+    private func suspendCamera(reason: String) {
+        guard !isCameraSuspended else { return }
         telemetryTask?.cancel()
         telemetryTask = nil
         histogramTask?.cancel()
@@ -330,16 +353,36 @@ final class AppState {
         cameraStopTask = Task { [weak self] in
             await camera.stop()
             guard let self else { return }
-            AppSessionLogger.shared.log(.camera, "camera:paused reason=darkroom", flushImmediately: true)
+            AppSessionLogger.shared.log(.camera, "camera:paused reason=\(reason)", flushImmediately: true)
+            await self.liveDepth.handleCameraPause(reason: reason)
             self.previewSessionGeneration &+= 1
         }
     }
 
-    /// Resumes the capture session when the Darkroom is dismissed (unless the app is backgrounded).
+    /// Resumes the capture session when the Darkroom is dismissed (unless backgrounded or Gallery
+    /// is still open).
     func resumeCameraFromDarkroom() {
         guard isDarkroomPresented else { return }
         isDarkroomPresented = false
-        guard isCameraSuspended, !isAppInBackground, hasStarted, !isStartInFlight else { return }
+        resumeCameraIfNeeded()
+    }
+
+    /// Resumes the capture session only when both Gallery and Darkroom are dismissed.
+    func resumeCameraFromGallery() {
+        guard isGalleryPresented else { return }
+        isGalleryPresented = false
+        resumeCameraIfNeeded()
+    }
+
+    private func resumeCameraIfNeeded() {
+        guard Self.shouldResumeCamera(
+            isDarkroomPresented: isDarkroomPresented,
+            isGalleryPresented: isGalleryPresented,
+            isCameraSuspended: isCameraSuspended,
+            isAppInBackground: isAppInBackground,
+            hasStarted: hasStarted,
+            isStartInFlight: isStartInFlight
+        ) else { return }
         isCameraSuspended = false
         isStartInFlight = true
         isCameraStarting = true
@@ -348,6 +391,48 @@ final class AppState {
             _ = await pendingStop?.value
             await self?.resumeCameraAfterBackground()
         }
+    }
+
+    /// Pure lifecycle gate shared by the Darkroom-dismiss and foreground-resume paths: the camera
+    /// must never be resumed (nor log `camera:resumed`) while the full-screen Darkroom is presented.
+    nonisolated static func shouldLogCameraResumed(isDarkroomPresented: Bool) -> Bool {
+        !isDarkroomPresented
+    }
+
+    /// Gallery + Darkroom pause gate: camera resumes only when both covers are dismissed.
+    nonisolated static func shouldResumeCamera(
+        isDarkroomPresented: Bool,
+        isGalleryPresented: Bool,
+        isCameraSuspended: Bool,
+        isAppInBackground: Bool,
+        hasStarted: Bool,
+        isStartInFlight: Bool
+    ) -> Bool {
+        !isDarkroomPresented
+            && !isGalleryPresented
+            && isCameraSuspended
+            && !isAppInBackground
+            && hasStarted
+            && !isStartInFlight
+    }
+
+    /// Pure precondition for starting a capture-session resume from background or after the
+    /// Darkroom closes. The Darkroom-presented check is a hard gate (no `camera:resumed` race).
+    nonisolated static func shouldResumeCamera(
+        isDarkroomPresented: Bool,
+        isCameraSuspended: Bool,
+        isAppInBackground: Bool,
+        hasStarted: Bool,
+        isStartInFlight: Bool
+    ) -> Bool {
+        shouldResumeCamera(
+            isDarkroomPresented: isDarkroomPresented,
+            isGalleryPresented: false,
+            isCameraSuspended: isCameraSuspended,
+            isAppInBackground: isAppInBackground,
+            hasStarted: hasStarted,
+            isStartInFlight: isStartInFlight
+        )
     }
 
     /// Waits until the capture job for `sequence` finishes persisting its session (or fails /
@@ -427,11 +512,27 @@ final class AppState {
         isCameraAvailable = false
         do {
             try await camera.prepareAndStart()
+            // A Gallery / Darkroom cover opened while startup was in flight: keep the session
+            // stopped and let the cover dismissal resume it through the normal gate.
+            if isDarkroomPresented || isGalleryPresented {
+                isCameraAvailable = false
+                isCameraStarting = false
+                isCameraSuspended = hasStarted
+                await camera.stop()
+                return
+            }
             isCameraAvailable = true
             isCameraStarting = false
             cameraError = nil
             captureError = nil
             await camera.applyStartupUpgrades()
+            if isDarkroomPresented || isGalleryPresented {
+                isCameraAvailable = false
+                isCameraStarting = false
+                isCameraSuspended = hasStarted
+                await camera.stop()
+                return
+            }
             await refreshCameraHardwareSnapshot()
             if physicalLenses.isEmpty {
                 installReferencePhysicalLenses()
@@ -446,12 +547,27 @@ final class AppState {
             await reapplyCaptureModeResolution()
             await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
+            reapplyManualExposureLimits(reason: "resume")
+            if isDarkroomPresented || isGalleryPresented {
+                isCameraAvailable = false
+                isCameraStarting = false
+                isCameraSuspended = hasStarted
+                await camera.stop()
+                return
+            }
             startTelemetryPolling()
             startLiveHistogram()
             previewSessionGeneration &+= 1
+            liveDepth.attachCamera(
+                camera,
+                formatCompatible: HardwareDepthCompatibility.isFormatCompatible(
+                    mode: captureMode,
+                    resolution: selectedResolution
+                )
+            )
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:started lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) name=\(captureMode.displayName) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
@@ -508,10 +624,15 @@ final class AppState {
     /// Darkroom is presented the capture session stays paused (it resumes on editor dismissal).
     func enterForeground() {
         isAppInBackground = false
-        guard isCameraSuspended else { return }
-        if isDarkroomPresented { return }
+        guard Self.shouldResumeCamera(
+            isDarkroomPresented: isDarkroomPresented,
+            isGalleryPresented: isGalleryPresented,
+            isCameraSuspended: isCameraSuspended,
+            isAppInBackground: isAppInBackground,
+            hasStarted: hasStarted,
+            isStartInFlight: isStartInFlight
+        ) else { return }
         isCameraSuspended = false
-        guard hasStarted, !isStartInFlight else { return }
         isStartInFlight = true
         isCameraStarting = true
         let pendingStop = cameraStopTask
@@ -526,12 +647,24 @@ final class AppState {
             isStartInFlight = false
             isCameraStarting = false
         }
+        // A resume can race with the Darkroom opening (camera:paused reason=darkroom). Bail out
+        // before touching the session or publishing camera:resumed while the editor is presented.
+        let coversDismissed = { [self] in !isDarkroomPresented && !isGalleryPresented }
+        guard coversDismissed() else { return }
         do {
             try await camera.prepareAndStart()
+            if !coversDismissed() {
+                await camera.stop()
+                return
+            }
             isCameraAvailable = true
             isCameraStarting = false
             cameraError = nil
             await camera.applyStartupUpgrades()
+            guard coversDismissed() else {
+                await camera.stop()
+                return
+            }
             await refreshCameraHardwareSnapshot()
             // Re-apply the capture mode / requested resolution after a lifecycle restart so the
             // strict 12MP default (or an explicit 24/48MP selection) survives the restart.
@@ -540,15 +673,27 @@ final class AppState {
             await camera.setVideoRotationAngle(videoRotationAngle)
             await camera.setFlashMode(flashMode)
             await refreshTelemetry()
+            reapplyManualExposureLimits(reason: "resume")
+            guard coversDismissed() else {
+                await camera.stop()
+                return
+            }
             startTelemetryPolling()
             startLiveHistogram()
             previewSessionGeneration &+= 1
+            liveDepth.handleCameraResumed(
+                formatCompatible: HardwareDepthCompatibility.isFormatCompatible(
+                    mode: captureMode,
+                    resolution: selectedResolution
+                )
+            )
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
+                "camera:resumed lens=\(activePhysicalLensSummary) mode=\(captureMode.rawValue) name=\(captureMode.displayName) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) available=[\(availableResolutionsForCaptureMode.map(\.label).joined(separator: ","))]",
                 flushImmediately: true
             )
         } catch {
+            guard coversDismissed() else { return }
             isCameraAvailable = false
             let typed = Self.typedCameraError(error)
             cameraError = typed
@@ -670,7 +815,10 @@ final class AppState {
 
     /// Current live Metal viewfinder configuration (active mode, lens, stock, focal crop, MF peaking, aspect crop).
     var livePreviewConfiguration: LivePreviewConfiguration {
-        LivePreviewConfiguration.make(
+        let liveFocusMeters = controlState.focusDistanceMeters
+            ?? focusReticle?.distanceMeters
+            ?? liveDepthFocusPlaneMeters
+        return LivePreviewConfiguration.make(
             processingMode: captureMode,
             rotationSteps: AspectCropper.rotationSteps(forVideoRotationAngle: videoRotationAngle),
             focusPeaking: controlState.focusMode == .manual,
@@ -680,7 +828,10 @@ final class AppState {
             stock: selectedFilmStockProfile,
             targetFocalLength35mm: controlState.targetFocalLength35mm,
             physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
-            filmLab: filmLab
+            filmLab: filmLab,
+            focusDistanceMeters: liveFocusMeters,
+            aperture: controlState.aperture,
+            filmNone: selectedFilmStockProfile == nil
         )
     }
 
@@ -716,10 +867,14 @@ final class AppState {
         }
     }
 
-    /// Toggles RAW capture (ProRAW / Bayer DNG + companion HEIF) versus HEIF/JPEG only.
-    func toggleRAW() {
-        isRAWEnabled.toggle()
-        haptics.play(.manualTick)
+    /// Slice 9D: consolidated top-bar format derived from the active canonical capture mode.
+    var captureFormat: CaptureFormatOption {
+        CaptureFormatOption.format(for: captureMode)
+    }
+
+    /// VoiceOver value for the consolidated Format + Resolution picker.
+    var captureFormatAccessibilityValue: String {
+        "\(captureFormat.shortLabel) format, \(effectiveCaptureResolutionLabel), \(captureMode.displayName)"
     }
 
     func setPipelineMode(_ mode: PipelineMode) {
@@ -819,6 +974,7 @@ final class AppState {
     private struct CaptureJobContext: Sendable {
         let sequence: Int
         let mode: CaptureProcessingMode
+        let cameraMode: CameraMode
         let pipelineMode: PipelineMode
         let framing: CaptureFraming
         let lens: LensProfile?
@@ -939,6 +1095,7 @@ final class AppState {
         if let activeID = await camera.activePhysicalLens()?.id {
             activePhysicalLensID = activeID
         }
+        reapplyManualExposureLimits(reason: "hardware")
     }
 
     /// Merges a freshly probed hardware catalog into `physicalLenses` as a high-water snapshot:
@@ -991,7 +1148,7 @@ final class AppState {
     /// or 24MP / 48MP when chosen in the resolution control); nothing is auto-upgraded.
     @discardableResult
     func reapplyCaptureModeResolution() async -> CaptureProcessingMode.Resolution? {
-        syncResolutionForCaptureMode()
+        syncResolutionForCaptureMode(reason: "resume")
         resolutionSwitchGeneration += 1
         let requested = selectedResolution
         let resolved = await camera.setCaptureMode(
@@ -1000,51 +1157,194 @@ final class AppState {
         )
         if let resolved {
             selectedResolution = resolved
+            hasExplicitResolutionSelection = resolved.rawValue > CaptureProcessingMode.Resolution.mp12.rawValue
         }
         return resolved
     }
 
-    /// Keeps `selectedResolution` valid for the active mode + physical lens after mode/lens changes.
-    private func syncResolutionForCaptureMode() {
+    /// Keeps `selectedResolution` valid for the active mode + physical lens after mode/lens
+    /// changes. Slice 9D strict 12MP invariant: without an explicit 24MP/48MP user selection the
+    /// resolution is always the format's default (12MP whenever available); when an explicit
+    /// high-resolution request cannot be honoured by the new lens/format it clamps gracefully and
+    /// logs `format:clamped`.
+    private func syncResolutionForCaptureMode(reason: String = "sync") {
+        // Invalidate any in-flight mode/resolution task so a stale reply can never overwrite the
+        // freshly clamped selection (e.g. lens switch while an earlier setCaptureResolution task runs).
+        resolutionSwitchGeneration += 1
         let available = availableResolutionsForCaptureMode
-        if available.contains(selectedResolution) {
-            return
-        }
-        if let fallback = captureMode.fallbackResolution(
-            for: selectedResolution,
-            supported: currentSupportedDimensions,
-            supportsBayerRAW: currentSupportsBayerRAW,
-            supportsAppleProRAW: currentSupportsAppleProRAW
-        ), available.contains(fallback) {
-            selectedResolution = fallback
-            return
-        }
-        if let defaultResolution = captureMode.defaultResolution(
+        let previous = selectedResolution
+        if hasExplicitResolutionSelection {
+            guard !available.contains(selectedResolution) else { return }
+            if let fallback = captureMode.fallbackResolution(
+                for: selectedResolution,
+                supported: currentSupportedDimensions,
+                supportsBayerRAW: currentSupportsBayerRAW,
+                supportsAppleProRAW: currentSupportsAppleProRAW
+            ), available.contains(fallback) {
+                selectedResolution = fallback
+            } else if let defaultResolution = captureMode.defaultResolution(
+                supported: currentSupportedDimensions,
+                supportsBayerRAW: currentSupportsBayerRAW,
+                supportsAppleProRAW: currentSupportsAppleProRAW
+            ) {
+                selectedResolution = defaultResolution
+            }
+            hasExplicitResolutionSelection = selectedResolution.rawValue > CaptureProcessingMode.Resolution.mp12.rawValue
+        } else if let defaultResolution = captureMode.defaultResolution(
             supported: currentSupportedDimensions,
             supportsBayerRAW: currentSupportsBayerRAW,
             supportsAppleProRAW: currentSupportsAppleProRAW
         ) {
             selectedResolution = defaultResolution
         }
+        if selectedResolution != previous {
+            AppSessionLogger.shared.log(
+                .camera,
+                "format:clamped requested=\(previous.label) resolved=\(selectedResolution.label) reason=\(reason) format=\(captureFormat.rawValue) mode=\(captureMode.rawValue) available=[\(available.map(\.label).joined(separator: ","))]",
+                flushImmediately: true
+            )
+        }
     }
 
-    /// Switches between Process Zero, Native Film, ProRAW Max, and Apple Max. The strict 12MP
-    /// default is preserved across mode switches unless the user explicitly picked 24MP / 48MP.
+    /// Switches between the four canonical capture modes (Process Zero / Native Film / ProRAW Max /
+    /// Apple Max). A format / mode switch returns to the strict 12MP default (or the lowest class
+    /// the lens offers) — it can never silently carry or raise a 24MP / 48MP readout — and logs
+    /// `format:clamped` when an explicit high-resolution request is dropped.
     func setCaptureMode(_ mode: CaptureProcessingMode) {
-        guard captureMode != mode else { return }
-        captureMode = mode
-        haptics.play(.manualTick)
-        if mode == .processZero {
-            selectedResolution = .mp12
+        applyCaptureMode(mode, reason: "format-switch")
+    }
+
+    // MARK: - Two clean user-facing modes (Film / Normal)
+
+    /// Internal processing mode derived from the active camera mode + Lens/Film selection.
+    /// `Normal` with both Lens and Film set to `None` uses fast direct Apple HEIF capture; any
+    /// Lens or Film effect routes through the CineGlass RAW pipeline (with per-stage bypass).
+    func processingMode(for mode: CameraMode) -> CaptureProcessingMode {
+        switch mode {
+        case .film:
+            return .nativeFilm
+        case .normal:
+            if selectedLens == nil, selectedFilmStockProfile == nil {
+                return .appleMaxProcessed
+            }
+            return .nativeFilm
         }
-        syncResolutionForCaptureMode()
-        showPhotoSaveNotice("\(mode.displayName) · \(effectiveCaptureResolutionLabel)")
+    }
+
+    /// Switches between `Film` and `Normal`, preserving each mode's last chosen Lens and Film
+    /// (`Normal` starts with `None` + `None`; `Film` starts with active lens + stock).
+    func setCameraMode(_ mode: CameraMode) {
+        guard cameraMode != mode else { return }
+        modeLensSelection[cameraMode] = selectedLens?.id ?? CameraNoneSelection.id
+        modeFilmSelection[cameraMode] = selectedFilmStockID ?? CameraNoneSelection.id
+        cameraMode = mode
+        applyModeSelections(reason: "mode-switch")
+        haptics.play(.manualTick)
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:mode value=\(mode.rawValue) lens=\(selectedLens?.id ?? CameraNoneSelection.id) film=\(selectedFilmStockID ?? CameraNoneSelection.id) processing=\(captureMode.rawValue)",
+            flushImmediately: true
+        )
+    }
+
+    private func applyModeSelections(reason: String) {
+        let lensID = modeLensSelection[cameraMode] ?? CameraNoneSelection.id
+        if CameraNoneSelection.isNone(lensID) {
+            selectedLens = nil
+            controlState.lensID = CameraNoneSelection.id
+            activePanel = nil
+        } else if let lens = lensCatalog.first(where: { $0.id == lensID })
+            ?? lenses.first(where: { $0.id == lensID }) {
+            selectLens(lens)
+        }
+        let filmID = modeFilmSelection[cameraMode] ?? CameraNoneSelection.id
+        if CameraNoneSelection.isNone(filmID) {
+            selectedFilmStockID = nil
+        } else if let profile = filmCatalog.first(where: { $0.id == filmID })
+            ?? filmStocks.first(where: { $0.id == filmID }) {
+            selectedFilmStockID = profile.id
+            if let option = profile.option {
+                selectedFilmStock = option
+            }
+        } else {
+            selectedFilmStockID = nil
+        }
+        syncLiveDepthHardwareContext()
+        let effective = processingMode(for: cameraMode)
+        if captureMode != effective {
+            applyCaptureMode(effective, reason: reason)
+        } else {
+            syncResolutionForCaptureMode(reason: reason)
+        }
+    }
+
+    /// Explicit `Lens: None` — disables simulated bokeh, optical vignette, swirl and CA.
+    func selectLensNone() {
+        guard selectedLens != nil else { return }
+        selectedLens = nil
+        controlState.lensID = CameraNoneSelection.id
+        activePanel = nil
+        haptics.play(.manualTick)
+        syncLiveDepthHardwareContext()
+        let effective = processingMode(for: cameraMode)
+        if captureMode != effective {
+            applyCaptureMode(effective, reason: "lens-none")
+        }
+        AppSessionLogger.shared.log(.camera, "camera:lens selection=none", flushImmediately: true)
+    }
+
+    /// Explicit `Film: None` — disables film stock LUT/emulsion, grain and halation.
+    func selectFilmStockNone() {
+        guard selectedFilmStockProfile != nil || selectedFilmStockID != nil else { return }
+        selectedFilmStockID = nil
+        haptics.play(.manualTick)
+        syncLiveDepthHardwareContext()
+        let effective = processingMode(for: cameraMode)
+        if captureMode != effective {
+            applyCaptureMode(effective, reason: "film-none")
+        }
+        AppSessionLogger.shared.log(.camera, "camera:film selection=none", flushImmediately: true)
+    }
+
+    /// Consolidated top-bar Format picker entry point: selects the canonical capture mode for the
+    /// tapped format with the strict 12MP default invariant.
+    func selectCaptureFormat(_ format: CaptureFormatOption) {
+        applyCaptureMode(format.mode, reason: "format-picker")
+    }
+
+    private func applyCaptureMode(_ mode: CaptureProcessingMode, reason: String) {
+        guard captureMode != mode else { return }
+        let previousResolution = selectedResolution
+        let format = CaptureFormatOption.format(for: mode)
+        // Format/mode switches drop any explicit 24/48MP upgrade back to the strict 12MP default.
+        let transition = CaptureFormatTransition.resolve(
+            format: format,
+            previousResolution: previousResolution,
+            explicitResolution: nil,
+            supported: currentSupportedDimensions,
+            supportsBayerRAW: currentSupportsBayerRAW,
+            supportsAppleProRAW: currentSupportsAppleProRAW
+        )
+        captureMode = mode
+        hasExplicitResolutionSelection = false
+        if let resolved = transition.resolvedResolution {
+            selectedResolution = resolved
+        }
+        syncLiveDepthHardwareContext()
+        haptics.play(.manualTick)
+        if let message = transition.clampedLogMessage(reason: reason) {
+            AppSessionLogger.shared.log(.camera, message, flushImmediately: true)
+        }
+        let noticeModeName = mode == processingMode(for: cameraMode)
+            ? cameraMode.displayName
+            : mode.displayName
+        showPhotoSaveNotice("\(noticeModeName) · \(effectiveCaptureResolutionLabel)")
         let resolution = selectedResolution
         resolutionSwitchGeneration += 1
         let generation = resolutionSwitchGeneration
         AppSessionLogger.shared.log(
             .camera,
-            "camera:mode mode=\(mode.rawValue) requested=\(resolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
+            "camera:format format=\(format.rawValue) mode=\(mode.rawValue) name=\(mode.displayName) requested=\(previousResolution.label) resolved=\(resolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
             flushImmediately: true
         )
         Task {
@@ -1052,12 +1352,13 @@ final class AppState {
             guard generation == resolutionSwitchGeneration else { return }
             if let resolved {
                 selectedResolution = resolved
+                hasExplicitResolutionSelection = resolved.rawValue > CaptureProcessingMode.Resolution.mp12.rawValue
             }
             await refreshCameraHardwareSnapshot()
             guard generation == resolutionSwitchGeneration else { return }
             AppSessionLogger.shared.log(
                 .camera,
-                "camera:mode-resolved resolved=\(resolved?.label ?? "unchanged") effective=\(effectiveCaptureResolutionLabel)"
+                "camera:mode-resolved mode=\(mode.rawValue) name=\(mode.displayName) resolved=\(resolved?.label ?? "unchanged") effective=\(effectiveCaptureResolutionLabel)"
             )
         }
     }
@@ -1070,7 +1371,7 @@ final class AppState {
             AppSessionLogger.shared.log(
                 .camera,
                 level: .warning,
-                "camera:resolution ignored=\(resolution.label) mode=\(captureMode.rawValue) available=[\(available.map(\.label).joined(separator: ","))] effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
+                "camera:resolution ignored=\(resolution.label) mode=\(captureMode.rawValue) name=\(captureMode.displayName) available=[\(available.map(\.label).joined(separator: ","))] effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
                 flushImmediately: true
             )
             return
@@ -1085,11 +1386,13 @@ final class AppState {
             return
         }
         selectedResolution = resolution
+        hasExplicitResolutionSelection = resolution.rawValue > CaptureProcessingMode.Resolution.mp12.rawValue
+        syncLiveDepthHardwareContext()
         haptics.play(.manualTick)
         showPhotoSaveNotice("\(captureMode.displayName) · \(resolution.label)")
         AppSessionLogger.shared.log(
             .camera,
-            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
+            "camera:resolution explicit=\(resolution.label) mode=\(captureMode.rawValue) name=\(captureMode.displayName) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary)",
             flushImmediately: true
         )
         let mode = captureMode
@@ -1118,6 +1421,9 @@ final class AppState {
         } else {
             stop = descriptor.nativeCropStop
         }
+        if activePhysicalLensID != descriptorID {
+            liveDepth.handleLensSwitch()
+        }
         controlState.targetFocalLength35mm = stop.focalLength35mm
         controlState.isFocalLengthManual = false
         activePhysicalLensID = descriptorID
@@ -1126,8 +1432,9 @@ final class AppState {
 
         guard isCameraAvailable else {
             mapping = previewMapping(for: stop.focalLength35mm)
-            syncResolutionForCaptureMode()
+            syncResolutionForCaptureMode(reason: "lens")
             telemetry = simulatedTelemetry()
+            reapplyManualExposureLimits(reason: "lens")
             return
         }
         Task {
@@ -1135,7 +1442,8 @@ final class AppState {
                 telemetry = try await camera.selectPhysicalLens(descriptorID, cropFocalLength35mm: stop.focalLength35mm)
                 cameraError = nil
                 await refreshCameraHardwareSnapshot()
-                syncResolutionForCaptureMode()
+                syncResolutionForCaptureMode(reason: "lens")
+                reapplyManualExposureLimits(reason: "lens")
             } catch {
                 handle(error)
             }
@@ -1172,26 +1480,27 @@ final class AppState {
     }
 
     /// Active Film stock profile bound directly by `FilmStockProfile.id` end-to-end (no silent
-    /// legacy `vision3_500t_2383` fallback for catalog stocks 5–23).
+    /// legacy `vision3_500t_2383` fallback for catalog stocks 5–23). `nil` = explicit Film: None.
     var selectedFilmStockProfile: FilmStockProfile? {
-        if let selectedFilmStockID {
-            return filmCatalog.first(where: { $0.id == selectedFilmStockID })
-                ?? filmStocks.first(where: { $0.id == selectedFilmStockID })
+        guard let selectedFilmStockID, !CameraNoneSelection.isNone(selectedFilmStockID) else {
+            return nil
         }
-        return filmCatalog.first(where: { $0.id == selectedFilmStock.rawValue })
+        return filmCatalog.first(where: { $0.id == selectedFilmStockID })
+            ?? filmStocks.first(where: { $0.id == selectedFilmStockID })
     }
 
-    /// Compact stock pill label for any of the 23 catalog stocks (`Portra 400`, `800T`, …).
+    /// Compact stock pill label for any of the 23 catalog stocks (`Portra 400`, `800T`, …), or
+    /// `None` when the Film picker is set to the explicit None bypass option.
     var selectedFilmStockPillLabel: String {
         if let profile = selectedFilmStockProfile {
             return profile.resolvedShortCode
         }
-        return selectedFilmStock.pillLabel
+        return CameraNoneSelection.displayName
     }
 
     /// Full selected stock name for VoiceOver / Film Lab headers.
     var selectedFilmStockDisplayName: String {
-        selectedFilmStockProfile?.displayName ?? selectedFilmStock.displayName
+        selectedFilmStockProfile?.displayName ?? CameraNoneSelection.displayName
     }
 
     /// Lenses ordered by ascending 35mm-equivalent focal length (widest lens first, all 26).
@@ -1223,6 +1532,9 @@ final class AppState {
         }
         captureError = nil
         haptics.play(.lensDetent)
+        if cameraMode == .normal, captureMode == .appleMaxProcessed {
+            applyCaptureMode(.nativeFilm, reason: "lens-on")
+        }
         showAutoZoomToast(
             focalLength35mm: lens.equivalentFocalLength35mm,
             lensName: lens.dialName
@@ -1230,9 +1542,11 @@ final class AppState {
 
         lensSwitchGeneration += 1
         let generation = lensSwitchGeneration
+        liveDepth.handleLensSwitch()
         guard isCameraAvailable else {
-            syncResolutionForCaptureMode()
+            syncResolutionForCaptureMode(reason: "lens")
             telemetry = simulatedTelemetry()
+            reapplyManualExposureLimits(reason: "lens")
             return
         }
         Task {
@@ -1247,7 +1561,8 @@ final class AppState {
                 telemetry = result
                 cameraError = nil
                 await refreshCameraHardwareSnapshot()
-                syncResolutionForCaptureMode()
+                syncResolutionForCaptureMode(reason: "lens")
+                reapplyManualExposureLimits(reason: "lens")
             } catch {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
@@ -1356,14 +1671,146 @@ final class AppState {
         syncApertureToCamera(value)
     }
 
+    // MARK: - Floating A/M manual overlay (Slice 9D)
+
+    /// Active physical lens hardware exposure limits (live `activeFormat` on device, reference
+    /// descriptor capabilities on Simulator).
+    var manualExposureLimits: ManualExposureLimits {
+        if isCameraAvailable, telemetry.isRunning {
+            return telemetry.exposureLimits
+        }
+        return activePhysicalLens?.capabilities.exposureLimits ?? .fallback
+    }
+
+    /// `true` while any of exposure / white balance / focus is still locked manually.
+    private var hasAnyManualCameraControl: Bool {
+        controlState.isExposureManual
+            || controlState.whiteBalanceMode == .manual
+            || controlState.focusMode == .manual
+    }
+
+    func toggleManualMode() {
+        setManualModeEnabled(!isManualModeEnabled)
+    }
+
+    /// Floating `A` ⇄ `M` transition. `A` unlocks exposure / white balance / focus back to
+    /// continuous AE / AWB / AF on `CameraActor` and hides the overlay; `M` locks the current live
+    /// hardware values (strictly clamped to the active format's ISO / exposure-duration limits) and
+    /// expands the compact overlay above the shutter deck.
+    func setManualModeEnabled(_ enabled: Bool) {
+        guard enabled != isManualModeEnabled else { return }
+        isManualModeEnabled = enabled
+        activePanel = nil
+        isFilmStripPresented = false
+        haptics.play(enabled ? .manualTick : .resetAuto)
+        if enabled {
+            let limits = manualExposureLimits
+            let liveISO = telemetry.iso > 0 ? telemetry.iso : controlState.iso
+            let liveShutter = telemetry.shutterSeconds > 0 ? telemetry.shutterSeconds : controlState.shutterSeconds
+            controlState.setManualExposure(
+                shutterSeconds: limits.clampedShutterSeconds(liveShutter),
+                iso: limits.clampedISO(liveISO)
+            )
+        } else {
+            controlState.resetExposureToAuto()
+            controlState.resetWhiteBalanceToAuto()
+            controlState.focusMode = .auto
+            controlState.focusLensPosition = nil
+            controlState.focusDistanceMeters = nil
+        }
+        guard isCameraAvailable else {
+            telemetry = simulatedTelemetry()
+            logManualMode(enabled: enabled, telemetry: telemetry)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result: CameraTelemetry
+                if enabled {
+                    result = try await camera.enterManualMode()
+                } else {
+                    result = try await camera.releaseManualMode()
+                }
+                telemetry = result
+                cameraError = nil
+                if enabled {
+                    let limits = result.exposureLimits
+                    controlState.iso = limits.clampedISO(controlState.iso)
+                    controlState.shutterSeconds = limits.clampedShutterSeconds(controlState.shutterSeconds)
+                    if controlState.whiteBalanceMode != .manual {
+                        controlState.whiteBalanceMode = .manual
+                    }
+                    if controlState.focusMode != .manual {
+                        controlState.focusMode = .manual
+                    }
+                }
+                logManualMode(enabled: enabled, telemetry: result)
+            } catch {
+                handle(error)
+                logManualMode(enabled: enabled, telemetry: telemetry)
+            }
+        }
+    }
+
+    /// Re-clamps manual ISO / shutter to the active lens's hardware range (physical lens switch,
+    /// hardware refresh or foreground resume while `M` is active).
+    func reapplyManualExposureLimits(reason: String = "lens") {
+        // Only clamp when exposure is actually locked manual — resetting ISO/shutter back to Auto
+        // while WB/focus stay manual must never silently re-lock manual exposure on a lens switch.
+        guard controlState.isExposureManual else { return }
+        let limits = manualExposureLimits
+        let previousISO = controlState.iso
+        let previousShutter = controlState.shutterSeconds
+        let iso = limits.clampedISO(previousISO)
+        let shutter = limits.clampedShutterSeconds(previousShutter)
+        guard iso != previousISO || shutter != previousShutter else { return }
+        controlState.setManualExposure(shutterSeconds: shutter, iso: iso)
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:manual-clamp reason=\(reason) iso=\(Int(previousISO.rounded()))->\(Int(iso.rounded())) shutter=\(String(format: "%.4f", previousShutter))->\(String(format: "%.4f", shutter))",
+            flushImmediately: true
+        )
+        applyManualExposure(shutterSeconds: shutter, iso: iso)
+    }
+
+    /// After an individual parameter reset: if exposure, white balance and focus are all back to
+    /// auto, drop out of Manual mode and record the `camera:manual-mode` line.
+    private func syncManualModeFlagAfterReset() {
+        if isManualModeEnabled, !hasAnyManualCameraControl {
+            isManualModeEnabled = false
+        }
+        logManualMode(enabled: isManualModeEnabled, telemetry: telemetry)
+    }
+
+    private func logManualMode(enabled: Bool, telemetry: CameraTelemetry) {
+        let iso = controlState.isExposureManual ? controlState.iso : telemetry.iso
+        let shutter = controlState.isExposureManual ? controlState.shutterSeconds : telemetry.shutterSeconds
+        let wb = controlState.whiteBalanceMode == .manual
+            ? "\(Int(controlState.whiteBalanceKelvin.rounded()))K"
+            : "auto"
+        let focus = controlState.focusMode == .manual ? "manual" : "auto"
+        AppSessionLogger.shared.log(
+            .camera,
+            "camera:manual-mode enabled=\(enabled) iso=\(Int((iso.isFinite ? iso : 100).rounded())) shutter=\(String(format: "%.4f", shutter.isFinite ? shutter : 1.0 / 125.0)) wb=\(wb) focus=\(focus)",
+            flushImmediately: true
+        )
+    }
+
     func setManualShutterSeconds(_ seconds: Double) {
-        let clamped = controlState.setManualShutterSeconds(seconds)
-        applyManualExposure(shutterSeconds: clamped, iso: controlState.iso)
+        let limits = manualExposureLimits
+        let clamped = controlState.setManualShutterSeconds(limits.clampedShutterSeconds(seconds))
+        let iso = limits.clampedISO(controlState.iso)
+        controlState.iso = iso
+        applyManualExposure(shutterSeconds: clamped, iso: iso)
     }
 
     func setManualISO(_ iso: Float) {
-        let clamped = controlState.setManualISO(iso)
-        applyManualExposure(shutterSeconds: controlState.shutterSeconds, iso: clamped)
+        let limits = manualExposureLimits
+        let clamped = controlState.setManualISO(limits.clampedISO(iso))
+        let shutter = limits.clampedShutterSeconds(controlState.shutterSeconds)
+        controlState.shutterSeconds = shutter
+        applyManualExposure(shutterSeconds: shutter, iso: clamped)
     }
 
     func setManualWhiteBalance(kelvin: Double) {
@@ -1425,6 +1872,9 @@ final class AppState {
         controlState.focusMode = .manual
         controlState.focusLensPosition = clamped
         controlState.focusDistanceMeters = ManualExposureController.approximateFocusDistanceMeters(lensPosition: clamped)
+        if let meters = controlState.focusDistanceMeters {
+            liveDepthFocusPlaneMeters = meters
+        }
         guard isCameraAvailable else {
             telemetry = simulatedTelemetry()
             return
@@ -1443,10 +1893,12 @@ final class AppState {
         controlState.focusMode = .auto
         controlState.focusLensPosition = nil
         controlState.focusDistanceMeters = nil
+        liveDepthFocusPlaneMeters = 2.0
         if activePanel == .manualFocus {
             activePanel = nil
         }
         haptics.play(.resetAuto)
+        syncManualModeFlagAfterReset()
         guard isCameraAvailable else {
             telemetry = simulatedTelemetry()
             return
@@ -1566,9 +2018,11 @@ final class AppState {
         case .shutter, .iso:
             controlState.resetExposureToAuto()
             resetAutoExposureOnCamera()
+            syncManualModeFlagAfterReset()
         case .whiteBalance:
             controlState.resetWhiteBalanceToAuto()
             resetAutoWhiteBalanceOnCamera()
+            syncManualModeFlagAfterReset()
         case .filmStock:
             selectFilmStock(.default)
         }
@@ -1722,6 +2176,7 @@ final class AppState {
     func resetAllToAuto() {
         guard let lens = selectedLens else { return }
         controlState.resetAllToAuto(for: lens)
+        isManualModeEnabled = false
         activePanel = nil
         isFilmStripPresented = false
         mapping = previewMapping(for: lens.equivalentFocalLength35mm)
@@ -1732,20 +2187,20 @@ final class AppState {
         guard isCameraAvailable else {
             syncResolutionForCaptureMode()
             telemetry = simulatedTelemetry()
+            logManualMode(enabled: false, telemetry: telemetry)
             return
         }
         Task {
             do {
                 _ = try await camera.selectLens(lens, autoZoom: true)
-                _ = try? await camera.resetAutoExposure()
-                _ = try? await camera.resetAutoWhiteBalance()
-                _ = try? await camera.resetAutoFocus()
+                _ = try? await camera.releaseManualMode()
                 let snapshot = await camera.telemetrySnapshot()
                 guard generation == lensSwitchGeneration else { return }
                 telemetry = snapshot
                 cameraError = nil
                 await refreshCameraHardwareSnapshot()
                 syncResolutionForCaptureMode()
+                logManualMode(enabled: false, telemetry: snapshot)
             } catch {
                 guard generation == lensSwitchGeneration else { return }
                 handle(error)
@@ -1759,18 +2214,28 @@ final class AppState {
         let didChange = selectedFilmStock != option || selectedFilmStockID != option.rawValue
         selectedFilmStock = option
         selectedFilmStockID = option.rawValue
+        if cameraMode == .normal, captureMode == .appleMaxProcessed {
+            applyCaptureMode(.nativeFilm, reason: "film-on")
+        }
         if didChange {
             haptics.play(.manualTick)
         }
     }
 
-    /// Selects any of the 23 calibrated film stocks by catalog identifier.
+    /// Selects any of the 23 calibrated film stocks by catalog identifier (`"none"` clears it).
     func selectFilmStock(id: String) {
+        if CameraNoneSelection.isNone(id) {
+            selectFilmStockNone()
+            return
+        }
         guard let profile = filmCatalog.first(where: { $0.id == id }) else { return }
         let didChange = selectedFilmStockProfile?.id != profile.id
         selectedFilmStockID = profile.id
         if let option = profile.option {
             selectedFilmStock = option
+        }
+        if cameraMode == .normal, captureMode == .appleMaxProcessed {
+            applyCaptureMode(.nativeFilm, reason: "film-on")
         }
         if didChange {
             haptics.play(.manualTick)
@@ -1862,6 +2327,8 @@ final class AppState {
         controlState.focusMode = .auto
         controlState.focusLensPosition = nil
         controlState.focusDistanceMeters = nil
+        let normalized = ManualExposureController.clampedDevicePoint(devicePoint)
+        liveDepthFocusPlaneMeters = Self.estimatedFocusDistance(normalizedY: Double(normalized.y))
         Task {
             do {
                 telemetry = try await camera.setFocusPoint(devicePoint)
@@ -1873,16 +2340,22 @@ final class AppState {
     }
 
     /// Stage 2 tap-to-focus: moves the hardware focus/exposure point of interest and presents the
-    /// animated reticle at `viewPoint` (full-screen viewfinder coordinates).
+    /// animated reticle at `viewPoint` (viewfinder coordinates).
     func focus(at devicePoint: CGPoint, viewPoint: CGPoint) {
         let normalized = ManualExposureController.clampedDevicePoint(devicePoint)
         controlState.focusMode = .auto
         controlState.focusLensPosition = nil
         controlState.focusDistanceMeters = nil
+        let estimated = Self.estimatedFocusDistance(normalizedY: Double(normalized.y))
+        liveDepthFocusPlaneMeters = estimated
         if activePanel == .manualFocus {
             activePanel = nil
         }
-        presentFocusReticle(normalizedDevicePoint: normalized, viewPoint: viewPoint)
+        presentFocusReticle(
+            normalizedDevicePoint: normalized,
+            viewPoint: viewPoint,
+            distanceMeters: estimated
+        )
         guard isCameraAvailable else { return }
         Task {
             do {
@@ -1890,6 +2363,69 @@ final class AppState {
                 cameraError = nil
             } catch {
                 handle(error)
+            }
+        }
+    }
+
+    /// Live View tap-to-focus: consumes the exact view → AVFoundation device point + live depth UV
+    /// mapping, samples the active live depth plane at that UV (when Live Depth is on), shifts live
+    /// bokeh immediately, runs hardware `.autoFocus` / `.autoExpose`, and logs `camera:tap-focus`.
+    func focus(at mapping: LiveTapFocusMapping, viewPoint: CGPoint, sampledLiveDepthMeters: Float?) {
+        let normalized = ManualExposureController.clampedDevicePoint(mapping.deviceNormalized)
+        controlState.focusMode = .auto
+        controlState.focusLensPosition = nil
+        controlState.focusDistanceMeters = nil
+        let liveDepthActive = liveDepth.mode != .off
+        let liveDepthMeters: Double?
+        if liveDepthActive {
+            let sampled = sampledLiveDepthMeters.map(Double.init)
+                ?? liveDepth.sampleDepthMeters(atNormalizedSensorPoint: mapping.depthNormalizedPoint).map(Double.init)
+            liveDepthFocusPlaneMeters = sampled ?? Self.estimatedFocusDistance(normalizedY: Double(normalized.y))
+            liveDepthMeters = sampled
+        } else {
+            liveDepthFocusPlaneMeters = Self.estimatedFocusDistance(normalizedY: Double(normalized.y))
+            liveDepthMeters = nil
+        }
+        if activePanel == .manualFocus {
+            activePanel = nil
+        }
+        presentFocusReticle(
+            normalizedDevicePoint: normalized,
+            viewPoint: viewPoint,
+            distanceMeters: liveDepthActive
+                ? (liveDepthMeters ?? liveDepthFocusPlaneMeters)
+                : nil
+        )
+        let viewText = String(format: "%.3f,%.3f", mapping.viewNormalized.x, mapping.viewNormalized.y)
+        let deviceText = String(format: "%.3f,%.3f", normalized.x, normalized.y)
+        let depthText = liveDepthMeters.map { String(format: "%.2f", $0) } ?? "none"
+        guard isCameraAvailable else {
+            AppSessionLogger.shared.log(
+                .camera,
+                "camera:tap-focus view=(\(viewText)) device=(\(deviceText)) afSupported=false liveDepthM=\(depthText)",
+                flushImmediately: true
+            )
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let outcome = try await camera.focusAndExpose(at: normalized)
+                telemetry = outcome.telemetry
+                cameraError = nil
+                AppSessionLogger.shared.log(
+                    .camera,
+                    "camera:tap-focus view=(\(viewText)) device=(\(deviceText)) afSupported=\(outcome.afSupported) liveDepthM=\(depthText)",
+                    flushImmediately: true
+                )
+            } catch {
+                handle(error)
+                AppSessionLogger.shared.log(
+                    .camera,
+                    level: .error,
+                    "camera:tap-focus view=(\(viewText)) device=(\(deviceText)) afSupported=false liveDepthM=\(depthText) error=\(error.localizedDescription)",
+                    flushImmediately: true
+                )
             }
         }
     }
@@ -1926,6 +2462,7 @@ final class AppState {
         let shutterGen = shutterGeneration
         let tapTime = ContinuousClock.now
         let mode = captureMode
+        let activeCameraMode = cameraMode
         let resolution = effectiveCaptureResolution
         // A newer shutter press supersedes the previous capture's quick preview until its own
         // upright pre-framed preview has been decoded below.
@@ -1945,26 +2482,10 @@ final class AppState {
         let pipelineModeSnapshot = pipelineMode
         latestCaptureSequence += 1
         let captureSequence = latestCaptureSequence
-        latestLaunchSnapshot = (
-            sequence: captureSequence,
-            snapshot: DarkroomLaunchSnapshot(
-                lensId: lensSnapshot?.id ?? controlState.lensID,
-                aperture: apertureSnapshot,
-                filmStockId: stockSnapshot?.id ?? legacyStockSnapshot.rawValue,
-                pipelineMode: pipelineModeSnapshot,
-                aspectRatio: framing.aspectRatio,
-                filmLab: FilmLabSettings(overridesSnapshot),
-                exportOrientation: framing.orientation,
-                targetFocalLengthMm: framing.targetFocalLengthMm,
-                physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
-                cropZoomFactor: framing.cropZoomFactor,
-                lensNativeGuide: framing.lensNativeGuide
-            )
-        )
         ActionBreadcrumb.write("capture:prepare")
         AppSessionLogger.shared.log(
             .capture,
-            "capture:begin mode=\(mode.rawValue) resolution=\(resolution.label) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineModeSnapshot.pipelineTag)",
+            "capture:begin mode=\(mode.rawValue) name=\(mode.displayName) resolution=\(resolution.label) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineModeSnapshot.pipelineTag)",
             flushImmediately: true
         )
         Task { [weak self] in
@@ -2025,6 +2546,7 @@ final class AppState {
                 let context = CaptureJobContext(
                     sequence: captureSequence,
                     mode: mode,
+                    cameraMode: activeCameraMode,
                     pipelineMode: pipelineModeSnapshot,
                     framing: framing,
                     lens: lensSnapshot,
@@ -2195,7 +2717,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
                 rawIsPrimary: payload.heifData == nil,
-                missingDataNotice: "Process Zero capture contained no image data."
+                missingDataNotice: "Process Zero capture contained no image data.",
+                payload: payload,
+                context: context
             )
             return
         }
@@ -2222,7 +2746,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
                 rawIsPrimary: payload.heifData == nil,
-                missingDataNotice: "Process Zero capture contained no image data."
+                missingDataNotice: "Process Zero capture contained no image data.",
+                payload: payload,
+                context: context
             )
             return
         }
@@ -2238,7 +2764,9 @@ final class AppState {
             encodedData: render.encodedData ?? payload.heifData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: render.encodedData == nil && payload.heifData == nil,
-            missingDataNotice: "Process Zero rendered, but export encoding failed."
+            missingDataNotice: "Process Zero rendered, but export encoding failed.",
+            payload: payload,
+            context: context
         )
     }
 
@@ -2265,7 +2793,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
                 rawIsPrimary: hasRAW,
-                missingDataNotice: "ProRAW capture contained no image data."
+                missingDataNotice: "ProRAW capture contained no image data.",
+                payload: payload,
+                context: context
             )
         case .appleMaxProcessed:
             publishCaptureCompletion(
@@ -2280,7 +2810,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: nil,
                 rawIsPrimary: false,
-                missingDataNotice: "Apple capture returned no processed image data."
+                missingDataNotice: "Apple capture returned no processed image data.",
+                payload: payload,
+                context: context
             )
         case .processZero, .nativeFilm:
             break
@@ -2288,12 +2820,17 @@ final class AppState {
     }
 
     /// Saves encoded render bytes (and optional untouched RAW DNG) through PhotoKit and maps
-    /// `PhotoKitSaveError` onto the published notice.
+    /// `PhotoKitSaveError` onto the published notice. When the vault session for this capture is
+    /// known, attaches a compact `CineGlassAdjustmentPayload` as `PHAdjustmentData` via
+    /// `PHContentEditingOutput` so Apple Photos keeps the original ("Revert to Original") and the
+    /// asset is re-editable by CineGlass later.
     private func saveCaptureToPhotos(
         encodedData: Data?,
         rawDNGData: Data?,
         rawIsPrimary: Bool,
-        missingDataNotice: String
+        missingDataNotice: String,
+        payload: CapturedFramePayload? = nil,
+        context: CaptureJobContext? = nil
     ) async {
         let hasEncoded = encodedData?.isEmpty == false
         let hasRaw = rawDNGData?.isEmpty == false
@@ -2301,12 +2838,36 @@ final class AppState {
             showPhotoSaveNotice(missingDataNotice)
             return
         }
+        var adjustment: CineGlassAdjustmentPayload?
+        if let context, let payload, let sessionID = completedCaptureSessions[context.sequence] {
+            adjustment = await makeCaptureAdjustmentPayload(sessionID: sessionID, payload: payload, context: context)
+        }
+        let originalBase = payload?.heifData ?? payload?.rawDNGData
         do {
-            try await photoSaver.save(
-                encodedData: hasEncoded ? encodedData : nil,
-                rawDNGData: hasRaw ? rawDNGData : nil,
-                rawIsPrimary: rawIsPrimary && hasRaw
-            )
+            let savedAssetID: String?
+            if let adjustment, hasEncoded {
+                savedAssetID = try await photoSaver.saveWithAdjustment(
+                    encodedData: encodedData,
+                    originalBaseData: originalBase,
+                    rawDNGData: hasRaw ? rawDNGData : nil,
+                    rawIsPrimary: rawIsPrimary && hasRaw,
+                    adjustment: adjustment
+                )
+            } else {
+                savedAssetID = try await photoSaver.save(
+                    encodedData: hasEncoded ? encodedData : nil,
+                    rawDNGData: hasRaw ? rawDNGData : nil,
+                    rawIsPrimary: rawIsPrimary && hasRaw
+                )
+            }
+            // Persist the real Photos asset id (never "unknown") so the Darkroom edits this exact
+            // asset in place instead of creating a duplicate tile.
+            if let savedAssetID {
+                await recordPhotosAssetLink(
+                    assetIdentifier: savedAssetID,
+                    sequence: context?.sequence
+                )
+            }
         } catch let error as PhotoKitSaveError {
             switch error {
             case .permissionDenied:
@@ -2331,6 +2892,59 @@ final class AppState {
                 flushImmediately: true
             )
         }
+    }
+
+    /// Records the Photos asset identifier returned by PhotoKit for a capture: keeps the in-memory
+    /// sequence lookup (for an immediate Darkroom launch) and persists it on the vault session
+    /// record so a later thumbnail/Darkroom export re-edits the same Photos asset in place.
+    private func recordPhotosAssetLink(assetIdentifier: String, sequence: Int?) async {
+        let trimmed = assetIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "unknown" else { return }
+        // A sequence-tagged save may only write the session created for THAT sequence; never fall
+        // back to `lastCaptureSessionId` (a persistence failure would overwrite the previous
+        // session's linked Photos asset with this new capture's id).
+        let sessionID: UUID?
+        if let sequence {
+            sessionID = completedCaptureSessions[sequence]
+        } else {
+            sessionID = lastCaptureSessionId
+        }
+        if let sessionID {
+            _ = try? await sessionStore.setPhotosAssetIdentifier(id: sessionID, assetIdentifier: trimmed)
+        }
+    }
+
+    /// Builds the compact `PHAdjustmentData` vault payload for a captured job (references the
+    /// vault RAW/depth sidecars by `sessionID`, never embeds binaries).
+    private func makeCaptureAdjustmentPayload(
+        sessionID: UUID,
+        payload: CapturedFramePayload,
+        context: CaptureJobContext
+    ) async -> CineGlassAdjustmentPayload {
+        let framing = context.framing
+        let geometry = framingGeometry(payload: payload, framing: framing)
+        let stock = context.stock
+        let sidecars = await sessionStore.sidecarAvailability(for: sessionID)
+        return CineGlassAdjustmentPayload(
+            sessionID: sessionID.uuidString,
+            captureMode: context.mode,
+            lensID: context.lens?.id ?? CameraNoneSelection.id,
+            aperture: context.aperture,
+            filmStockID: stock?.id ?? CameraNoneSelection.id,
+            printEmulation: stock?.printStock.name,
+            pipelineMode: context.pipelineMode,
+            filmLab: FilmLabSettings(context.filmOverrides),
+            framing: geometry,
+            focusPoint: nil,
+            focusDistanceMeters: context.manualFocusDistanceMeters,
+            aspectRatio: framing.aspectRatio,
+            captureOrientation: framing.orientation,
+            targetFocalLengthMm: framing.targetFocalLengthMm,
+            physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
+            cropZoomFactor: framing.cropZoomFactor,
+            sidecars: sidecars,
+            capturedAt: payload.metadata.timestamp
+        )
     }
 
     /// Quick Film Lab look + viewfinder overrides composed into one `LabTimingOverrides`:
@@ -2359,10 +2973,15 @@ final class AppState {
         progress jobProgress: @escaping CaptureJobQueue.ProgressHandler
     ) async {
         let framing = context.framing
+        // Lens: None / Film: None bypass — the request carries explicit `applyOptical` /
+        // `applyFilm` flags and placeholder profiles so the coordinator can route a clean
+        // neutral export without running Optical23 depth/bokeh or Film V2 emulsion stages.
+        let applyOptical = context.lens != nil
+        let applyFilm = context.stock != nil
         guard
-            let stock = context.stock,
-            let lens = context.lens,
-            let coordinator = MasterRenderCoordinator.shared
+            let coordinator = MasterRenderCoordinator.shared,
+            let lens = context.lens ?? lensCatalog.first ?? lenses.first,
+            let stock = context.stock ?? filmCatalog.first ?? filmStocks.first
         else {
             AppSessionLogger.shared.log(
                 .capture,
@@ -2400,7 +3019,9 @@ final class AppState {
             lensNativeGuide: framing.lensNativeGuide,
             captureOrientation: framing.orientation,
             focusPointNormalized: nil,
-            fullFrameFocalLength35mm: framing.physicalBaseFocalMm
+            fullFrameFocalLength35mm: framing.physicalBaseFocalMm,
+            applyOptical: applyOptical,
+            applyFilm: applyFilm
         )
         let result: MasterRenderResult
         do {
@@ -2431,7 +3052,7 @@ final class AppState {
         depthRuntime = await estimator.runtimeSnapshot()
         publishCaptureCompletion(
             context: context,
-            summary: CaptureSummary(payload: payload, filmStock: stock, master: result),
+            summary: CaptureSummary(payload: payload, filmStock: context.stock, master: result),
             thumbnailData: result.encodedData ?? context.quickPreviewJPEGData
         )
         tracker.mark("save")
@@ -2449,7 +3070,9 @@ final class AppState {
             encodedData: result.encodedData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: false,
-            missingDataNotice: "Optical + film render finished, but export encoding failed."
+            missingDataNotice: "Optical + film render finished, but export encoding failed.",
+            payload: payload,
+            context: context
         )
     }
 
@@ -2557,8 +3180,8 @@ final class AppState {
             lastCompletedCaptureSequence = max(lastCompletedCaptureSequence, context.sequence)
         }
         let framing = context.framing
-        let lensID = context.lens?.id ?? payload.metadata.lensID
-        let stockID = context.stock?.id ?? context.legacyStock.rawValue
+        let lensID = context.lens?.id ?? CameraNoneSelection.id
+        let stockID = context.stock?.id ?? CameraNoneSelection.id
         let overrides = context.filmOverrides
         let previewData = renderedPreviewJPEGData ?? context.quickPreviewJPEGData
         let focusMeters = context.manualFocusDistanceMeters
@@ -2587,7 +3210,9 @@ final class AppState {
                 physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
                 cropZoomFactor: framing.cropZoomFactor,
                 aspectRatio: framing.aspectRatio,
-                captureOrientation: framing.orientation
+                captureOrientation: framing.orientation,
+                captureMode: context.mode,
+                cameraMode: context.cameraMode
             )
             recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
         } catch {
@@ -2608,7 +3233,9 @@ final class AppState {
                     physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
                     cropZoomFactor: framing.cropZoomFactor,
                     aspectRatio: framing.aspectRatio,
-                    captureOrientation: framing.orientation
+                    captureOrientation: framing.orientation,
+                    captureMode: context.mode,
+                    cameraMode: context.cameraMode
                 )
                 recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
             } catch {
@@ -2651,7 +3278,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
                 rawIsPrimary: false,
-                missingDataNotice: "Film V2 engine unavailable and the capture contained no image data."
+                missingDataNotice: "Film V2 engine unavailable and the capture contained no image data.",
+                payload: payload,
+                context: context
             )
             return
         }
@@ -2700,7 +3329,9 @@ final class AppState {
                         encodedData: film.encodedData,
                         rawDNGData: payload.rawDNGData,
                         rawIsPrimary: false,
-                        missingDataNotice: "Film V2 rendered, but export encoding failed."
+                        missingDataNotice: "Film V2 rendered, but export encoding failed.",
+                        payload: payload,
+                        context: context
                     )
                     return
                 }
@@ -2750,7 +3381,9 @@ final class AppState {
                 encodedData: payload.heifData,
                 rawDNGData: payload.rawDNGData,
                 rawIsPrimary: false,
-                missingDataNotice: "Film V2 render failed and the capture contained no image data."
+                missingDataNotice: "Film V2 render failed and the capture contained no image data.",
+                payload: payload,
+                context: context
             )
             return
         }
@@ -2768,7 +3401,9 @@ final class AppState {
             encodedData: render.encodedData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: false,
-            missingDataNotice: "Film V2 rendered, but export encoding failed."
+            missingDataNotice: "Film V2 rendered, but export encoding failed.",
+            payload: payload,
+            context: context
         )
     }
 
@@ -2802,6 +3437,21 @@ final class AppState {
             return
         }
         telemetry = await camera.telemetrySnapshot()
+        // Live View Depth Experiment Lab Approach 3: keep the hardware-format gate synced
+        // (processed HEIF 12MP only; other formats show the sharp-preview HUD banner).
+        syncLiveDepthHardwareContext()
+    }
+
+    /// Synchronously pushes the active capture format compatibility to the live-depth
+    /// coordinator (called on format/resolution changes and telemetry polls).
+    func syncLiveDepthHardwareContext() {
+        liveDepth.updateHardwareContext(
+            deviceAvailable: CameraActor.hardwareDepthDeviceAvailable(),
+            formatCompatible: HardwareDepthCompatibility.isFormatCompatible(
+                mode: captureMode,
+                resolution: selectedResolution
+            )
+        )
     }
 
     // MARK: - Private helpers
@@ -2814,7 +3464,11 @@ final class AppState {
         return 0.45 + remaining * remaining * 12.0
     }
 
-    private func presentFocusReticle(normalizedDevicePoint: CGPoint, viewPoint: CGPoint) {
+    private func presentFocusReticle(
+        normalizedDevicePoint: CGPoint,
+        viewPoint: CGPoint,
+        distanceMeters: Double?
+    ) {
         focusToken += 1
         let token = focusToken
         let liveEV = controlState.isExposureManual
@@ -2827,7 +3481,7 @@ final class AppState {
         focusReticle = FocusReticleState(
             token: token,
             location: viewPoint,
-            distanceMeters: Self.estimatedFocusDistance(normalizedY: Double(normalizedDevicePoint.y)),
+            distanceMeters: distanceMeters,
             ev100: liveEV,
             isLocked: false
         )
@@ -2964,7 +3618,8 @@ final class AppState {
             iso: controlState.iso,
             shutterSeconds: controlState.shutterSeconds,
             rawAvailable: false,
-            depthAvailable: false
+            depthAvailable: false,
+            exposureLimits: activePhysicalLens?.capabilities.exposureLimits ?? .fallback
         )
     }
 

@@ -15,8 +15,8 @@ struct CinemaGlassPill: View {
     }
 
     var body: some View {
-        let title = lens?.dialName ?? "Glass"
-        let aperture = ParameterScale.formatAperture(appState.controlState.aperture)
+        let title = lens?.dialName ?? CameraNoneSelection.displayName
+        let aperture = lens == nil ? "Bypass" : ParameterScale.formatAperture(appState.controlState.aperture)
         Button {
             appState.togglePanel(.lensAperture)
         } label: {

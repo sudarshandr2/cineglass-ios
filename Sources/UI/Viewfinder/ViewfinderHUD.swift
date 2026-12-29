@@ -18,7 +18,7 @@ struct ViewfinderHUD: View {
     let appState: AppState
     let isDepthModelReady: Bool
     let onOpenSettings: () -> Void
-    let onOpenDarkroom: () -> Void
+    let onOpenGallery: () -> Void
     let onOpenFilmStudio: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -36,7 +36,7 @@ struct ViewfinderHUD: View {
                 PortraitBottomDeck(
                     layout: layout,
                     appState: appState,
-                    onOpenDarkroom: onOpenDarkroom,
+                    onOpenGallery: onOpenGallery,
                     onOpenFilmStudio: onOpenFilmStudio
                 )
             } else {
@@ -48,15 +48,53 @@ struct ViewfinderHUD: View {
                 LandscapeBottomBar(
                     layout: layout,
                     appState: appState,
-                    onOpenDarkroom: onOpenDarkroom
+                    onOpenGallery: onOpenGallery
                 )
             }
 
+            manualOverlay
             filmStripOverlay
             toastStack
             panelHost
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
+    }
+
+    // MARK: - Floating A/M manual exposure & focus overlay (Slice 9D)
+
+    @ViewBuilder
+    private var manualOverlay: some View {
+        let rect = layout.manualOverlayRect
+        ZStack(alignment: .topLeading) {
+            if appState.isManualModeEnabled,
+               appState.activePanel == nil,
+               !appState.isFilmStripPresented,
+               rect.height > 80 {
+                ManualExposureOverlay(appState: appState)
+                    .frame(width: rect.width, height: rect.height)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: 10))
+                    )
+            }
+        }
+        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+        .offset(x: rect.minX, y: rect.minY)
+        // Never intercept taps on the live preview when the overlay is hidden.
+        .allowsHitTesting(appState.isManualModeEnabled && appState.activePanel == nil && !appState.isFilmStripPresented)
+        .animation(
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
+            value: appState.isManualModeEnabled
+        )
+        .animation(
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
+            value: appState.activePanel
+        )
+        .animation(
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
+            value: appState.isFilmStripPresented
+        )
     }
 
     // MARK: - Compact horizontal film canister swipe strip
@@ -77,6 +115,7 @@ struct ViewfinderHUD: View {
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .offset(x: rect.minX, y: rect.minY)
+        .allowsHitTesting(appState.isFilmStripPresented)
         .animation(
             reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
             value: appState.isFilmStripPresented
@@ -91,6 +130,14 @@ struct ViewfinderHUD: View {
         let retryAction: (() -> Void)? = canRetry ? { appState.retryCamera() } : nil
         let origin = layout.toastRect
         return VStack(spacing: ThemeTokens.Spacing.sm) {
+            if let depthNotice = appState.liveDepth.hardwareNotice {
+                StatusNoticeToastView(message: depthNotice)
+                    .transition(toastTransition)
+            }
+            if appState.liveDepth.showsTelemetryPill, appState.liveDepth.mode != .off {
+                LiveDepthTelemetryPill(text: appState.liveDepth.telemetry.pillText)
+                    .transition(.opacity)
+            }
             if let notice {
                 StatusNoticeToastView(message: notice, onRetry: retryAction)
                     .transition(toastTransition)
@@ -112,6 +159,10 @@ struct ViewfinderHUD: View {
         .animation(
             reduceMotion ? Animation.easeOut(duration: 0.2) : Animation.spring(duration: 0.32, bounce: 0.06),
             value: appState.statusNoticeMessage
+        )
+        .animation(
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.easeOut(duration: 0.20),
+            value: appState.liveDepth.hardwareNotice
         )
         // Only interactive when the Retry Camera button is actually present; plain notices stay
         // tap-through so they never block the viewfinder underneath.
@@ -141,6 +192,7 @@ struct ViewfinderHUD: View {
         }
         .frame(width: region.width, height: region.height, alignment: .bottomLeading)
         .offset(x: region.minX, y: region.minY)
+        .allowsHitTesting(appState.activePanel != nil)
         .animation(
             reduceMotion ? Animation.easeOut(duration: 0.18) : Animation.spring(duration: 0.30, bounce: 0.12),
             value: appState.activePanel

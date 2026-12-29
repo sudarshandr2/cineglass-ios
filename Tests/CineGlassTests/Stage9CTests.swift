@@ -415,10 +415,14 @@ struct Stage9CTests {
 
     @Test("RAW decode resolves scene-linear vs display-referred fallback and linearizes exactly once (no double gamma)")
     func rawDecodeTransferAndBlackLevelParity() {
-        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0, localToneMapSupported: true) == .sceneLinear)
-        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0.02, localToneMapSupported: false) == .sceneLinear)
-        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 1, localToneMapAmount: 0, localToneMapSupported: true) == .displayReferredInverseSRGB)
-        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, localToneMapAmount: 0.5, localToneMapSupported: true) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, boostShadowAmount: 0, localToneMapAmount: 0, localToneMapSupported: true) == .sceneLinear)
+        // Strict confirmation: an unreadable local tone-map value or a nonzero amount is
+        // display-referred (never assumed zero from an absent property).
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, boostShadowAmount: 0, localToneMapAmount: 0, localToneMapSupported: false) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, boostShadowAmount: 0, localToneMapAmount: 0.02, localToneMapSupported: false) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, boostShadowAmount: 0.02, localToneMapAmount: 0, localToneMapSupported: true) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 1, boostShadowAmount: 0, localToneMapAmount: 0, localToneMapSupported: true) == .displayReferredInverseSRGB)
+        #expect(RawDemosaic.resolveDecodeTransfer(boostAmount: 0, boostShadowAmount: 0, localToneMapAmount: 0.5, localToneMapSupported: true) == .displayReferredInverseSRGB)
 
         // Headroom decode scale: -3 EV decode restored with an exact x8 linear gain.
         #expect(abs(RawDemosaic.linearScale(forAppliedExposureStops: -3) - 8.0) < 1e-6)
