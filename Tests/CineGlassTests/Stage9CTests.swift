@@ -372,8 +372,20 @@ struct Stage9CTests {
         try await Task.sleep(for: .milliseconds(50))
         // Progress snapshots were published while the queue ran.
         let snapshots = await recorder.snapshots
-        #expect(snapshots.contains(where: { $0.activeJobCount == 1 && $0.currentProgress > 0.3 && $0.currentProgress <= 0.6 }))
-        #expect(snapshots.contains(where: { $0.pendingCount == 0 && $0.activeJobCount == 0 }))
+        var sawActiveProgress = false
+        var sawDrained = false
+        for snapshot in snapshots {
+            if snapshot.activeJobCount == 1,
+               snapshot.currentProgress > 0.3,
+               snapshot.currentProgress <= 0.6 {
+                sawActiveProgress = true
+            }
+            if snapshot.pendingCount == 0, snapshot.activeJobCount == 0 {
+                sawDrained = true
+            }
+        }
+        #expect(sawActiveProgress, "no mid-render progress snapshot was published")
+        #expect(sawDrained, "no drained queue snapshot was published")
     }
 
     // MARK: - 4. Permission gate pure resolvers

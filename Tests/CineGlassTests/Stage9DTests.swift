@@ -1616,8 +1616,9 @@ struct Stage9DTests {
             #expect(fit.activeY + fit.activeHeight <= modelH)
             let activeAspect = Double(fit.activeWidth) / Double(fit.activeHeight)
             #expect(abs(activeAspect - sourceAspect) / sourceAspect < 0.005, "aspect stretch guard")
-            #expect(abs(Double(fit.activeWidth) * sourceHeight - Double(fit.activeHeight) * sourceWidth)
-                < Double(sourceWidth) * 0.6)
+            let scaledWidth = Double(fit.activeWidth) * Double(sourceHeight)
+            let scaledHeight = Double(fit.activeHeight) * Double(sourceWidth)
+            #expect(abs(scaledWidth - scaledHeight) < Double(sourceWidth) * 0.6, "aspect stretch guard")
 
             // Unpadding only resamples the active rectangle; padded canvas garbage never leaks in.
             var canvas = [Double](repeating: 99.0, count: modelW * modelH)
@@ -2319,18 +2320,22 @@ struct Stage9DTests {
         #expect(session.isLoaded)
         let loadedGeneration = session.stateGeneration
         // Lens switch → persistent w4 MLState is replaced.
-        #expect(session.resetTemporalState(reason: "lens-switch"))
+        let didResetForLens = session.resetTemporalState(reason: "lens-switch")
+        #expect(didResetForLens)
         #expect(session.stateGeneration == loadedGeneration + 1)
         // Camera resume → persistent w4 MLState is replaced again.
-        #expect(session.resetTemporalState(reason: "camera-resume"))
+        let didResetForResume = session.resetTemporalState(reason: "camera-resume")
+        #expect(didResetForResume)
         #expect(session.stateGeneration == loadedGeneration + 2)
         #expect(session.resetReasons == ["lens-switch", "camera-resume"])
         // Darkroom pause → live neural model unloaded (frees RAM before Tier B + Vision Matting).
-        #expect(session.unload(reason: "darkroom"))
+        let didUnload = session.unload(reason: "darkroom")
+        #expect(didUnload)
         #expect(!session.isLoaded)
         #expect(session.unloadCount == 1)
         #expect(session.lastEvent == "unloaded:darkroom")
-        #expect(!session.unload(reason: "darkroom"))
+        let didUnloadAgain = session.unload(reason: "darkroom")
+        #expect(!didUnloadAgain)
         #expect(session.unloadCount == 1)
 
         // Live depth uniform ABI, bokeh math and telemetry formatter.
