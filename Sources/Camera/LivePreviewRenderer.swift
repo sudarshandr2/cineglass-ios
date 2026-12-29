@@ -73,7 +73,7 @@ final class LivePreviewRenderer {
     private(set) var lastEncodeMilliseconds: Double = 0
     private(set) var renderedFrameCount = 0
     /// Stage 9C: fires once per session start right after the first Metal drawable presents (via
-    /// `MTLDrawable.addPresentedHandler`), triggering manual deferred photo-output start.
+    /// `MTLDrawable.addPresentedHandler` on device), triggering manual deferred photo-output start.
     var onFirstFramePresented: (@MainActor () -> Void)?
     private var didScheduleFirstPresented = false
 
@@ -297,23 +297,20 @@ final class LivePreviewRenderer {
         render.endEncoding()
         if !didScheduleFirstPresented {
             didScheduleFirstPresented = true
-            // Erase to `Any` before the conditional cast so both toolchains that statically
-            // know `CAMetalDrawable: MTLDrawable` (redundant-cast warning) and those that need
-            // the runtime bridge compile warning-free.
-            if let metalDrawable = (drawable as Any) as? any MTLDrawable {
-                metalDrawable.addPresentedHandler { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.onFirstFramePresented?()
-                    }
-                }
-            } else {
-                // Defensive fallback for drawable implementations without MTLDrawable
-                // conformance: fire on the next main-actor turn (the short CameraActor
-                // deferred-start fallback also backs this up).
+            #if targetEnvironment(simulator)
+            // The iOS Simulator SDK omits `MTLDrawable.addPresentedHandler`; the camera and
+            // manual deferred photo-output start are device-only, so signal the first presented
+            // frame on the next main-actor turn.
+            Task { @MainActor [weak self] in
+                self?.onFirstFramePresented?()
+            }
+            #else
+            drawable.addPresentedHandler { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.onFirstFramePresented?()
                 }
             }
+            #endif
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
