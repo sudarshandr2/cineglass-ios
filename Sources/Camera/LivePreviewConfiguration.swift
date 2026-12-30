@@ -149,7 +149,8 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         config.glowTintStrength = filmNone
             ? 0
             : (processingMode == .nativeFilm ? 1.0 : 0.55)
-        let guide = lens?.aspectRatioGuide ?? "3:2"
+        // Lens: None falls back to the 4:3 iPhone sensor native aspect (no lens guide / crop leak).
+        let guide = lens?.aspectRatioGuide ?? "4:3"
         config.workingAspectRatio = AspectCropper.resolvedLandscapeAspectRatio(option: aspectOption, lensNativeGuide: guide)
         let resolvedTarget = targetFocalLength35mm ?? lens?.equivalentFocalLength35mm ?? 24
         let resolvedBase = physicalCameraBaseFocalMm ?? resolvedTarget

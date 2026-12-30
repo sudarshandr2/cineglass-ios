@@ -193,6 +193,18 @@ struct Stage10SpectralV3Tests {
         #expect(MasterRenderCoordinator.filmPipelineTag(for: .cinemaFull, version: .v3) == "Optical23+SpectralV3")
         #expect(MasterRenderCoordinator.filmPipelineTag(for: .cinemaFull, version: .v2) == "Optical23+FilmV2")
         #expect(MasterRenderCoordinator.filmPipelineTag(for: .filmOnly, version: .v2) == "FilmV2")
+
+        // Log/export pipeline label reflects the actual active engine (never hardcoded V2).
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .cinemaFull, applyOptical: false, applyFilm: false, filmEngineVersion: .v3) == "Neutral")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .cinemaFull, applyOptical: true, applyFilm: false, filmEngineVersion: .v3) == "Optical23")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .cinemaFull, applyOptical: false, applyFilm: true, filmEngineVersion: .v3) == "SpectralV3")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .cinemaFull, applyOptical: true, applyFilm: true, filmEngineVersion: .v3) == "Optical23+SpectralV3")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .cinemaFull, applyOptical: true, applyFilm: true, filmEngineVersion: .v2) == "Optical23+FilmV2")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .filmOnly, applyOptical: false, applyFilm: true, filmEngineVersion: .v2) == "FilmV2")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .filmOnly, applyOptical: false, applyFilm: true, filmEngineVersion: .v3) == "SpectralV3")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .filmOnly, applyOptical: false, applyFilm: false, filmEngineVersion: .v3) == "Neutral")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .opticalOnly, applyOptical: true, applyFilm: true, filmEngineVersion: .v3) == "Optical23")
+        #expect(MasterRenderCoordinator.resolvedPipelineTag(mode: .opticalOnly, applyOptical: false, applyFilm: false, filmEngineVersion: .v3) == "Neutral")
     }
 
     // MARK: - 4. Stock coverage
@@ -223,6 +235,8 @@ struct Stage10SpectralV3Tests {
             #expect(params.whitePoint > 0.5 && params.whitePoint <= 1.0)
             #expect(params.couplerRow0.count == 3 && params.couplerRow1.count == 3 && params.couplerRow2.count == 3)
             #expect(params.halationTint.count == 3)
+            #expect(params.inputBalanceRGB.count == 3)
+            #expect(params.inputBalanceRGB.allSatisfy { $0.isFinite && $0 >= 0.05 && $0 <= 8.0 })
             if stock.isMonochrome {
                 #expect(params.monochrome)
                 #expect(params.couplerStrength == 0)
@@ -233,7 +247,24 @@ struct Stage10SpectralV3Tests {
             let uniforms = SpectralV3Uniforms.make(params: params, width: 64, height: 64)
             #expect(uniforms.negCurve.x.isFinite && uniforms.printTone.z.isFinite)
             #expect(uniforms.halation.z.isFinite && uniforms.halation.w.isFinite)
+            #expect(uniforms.printLook.y.isFinite && uniforms.printLook.z.isFinite && uniforms.printLook.w.isFinite)
         }
+
+        // Vision3 500T is tungsten-balanced: its cool `inputBalanceRGB` gain cancels the shared
+        // CAT16 warm bias (D65 → 3200K) so 500T prints balanced vs daylight 250D; all other
+        // explicit stocks stay unit gain. The gain packs into `printLook.yzw`.
+        let tungsten = try #require(SpectralFilmV3Stocks.explicitByID["vision3_500t_2383"])
+        #expect(tungsten.inputBalanceRGB == [0.742, 1.073, 1.529])
+        let daylight = try #require(SpectralFilmV3Stocks.explicitByID["vision3_250d_2383"])
+        #expect(daylight.inputBalanceRGB == [1.0, 1.0, 1.0])
+        for stock in catalog where stock.id != "vision3_500t_2383" {
+            #expect(SpectralFilmV3Stocks.params(for: stock).inputBalanceRGB == [1.0, 1.0, 1.0])
+        }
+        let tungstenUniforms = SpectralV3Uniforms.make(params: tungsten, width: 64, height: 64)
+        #expect(abs(tungstenUniforms.printLook.y - 0.742) < 1e-5)
+        #expect(abs(tungstenUniforms.printLook.z - 1.073) < 1e-5)
+        #expect(abs(tungstenUniforms.printLook.w - 1.529) < 1e-5)
+        #expect(tungstenUniforms.printLook.y < 1.0 && tungstenUniforms.printLook.w > 1.3)
     }
 
     // MARK: - 5. Real-Metal kernels
@@ -243,6 +274,10 @@ struct Stage10SpectralV3Tests {
         let assets = try Self.loadMetal()
         let stock = try #require(FilmStockLoader.loadAll(from: .main).first(where: { $0.id == "vision3_500t_2383" }))
         let params = SpectralFilmV3Stocks.params(for: stock)
+        // The neutral ramp uses the unit-gain daylight 250D stock; 500T's intentional cool
+        // tungsten-balance gain is verified through the uniform packing above.
+        let neutralStock = try #require(FilmStockLoader.loadAll(from: .main).first(where: { $0.id == "vision3_250d_2383" }))
+        let neutralParams = SpectralFilmV3Stocks.params(for: neutralStock)
         let seed: UInt32 = 7
 
         // --- Neutral ramp 0.001 -> 16.0 through the point kernel ---
@@ -264,10 +299,17 @@ struct Stage10SpectralV3Tests {
             seed: seed,
             grainEnabled: true
         )
+        let rampUniforms = SpectralV3Uniforms.make(
+            params: neutralParams,
+            width: rampCount,
+            height: 1,
+            seed: seed,
+            grainEnabled: true
+        )
         try Self.dispatch(assets, kernel: "spectralV3PointKernel", width: rampCount, height: 1) { encoder in
             encoder.setTexture(rampInput, index: 0)
             encoder.setTexture(rampOutput, index: 1)
-            Self.setUniform(pointUniforms, on: encoder, index: 0)
+            Self.setUniform(rampUniforms, on: encoder, index: 0)
         }
         let rampPixels = Self.readRGBA32(rampOutput)
         var previousLuma: Float = -1

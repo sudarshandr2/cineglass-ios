@@ -130,6 +130,8 @@ final class AppState {
     @ObservationIgnored private var photoSaveNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var depthRuntimeTask: Task<Void, Never>?
     @ObservationIgnored private var cameraStopTask: Task<Void, Never>?
+    /// In-flight foreground / cover-dismiss camera resume task (awaited before a background stop).
+    @ObservationIgnored private var cameraResumeTask: Task<Void, Never>?
     @ObservationIgnored private var autoZoomToken = 0
     @ObservationIgnored private var focusToken = 0
     @ObservationIgnored private var lensSwitchGeneration = 0
@@ -155,6 +157,10 @@ final class AppState {
     @ObservationIgnored private var hasExplicitResolutionSelection = false
     @ObservationIgnored private var captureBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var isAppInBackground = false
+    /// `true` only while `scenePhase == .active` (cleared synchronously by `enterBackground()`).
+    /// Every camera resume path is gated on this so closing Gallery/Darkroom or an in-flight
+    /// resume never restarts `AVCaptureSession` (nor logs `camera:resumed`) while backgrounded.
+    @ObservationIgnored private var isAppActive = true
 
     /// Live Depth Pro 2 engine runtime snapshot (load state, ms, source, memory estimate).
     var depthRuntime: DepthEngineRuntimeSnapshot = .idle
@@ -381,13 +387,14 @@ final class AppState {
             isCameraSuspended: isCameraSuspended,
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
-            isStartInFlight: isStartInFlight
+            isStartInFlight: isStartInFlight,
+            isAppActive: isAppActive
         ) else { return }
         isCameraSuspended = false
         isStartInFlight = true
         isCameraStarting = true
         let pendingStop = cameraStopTask
-        Task { [weak self] in
+        cameraResumeTask = Task { [weak self] in
             _ = await pendingStop?.value
             await self?.resumeCameraAfterBackground()
         }
@@ -399,19 +406,22 @@ final class AppState {
         !isDarkroomPresented
     }
 
-    /// Gallery + Darkroom pause gate: camera resumes only when both covers are dismissed.
+    /// Gallery + Darkroom pause gate: camera resumes only when both covers are dismissed AND the
+    /// app is active (`scenePhase == .active`) — never while backgrounded.
     nonisolated static func shouldResumeCamera(
         isDarkroomPresented: Bool,
         isGalleryPresented: Bool,
         isCameraSuspended: Bool,
         isAppInBackground: Bool,
         hasStarted: Bool,
-        isStartInFlight: Bool
+        isStartInFlight: Bool,
+        isAppActive: Bool = true
     ) -> Bool {
         !isDarkroomPresented
             && !isGalleryPresented
             && isCameraSuspended
             && !isAppInBackground
+            && isAppActive
             && hasStarted
             && !isStartInFlight
     }
@@ -423,7 +433,8 @@ final class AppState {
         isCameraSuspended: Bool,
         isAppInBackground: Bool,
         hasStarted: Bool,
-        isStartInFlight: Bool
+        isStartInFlight: Bool,
+        isAppActive: Bool = true
     ) -> Bool {
         shouldResumeCamera(
             isDarkroomPresented: isDarkroomPresented,
@@ -431,7 +442,8 @@ final class AppState {
             isCameraSuspended: isCameraSuspended,
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
-            isStartInFlight: isStartInFlight
+            isStartInFlight: isStartInFlight,
+            isAppActive: isAppActive
         )
     }
 
@@ -508,13 +520,19 @@ final class AppState {
         defer {
             isStartInFlight = false
             isCameraStarting = false
+            // If the app returned to foreground (or the cover closed) while an abort branch was
+            // awaiting `camera.stop()`, restart through the gate so the camera never stays stopped
+            // in foreground until another lifecycle event.
+            if isAppActive, !isAppInBackground, !isDarkroomPresented, !isGalleryPresented, isCameraSuspended {
+                resumeCameraIfNeeded()
+            }
         }
         isCameraAvailable = false
         do {
             try await camera.prepareAndStart()
-            // A Gallery / Darkroom cover opened while startup was in flight: keep the session
-            // stopped and let the cover dismissal resume it through the normal gate.
-            if isDarkroomPresented || isGalleryPresented {
+            // A Gallery / Darkroom cover opened (or the app backgrounded) while startup was in
+            // flight: keep the session stopped and let the normal gate resume it later.
+            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -526,7 +544,7 @@ final class AppState {
             cameraError = nil
             captureError = nil
             await camera.applyStartupUpgrades()
-            if isDarkroomPresented || isGalleryPresented {
+            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -548,7 +566,7 @@ final class AppState {
             await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
             reapplyManualExposureLimits(reason: "resume")
-            if isDarkroomPresented || isGalleryPresented {
+            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -598,6 +616,7 @@ final class AppState {
     /// and unload the resident Depth Pro 2 `MLModel` so RAM is reclaimed immediately.
     func enterBackground() {
         isCameraSuspended = true
+        isAppActive = false
         isAppInBackground = true
         telemetryTask?.cancel()
         telemetryTask = nil
@@ -605,7 +624,11 @@ final class AppState {
         histogramTask = nil
         let camera = self.camera
         let estimator = DepthPro2CoreMLEstimator.shared
+        let pendingResume = cameraResumeTask
         cameraStopTask = Task {
+            // Any in-flight resume aborts on `isAppActive == false`; wait for it to unwind before
+            // stopping the session so a background stop can never race a foreground start.
+            _ = await pendingResume?.value
             await camera.stop()
         }
         // While a background capture job is still rendering, keep Depth Pro 2 resident under
@@ -623,6 +646,7 @@ final class AppState {
     /// concurrent startup; waits for any in-flight background stop first. While the full-screen
     /// Darkroom is presented the capture session stays paused (it resumes on editor dismissal).
     func enterForeground() {
+        isAppActive = true
         isAppInBackground = false
         guard Self.shouldResumeCamera(
             isDarkroomPresented: isDarkroomPresented,
@@ -630,13 +654,14 @@ final class AppState {
             isCameraSuspended: isCameraSuspended,
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
-            isStartInFlight: isStartInFlight
+            isStartInFlight: isStartInFlight,
+            isAppActive: isAppActive
         ) else { return }
         isCameraSuspended = false
         isStartInFlight = true
         isCameraStarting = true
         let pendingStop = cameraStopTask
-        Task { [weak self] in
+        cameraResumeTask = Task { [weak self] in
             _ = await pendingStop?.value
             await self?.resumeCameraAfterBackground()
         }
@@ -646,14 +671,27 @@ final class AppState {
         defer {
             isStartInFlight = false
             isCameraStarting = false
+            // If the app returned to foreground (or the cover closed) while this resume was
+            // aborting, restart through the normal gate so the camera never stays stopped in
+            // foreground until another lifecycle event.
+            if isAppActive, !isAppInBackground, !isDarkroomPresented, !isGalleryPresented, isCameraSuspended {
+                resumeCameraIfNeeded()
+            }
         }
-        // A resume can race with the Darkroom opening (camera:paused reason=darkroom). Bail out
-        // before touching the session or publishing camera:resumed while the editor is presented.
-        let coversDismissed = { [self] in !isDarkroomPresented && !isGalleryPresented }
-        guard coversDismissed() else { return }
+        // A resume can race with the Darkroom opening (camera:paused reason=darkroom) or the app
+        // backgrounding (`lifecycle: enter background`): bail out before touching the session or
+        // publishing `camera:resumed` unless the app is active and both covers are dismissed.
+        let canResume = { [self] in
+            !isDarkroomPresented && !isGalleryPresented && isAppActive && !isAppInBackground
+        }
+        guard canResume() else {
+            isCameraAvailable = false
+            return
+        }
         do {
             try await camera.prepareAndStart()
-            if !coversDismissed() {
+            if !canResume() {
+                isCameraAvailable = false
                 await camera.stop()
                 return
             }
@@ -661,7 +699,8 @@ final class AppState {
             isCameraStarting = false
             cameraError = nil
             await camera.applyStartupUpgrades()
-            guard coversDismissed() else {
+            guard canResume() else {
+                isCameraAvailable = false
                 await camera.stop()
                 return
             }
@@ -674,7 +713,8 @@ final class AppState {
             await camera.setFlashMode(flashMode)
             await refreshTelemetry()
             reapplyManualExposureLimits(reason: "resume")
-            guard coversDismissed() else {
+            guard canResume() else {
+                isCameraAvailable = false
                 await camera.stop()
                 return
             }
@@ -693,7 +733,7 @@ final class AppState {
                 flushImmediately: true
             )
         } catch {
-            guard coversDismissed() else { return }
+            guard canResume() else { return }
             isCameraAvailable = false
             let typed = Self.typedCameraError(error)
             cameraError = typed
@@ -790,11 +830,17 @@ final class AppState {
         }
     }
 
+    /// Native aspect guide of the active lens, or the 4:3 iPhone sensor native aspect when the
+    /// Lens picker is `None` — Normal mode / no-lens framing never inherits a lens guide.
+    var activeLensNativeGuide: String {
+        selectedLens?.aspectRatioGuide ?? "4:3"
+    }
+
     /// Active viewfinder aspect ratio (landscape `width:height`) for the framed optical window.
     var resolvedViewfinderAspectRatio: Double {
         AspectCropper.resolvedLandscapeAspectRatio(
             option: selectedAspectRatio,
-            lensNativeGuide: selectedLens?.aspectRatioGuide ?? "3:2"
+            lensNativeGuide: activeLensNativeGuide
         )
     }
 
@@ -826,7 +872,7 @@ final class AppState {
             aspectOption: selectedAspectRatio,
             orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation,
             stock: selectedFilmStockProfile,
-            targetFocalLength35mm: controlState.targetFocalLength35mm,
+            targetFocalLength35mm: selectedLens == nil ? activePhysicalBaseFocalMm : controlState.targetFocalLength35mm,
             physicalCameraBaseFocalMm: activePhysicalBaseFocalMm,
             filmLab: filmLab,
             focusDistanceMeters: liveFocusMeters,
@@ -1001,16 +1047,20 @@ final class AppState {
     }
 
     /// Snapshots the canonical framing for the shot about to be captured.
+    ///
+    /// When the Lens picker is `None` (Normal mode default), the framing must NOT inherit the
+    /// previous lens's digital `cropZoom` / 3:2 lens guide: it captures native `1.0×` sensor
+    /// framing (4:3) unless the user explicitly chose an aspect crop.
     func currentCaptureFraming() -> CaptureFraming {
-        let target = controlState.targetFocalLength35mm
         let base = activePhysicalBaseFocalMm
+        let target = selectedLens == nil ? base : controlState.targetFocalLength35mm
         return CaptureFraming(
             targetFocalLengthMm: target,
             physicalBaseFocalMm: base,
             cropZoomFactor: AspectCropper.cropZoomFactor(targetFocalLengthMm: target, physicalBaseFocalMm: base),
             aspectRatio: selectedAspectRatio,
             orientation: resolvedCaptureOrientation,
-            lensNativeGuide: selectedLens?.aspectRatioGuide ?? "3:2"
+            lensNativeGuide: activeLensNativeGuide
         )
     }
 
@@ -1269,6 +1319,14 @@ final class AppState {
         } else {
             selectedFilmStockID = nil
         }
+        if selectedLens == nil {
+            // Normal / Lens: None → native 1.0× framing; never inherit the previous lens's
+            // digital crop zoom in the focal mapping / crop overlay.
+            let base = activePhysicalBaseFocalMm
+            controlState.targetFocalLength35mm = base
+            controlState.isFocalLengthManual = false
+            mapping = previewMapping(for: base)
+        }
         syncLiveDepthHardwareContext()
         let effective = processingMode(for: cameraMode)
         if captureMode != effective {
@@ -1278,19 +1336,30 @@ final class AppState {
         }
     }
 
-    /// Explicit `Lens: None` — disables simulated bokeh, optical vignette, swirl and CA.
+    /// Explicit `Lens: None` — disables simulated bokeh, optical vignette, swirl and CA, and
+    /// resets framing to the physical lens's native `1.0×` focal (no inherited lens crop zoom).
     func selectLensNone() {
-        guard selectedLens != nil else { return }
-        selectedLens = nil
-        controlState.lensID = CameraNoneSelection.id
-        activePanel = nil
-        haptics.play(.manualTick)
+        let wasLensSelected = selectedLens != nil
+        if wasLensSelected {
+            selectedLens = nil
+            controlState.lensID = CameraNoneSelection.id
+            activePanel = nil
+            haptics.play(.manualTick)
+        }
+        // Always reset framing to the physical base 1.0× (no inherited lens crop zoom), even when
+        // the picker was already None (e.g. after a mode switch or a pinch in Normal mode).
+        let base = activePhysicalBaseFocalMm
+        controlState.targetFocalLength35mm = base
+        controlState.isFocalLengthManual = false
+        mapping = previewMapping(for: base)
         syncLiveDepthHardwareContext()
         let effective = processingMode(for: cameraMode)
         if captureMode != effective {
             applyCaptureMode(effective, reason: "lens-none")
         }
-        AppSessionLogger.shared.log(.camera, "camera:lens selection=none", flushImmediately: true)
+        if wasLensSelected {
+            AppSessionLogger.shared.log(.camera, "camera:lens selection=none", flushImmediately: true)
+        }
     }
 
     /// Explicit `Film: None` — disables film stock LUT/emulsion, grain and halation.
@@ -2483,9 +2552,25 @@ final class AppState {
         latestCaptureSequence += 1
         let captureSequence = latestCaptureSequence
         ActionBreadcrumb.write("capture:prepare")
+        // Active engine label for the log: mirrors the actual capture routing (Normal direct
+        // Apple → Neutral, Process Zero, or the resolved Film engine with Lens/Film bypass).
+        let activePipelineLabel: String
+        switch mode {
+        case .nativeFilm:
+            activePipelineLabel = MasterRenderCoordinator.resolvedPipelineTag(
+                mode: pipelineModeSnapshot,
+                applyOptical: lensSnapshot != nil,
+                applyFilm: stockSnapshot != nil,
+                filmEngineVersion: FilmEngineVersion.current
+            )
+        case .appleMaxProcessed, .appleProRAW:
+            activePipelineLabel = "Neutral"
+        case .processZero:
+            activePipelineLabel = CaptureProcessingMode.processZero.pipelineTag
+        }
         AppSessionLogger.shared.log(
             .capture,
-            "capture:begin mode=\(mode.rawValue) name=\(mode.displayName) resolution=\(resolution.label) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(pipelineModeSnapshot.pipelineTag)",
+            "capture:begin mode=\(mode.rawValue) name=\(mode.displayName) resolution=\(resolution.label) requested=\(selectedResolution.label) effective=\(effectiveCaptureResolutionLabel) lens=\(activePhysicalLensSummary) framing=\(framing.targetFocalLengthMm)mm/\(framing.physicalBaseFocalMm)mm zoom=\(framing.cropZoomFactor) aspect=\(framing.aspectRatio.rawValue) pipeline=\(activePipelineLabel)",
             flushImmediately: true
         )
         Task { [weak self] in
@@ -2839,7 +2924,14 @@ final class AppState {
             return
         }
         var adjustment: CineGlassAdjustmentPayload?
-        if let context, let payload, let sessionID = completedCaptureSessions[context.sequence] {
+        if let context, let payload, let sessionID = completedCaptureSessions[context.sequence],
+           Self.shouldAttachAdjustmentPayload(
+               cameraMode: context.cameraMode,
+               lensID: context.lens?.id,
+               filmStockID: context.stock?.id,
+               cropZoomFactor: context.framing.cropZoomFactor,
+               aspectRatio: context.framing.aspectRatio
+           ) {
             adjustment = await makeCaptureAdjustmentPayload(sessionID: sessionID, payload: payload, context: context)
         }
         let originalBase = payload?.heifData ?? payload?.rawDNGData
@@ -2912,6 +3004,27 @@ final class AppState {
         if let sessionID {
             _ = try? await sessionStore.setPhotosAssetIdentifier(id: sessionID, assetIdentifier: trimmed)
         }
+    }
+
+    /// `true` when a capture needs the non-destructive `PHAdjustmentData` edit round-trip.
+    ///
+    /// Normal mode with `Lens: None` + `Film: None` and native `1.0×` uncropped framing has no
+    /// CineGlass edit to bake — it saves as a standard unadjusted base asset (`adjusted=false`),
+    /// avoiding the `PHContentEditingOutput` round-trip entirely (device `PHPhotosErrorDomain`
+    /// 3302 when the edit resource is rejected). Any lens/film/crop edit keeps the vault payload.
+    nonisolated static func shouldAttachAdjustmentPayload(
+        cameraMode: CameraMode,
+        lensID: String?,
+        filmStockID: String?,
+        cropZoomFactor: Double,
+        aspectRatio: AspectRatioOption
+    ) -> Bool {
+        let neutralNormal = cameraMode == .normal
+            && CameraNoneSelection.isNone(lensID)
+            && CameraNoneSelection.isNone(filmStockID)
+            && cropZoomFactor.isFinite && cropZoomFactor <= 1.0 + 1e-6
+            && aspectRatio == .native
+        return !neutralNormal
     }
 
     /// Builds the compact `PHAdjustmentData` vault payload for a captured job (references the

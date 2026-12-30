@@ -73,7 +73,7 @@ struct SpectralV3Uniforms: Sendable, Equatable {
     var printTone: SIMD4<Float>
     /// x=printDMin, y=printDMax, z=paperBlack, w=fadeLift
     var printRange: SIMD4<Float>
-    /// x=saturation, y/z/w=reserved
+    /// x=saturation, y/z/w=inputBalanceRGB film balance gain (1 = identity; tungsten compensation)
     var printLook: SIMD4<Float>
     /// x=threshold, y=strength, z=wideSigmaPx, w=coreSigmaPx
     var halation: SIMD4<Float>
@@ -149,7 +149,7 @@ struct SpectralV3Uniforms: Sendable, Equatable {
                 max(params.paperBlack, 0),
                 max(params.fadeLift, 0)
             ),
-            printLook: SIMD4<Float>(max(saturation ?? params.saturation, 0), 0, 0, 0),
+            printLook: Self.printLook(saturation: max(saturation ?? params.saturation, 0), balance: params.inputBalanceRGB),
             halation: SIMD4<Float>(
                 params.halationThreshold,
                 max(halationStrength ?? params.halationStrength, 0),
@@ -185,6 +185,17 @@ struct SpectralV3Uniforms: Sendable, Equatable {
         let g = values.count > 1 ? values[1] : 0.3
         let b = values.count > 2 ? values[2] : 0.07
         return SIMD4<Float>(r, g, b, 0)
+    }
+
+    /// Packs `(saturation, balanceR, balanceG, balanceB)` into `printLook`; missing/non-finite
+    /// balance gains default to `1` and are clamped to `[0.05, 8]`.
+    private static func printLook(saturation: Float, balance: [Float]) -> SIMD4<Float> {
+        func gain(_ index: Int) -> Float {
+            guard balance.count > index else { return 1 }
+            let value = balance[index]
+            return value.isFinite ? min(max(value, 0.05), 8) : 1
+        }
+        return SIMD4<Float>(saturation, gain(0), gain(1), gain(2))
     }
 }
 
@@ -234,6 +245,11 @@ struct SpectralStockParams: Sendable, Equatable {
     var couplerRow2: [Float]
     var printFilterWarmth: Float
     var printFilterTint: Float
+    /// Per-channel pre-exposure film balance gain applied before log exposure (`1, 1, 1` = identity).
+    /// Tungsten-balanced stocks use a cool gain to cancel the CAT16 warm bias of the shared V2
+    /// prepare step (e.g. Vision3 500T `[0.742, 1.073, 1.529]` neutralizes D65 → 3200K adaptation)
+    /// so 500T prints balanced relative to 250D instead of a heavy orange cast.
+    var inputBalanceRGB: [Float]
     var printGamma: Float
     var printMidTone: Float
     var printDMin: Float

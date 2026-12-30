@@ -27,6 +27,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.30, negDMin: 0.14, negDMax: 2.55, negShoulderSoftness: 1.0,
             couplerStrength: 0.85, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [0.742, 1.073, 1.529],
             printGamma: 2.90, printMidTone: 0.282, printDMin: 0.045, printDMax: 2.88,
             paperBlack: 0.0, saturation: 1.0, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.55, halationRadiusWide: 0.014, halationRadiusCore: 0.0049,
@@ -40,6 +41,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.30, negDMin: 0.14, negDMax: 2.52, negShoulderSoftness: 1.0,
             couplerStrength: 0.80, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.90, printMidTone: 0.282, printDMin: 0.045, printDMax: 2.88,
             paperBlack: 0.0, saturation: 1.0, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.42, halationRadiusWide: 0.014, halationRadiusCore: 0.0049,
@@ -53,6 +55,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.30, negDMin: 0.14, negDMax: 2.56, negShoulderSoftness: 1.0,
             couplerStrength: 0.85, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.70, printMidTone: 0.274, printDMin: 0.050, printDMax: 2.78,
             paperBlack: 0.0, saturation: 1.0, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.50, halationRadiusWide: 0.014, halationRadiusCore: 0.0049,
@@ -66,6 +69,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.28, negDMin: 0.16, negDMax: 2.50, negShoulderSoftness: 1.05,
             couplerStrength: 0.75, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.05, printMidTone: 0.319, printDMin: 0.060, printDMax: 2.24,
             paperBlack: 0.0, saturation: 0.82, fadeLift: 0.14, halationThreshold: 1.0,
             halationStrength: 0.38, halationRadiusWide: 0.014, halationRadiusCore: 0.0049,
@@ -79,6 +83,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.35, negDMin: 0.16, negDMax: 2.40, negShoulderSoftness: 1.0,
             couplerStrength: 0.62, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.66, printMidTone: 0.264, printDMin: 0.048, printDMax: 2.86,
             paperBlack: 0.0, saturation: 0.96, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.28, halationRadiusWide: 0.012, halationRadiusCore: 0.0042,
@@ -92,6 +97,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.30, negDMin: 0.15, negDMax: 2.58, negShoulderSoftness: 1.0,
             couplerStrength: 0.90, couplerRow0: [-0.36, 0.18, 0.18], couplerRow1: [0.18, -0.36, 0.18],
             couplerRow2: [0.18, 0.18, -0.36], printFilterWarmth: -0.006, printFilterTint: 0.0015,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.65, printMidTone: 0.286, printDMin: 0.050, printDMax: 2.76,
             paperBlack: 0.0, saturation: 1.04, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.62, halationRadiusWide: 0.016, halationRadiusCore: 0.0056,
@@ -105,6 +111,7 @@ enum SpectralFilmV3Stocks {
             negShoulderKnee: 1.30, negDMin: 0.22, negDMax: 2.65, negShoulderSoftness: 1.0,
             couplerStrength: 0.0, couplerRow0: [0.0, 0.0, 0.0], couplerRow1: [0.0, 0.0, 0.0],
             couplerRow2: [0.0, 0.0, 0.0], printFilterWarmth: 0.0, printFilterTint: 0.0,
+            inputBalanceRGB: [1.0, 1.0, 1.0],
             printGamma: 2.80, printMidTone: 0.237, printDMin: 0.040, printDMax: 2.90,
             paperBlack: 0.0, saturation: 0.0, fadeLift: 0.0, halationThreshold: 1.0,
             halationStrength: 0.12, halationRadiusWide: 0.010, halationRadiusCore: 0.0035,
@@ -147,6 +154,7 @@ enum SpectralFilmV3Stocks {
         p.printMidTone = clamp(0.801 / max(p.printDMax - p.printDMin, 0.2), 0.15, 0.45)
         p.printFilterWarmth = stock.isMonochrome ? 0 : explicitStocks[0].printFilterWarmth
         p.printFilterTint = stock.isMonochrome ? 0 : explicitStocks[0].printFilterTint
+        p.inputBalanceRGB = [1.0, 1.0, 1.0]
         p.saturation = stock.isMonochrome ? 0 : clamp(Float(stock.export.saturation), 0.60, 1.30)
         p.fadeLift = (stock.negativeFade.enabled || stock.printFade.enabled) ? 0.10 : 0.0
         p.halationStrength = stock.isMonochrome

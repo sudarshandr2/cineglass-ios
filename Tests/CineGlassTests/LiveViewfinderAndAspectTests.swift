@@ -295,7 +295,8 @@ struct LiveViewfinderAndAspectTests {
             lens: q28, aspectOption: .native, orientation: .portrait
         )
         #expect(abs(qConfig.workingAspectRatio - 1.5) < 1e-9)
-        // Missing lens falls back to a 3:2 full-frame default.
+        // Missing lens (Lens: None) falls back to the 4:3 iPhone sensor native aspect; explicit
+        // aspect options still win.
         let nilLens = LivePreviewConfiguration.make(
             processingMode: .processZero, rotationSteps: 3, focusPeaking: false,
             lens: nil, aspectOption: .ratio239, orientation: .landscapeRight, filmNone: false

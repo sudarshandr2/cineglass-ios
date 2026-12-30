@@ -267,7 +267,7 @@ struct CameraRootView: View {
             FrameGuideOverlay(
                 containerSize: frame.size,
                 selectedGuide: appState.selectedFrameGuide,
-                lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2",
+                lensNativeGuide: appState.activeLensNativeGuide,
                 digitalCropFactor: appState.mapping.digitalCropFactor,
                 showsRuleOfThirds: appState.showsRuleOfThirds,
                 reticle: appState.focusReticle
@@ -312,7 +312,7 @@ struct CameraRootView: View {
             FrameGuideOverlay(
                 containerSize: frame.size,
                 selectedGuide: appState.selectedFrameGuide,
-                lensNativeGuide: appState.selectedLens?.aspectRatioGuide ?? "3:2",
+                lensNativeGuide: appState.activeLensNativeGuide,
                 digitalCropFactor: appState.mapping.digitalCropFactor,
                 showsRuleOfThirds: appState.showsRuleOfThirds,
                 reticle: appState.focusReticle,

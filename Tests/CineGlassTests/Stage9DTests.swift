@@ -2955,6 +2955,354 @@ struct Stage9DTests {
         ))
     }
 
+    // MARK: - 11. Stage 10C: device-proven hotfix regressions
+
+    @Test("Depth map derivation stays constant across 6+ preview/refocus/lens-switch renders (no recursive crop)")
+    @MainActor
+    func depthMapDerivationNeverShrinksAcrossRenders() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CineGlassStage10CDepth-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DarkroomSessionStore(rootDirectory: root.appendingPathComponent("sessions"), maxSessions: 4)
+        let presets = PresetStore(rootDirectory: root.appendingPathComponent("presets"))
+
+        // 3:4 portrait session, 28 mm @ 24 mm Main → cropZoom = 1.1667, captured 3:2 aspect,
+        // captured with Lens: None (guide pinned to sensor-native 4:3).
+        let base = MetricDepthMap(
+            width: 576,
+            height: 768,
+            inverseDepth: [Float](repeating: 1.0 / 2.5, count: 576 * 768),
+            focalLengthPx: 700,
+            source: .depthPro2Global
+        )
+        func payload() -> CapturedFramePayload {
+            CapturedFramePayload(
+                rawDNGData: nil,
+                heifData: Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01]),
+                depthMapData: nil,
+                metadata: makeMetadata(lensID: CameraNoneSelection.id),
+                pixelWidth: 3024,
+                pixelHeight: 4032
+            )
+        }
+        let record = try await store.saveCaptureSession(
+            payload: payload(),
+            depthMap: base,
+            previewJPEGData: nil,
+            lensId: "leica_q_28_f17",
+            aperture: 1.7,
+            filmStockId: "vision3_500t_2383",
+            targetFocalLengthMm: 28,
+            physicalCameraBaseFocalMm: 24,
+            cropZoomFactor: 28.0 / 24.0,
+            aspectRatio: .ratio3x2,
+            captureOrientation: .portrait,
+            captureMode: .nativeFilm
+        )
+        let darkroom = DarkroomState(sessionStore: store, presetStore: presets, coordinator: nil)
+        await darkroom.openSession(id: record.id)
+
+        // A. Immutable base stays the full 3:4 frame; the 3:2 cropped view is derived fresh from it.
+        #expect(darkroom.baseDepthMap?.width == 576 && darkroom.baseDepthMap?.height == 768)
+        let first = try #require(darkroom.depthMap)
+        #expect(first.width == 439 && first.height == 658, "unexpected initial derived depth: \(first.width)x\(first.height)")
+
+        // 6 consecutive preview / refocus renders (same geometry): dims never shrink.
+        for iteration in 0..<6 {
+            darkroom.refreshDerivedDepthView()
+            let map = try #require(darkroom.depthMap)
+            #expect(map.width == first.width && map.height == first.height, "depth shrank at render \(iteration): \(map.width)x\(map.height)")
+        }
+        #expect(darkroom.baseDepthMap?.width == 576 && darkroom.baseDepthMap?.height == 768)
+
+        // Darkroom lens switch: the captured Lens: None guide is pinned to 4:3, so the explicit
+        // 3:2 aspect keeps the same geometry — derived view stays 439×658 across 6 more renders.
+        darkroom.selectedLensId = "hc_50_f35"
+        darkroom.refreshDerivedDepthView()
+        let afterLensSwitch = try #require(darkroom.depthMap)
+        #expect(afterLensSwitch.width == 439 && afterLensSwitch.height == 658, "unexpected lens-switch derived depth: \(afterLensSwitch.width)x\(afterLensSwitch.height)")
+        for iteration in 0..<6 {
+            darkroom.refreshDerivedDepthView()
+            let map = try #require(darkroom.depthMap)
+            #expect(map.width == 439 && map.height == 658, "depth shrank after lens switch at render \(iteration): \(map.width)x\(map.height)")
+        }
+        let geo32 = AspectCropper.captureCropGeometry(
+            sourceWidth: 3024,
+            sourceHeight: 4032,
+            orientation: .portrait,
+            aspectLandscapeRatio: 1.5,
+            lensNativeGuide: "4:3",
+            cropZoomFactor: 28.0 / 24.0
+        )
+        #expect(afterLensSwitch.matchesCroppedFrame(geo32))
+        #expect(darkroom.baseDepthMap?.width == 576 && darkroom.baseDepthMap?.height == 768)
+
+        // Old buggy chain-crop of the derived view (what shrank the map on device): 439×658 → 376×564.
+        let geo43Zoom = AspectCropper.captureCropGeometry(
+            sourceWidth: 3024,
+            sourceHeight: 4032,
+            orientation: .portrait,
+            aspectLandscapeRatio: 4.0 / 3.0,
+            lensNativeGuide: "4:3",
+            cropZoomFactor: 28.0 / 24.0
+        )
+        let chained = MasterRenderCoordinator.derivedCroppedDepthMap(first, geometry: geo43Zoom)
+        #expect(chained.width == 376 && chained.height == 564, "unexpected chained crop: \(chained.width)x\(chained.height)")
+
+        // B. Full-frame restored base + explicit aspect change (3:2 → 1:1): the base is immutable and
+        // the derived view is recomputed fresh for the new geometry (494×494), never shrinking.
+        darkroom.selectedAspectRatio = .square
+        darkroom.refreshDerivedDepthView()
+        let switched = try #require(darkroom.depthMap)
+        #expect(switched.width == 494 && switched.height == 494, "unexpected aspect-switch derived depth: \(switched.width)x\(switched.height)")
+        for iteration in 0..<6 {
+            darkroom.refreshDerivedDepthView()
+            let map = try #require(darkroom.depthMap)
+            #expect(map.width == 494 && map.height == 494, "depth shrank after aspect switch at render \(iteration): \(map.width)x\(map.height)")
+        }
+        let geoSquare = AspectCropper.captureCropGeometry(
+            sourceWidth: 3024,
+            sourceHeight: 4032,
+            orientation: .portrait,
+            aspectLandscapeRatio: 1.0,
+            lensNativeGuide: "4:3",
+            cropZoomFactor: 28.0 / 24.0
+        )
+        #expect(switched.matchesCroppedFrame(geoSquare))
+        #expect(darkroom.baseDepthMap?.width == 576 && darkroom.baseDepthMap?.height == 768)
+
+        // C. Normal-mode (Lens: None, native 4:3, 1.0×) capture reopened in Darkroom must stay 4:3
+        // (never re-cropped to the 3:2 lens default).
+        let recordNormal = try await store.saveCaptureSession(
+            payload: payload(),
+            depthMap: base,
+            previewJPEGData: nil,
+            lensId: CameraNoneSelection.id,
+            aperture: 2.8,
+            filmStockId: CameraNoneSelection.id,
+            targetFocalLengthMm: 24,
+            physicalCameraBaseFocalMm: 24,
+            cropZoomFactor: 1.0,
+            aspectRatio: .native,
+            captureOrientation: .portrait,
+            captureMode: .appleMaxProcessed,
+            cameraMode: .normal
+        )
+        let normalDarkroom = DarkroomState(sessionStore: store, presetStore: presets, coordinator: nil)
+        await normalDarkroom.openSession(id: recordNormal.id)
+        let normalDerived = try #require(normalDarkroom.depthMap)
+        #expect(normalDerived.width == 576 && normalDerived.height == 768, "Normal 4:3 capture re-cropped in Darkroom: \(normalDerived.width)x\(normalDerived.height)")
+        let geo43Native = AspectCropper.captureCropGeometry(
+            sourceWidth: 3024,
+            sourceHeight: 4032,
+            orientation: .portrait,
+            aspectLandscapeRatio: 4.0 / 3.0,
+            lensNativeGuide: "4:3",
+            cropZoomFactor: 1.0
+        )
+        #expect(normalDerived.matchesCroppedFrame(geo43Native))
+    }
+
+    @Test("Fresh Depth Pro 2 cropped estimate re-estimates on aspect change instead of mis-cropping")
+    @MainActor
+    func freshDepthEstimateReEstimatesOnAspectChange() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CineGlassStage10CFreshDepth-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DarkroomSessionStore(rootDirectory: root.appendingPathComponent("sessions"), maxSessions: 4)
+        let presets = PresetStore(rootDirectory: root.appendingPathComponent("presets"))
+
+        let payload = CapturedFramePayload(
+            rawDNGData: nil,
+            heifData: Data([0xFF, 0xD8, 0xFF, 0xE0, 0x02]),
+            depthMapData: nil,
+            metadata: makeMetadata(lensID: "leica_q_28_f17"),
+            pixelWidth: 3024,
+            pixelHeight: 4032
+        )
+        let record = try await store.saveCaptureSession(
+            payload: payload,
+            depthMap: nil,
+            previewJPEGData: nil,
+            lensId: "leica_q_28_f17",
+            aperture: 1.7,
+            filmStockId: "vision3_500t_2383",
+            targetFocalLengthMm: 28,
+            physicalCameraBaseFocalMm: 24,
+            cropZoomFactor: 28.0 / 24.0,
+            aspectRatio: .ratio3x2,
+            captureOrientation: .portrait,
+            captureMode: .nativeFilm
+        )
+        let darkroom = DarkroomState(sessionStore: store, presetStore: presets, coordinator: nil)
+        await darkroom.openSession(id: record.id)
+        #expect(darkroom.baseDepthMap == nil && darkroom.depthMap == nil)
+
+        // Fresh Depth Pro 2 estimate on the cropped 3:2 working frame (439×658).
+        let estimate32 = MetricDepthMap(
+            width: 439,
+            height: 658,
+            inverseDepth: [Float](repeating: 0.4, count: 439 * 658),
+            focalLengthPx: 500,
+            source: .depthPro2Global
+        )
+        darkroom.absorbDepth(estimate32, sessionId: record.id)
+        #expect(darkroom.baseDepthMap?.width == 439 && darkroom.baseDepthMap?.height == 658)
+        #expect(darkroom.depthMap?.width == 439 && darkroom.depthMap?.height == 658)
+        for _ in 0..<6 {
+            darkroom.refreshDerivedDepthView()
+            #expect(darkroom.depthMap?.width == 439 && darkroom.depthMap?.height == 658)
+        }
+
+        // Aspect change 3:2 → 4:3: the cropped estimate cannot cover the new crop → dropped for a
+        // re-estimate (never mis-cropped into a 376×564 view that mismatches the 4:3 display).
+        // `runPreview` / `exportToPhotos` call this same pre-render refresh, so the mismatched
+        // estimate is dropped BEFORE the coordinator consumes it, and stale derived state clears.
+        darkroom.selectedAspectRatio = .ratio4x3
+        let generationBeforeDrop = darkroom.previewGeneration
+        darkroom.refreshDerivedDepthView()
+        #expect(darkroom.baseDepthMap == nil && darkroom.depthMap == nil)
+        #expect(darkroom.refinedDepthPreview == nil)
+        #expect(darkroom.renderedFocusDistanceMeters == nil)
+        #expect(darkroom.recordedDepthTelemetry == nil)
+        #expect(darkroom.isEstimatingDepth)
+        #expect(darkroom.previewGeneration == generationBeforeDrop + 1, "drop must schedule a re-estimate render")
+        // The export path performs the same pre-render drop with no extra schedule (base stays nil,
+        // so the export render estimates fresh for the export geometry).
+        darkroom.refreshDerivedDepthView(scheduleReEstimate: false)
+        #expect(darkroom.baseDepthMap == nil && darkroom.depthMap == nil)
+
+        // Re-estimated on the new 4:3 working frame → adopted + tagged, constant across refreshes.
+        let estimate43 = MetricDepthMap(
+            width: 576,
+            height: 768,
+            inverseDepth: [Float](repeating: 0.4, count: 576 * 768),
+            focalLengthPx: 660,
+            source: .depthPro2Global
+        )
+        darkroom.absorbDepth(estimate43, sessionId: record.id)
+        #expect(darkroom.depthMap?.width == 576 && darkroom.depthMap?.height == 768)
+        #expect(!darkroom.isEstimatingDepth)
+        for _ in 0..<6 {
+            darkroom.refreshDerivedDepthView()
+            #expect(darkroom.depthMap?.width == 576 && darkroom.depthMap?.height == 768)
+        }
+        #expect(darkroom.baseDepthMap?.width == 576 && darkroom.baseDepthMap?.height == 768)
+    }
+
+    @Test("Normal-mode neutral save skips the adjustment round-trip, captures 1.0× native framing, and edit JPEG output is valid")
+    @MainActor
+    func normalModeNeutralSavePlanFramingAndEditJPEG() throws {
+        // Neutral Normal capture (Lens: None + Film: None, native 1.0× uncropped) → unadjusted save.
+        #expect(!AppState.shouldAttachAdjustmentPayload(
+            cameraMode: .normal, lensID: nil, filmStockID: nil, cropZoomFactor: 1.0, aspectRatio: .native
+        ))
+        #expect(!AppState.shouldAttachAdjustmentPayload(
+            cameraMode: .normal, lensID: CameraNoneSelection.id, filmStockID: CameraNoneSelection.id,
+            cropZoomFactor: 1.0, aspectRatio: .native
+        ))
+        // Any lens / film / crop / aspect edit keeps the vault adjustment payload.
+        #expect(AppState.shouldAttachAdjustmentPayload(
+            cameraMode: .film, lensID: "leica_q_28_f17", filmStockID: "vision3_500t_2383",
+            cropZoomFactor: 28.0 / 24.0, aspectRatio: .ratio3x2
+        ))
+        #expect(AppState.shouldAttachAdjustmentPayload(
+            cameraMode: .normal, lensID: nil, filmStockID: nil, cropZoomFactor: 28.0 / 24.0, aspectRatio: .native
+        ))
+        #expect(AppState.shouldAttachAdjustmentPayload(
+            cameraMode: .normal, lensID: nil, filmStockID: nil, cropZoomFactor: 1.0, aspectRatio: .ratio3x2
+        ))
+
+        // Normal mode with Lens: None must not inherit the previous lens's crop zoom / 3:2 guide.
+        let state = AppState()
+        let filmLens = try #require(state.selectedLens)
+        state.selectLens(filmLens)
+        state.setAspectRatio(.native)
+        let lensFraming = state.currentCaptureFraming()
+        #expect(lensFraming.cropZoomFactor > 1.0 + 1e-6, "test lens must have a digital crop zoom")
+        state.setCameraMode(.normal)
+        #expect(state.selectedLens == nil)
+        let normalFraming = state.currentCaptureFraming()
+        #expect(abs(normalFraming.cropZoomFactor - 1.0) < 1e-6)
+        #expect(abs(normalFraming.targetFocalLengthMm - normalFraming.physicalBaseFocalMm) < 1e-6)
+        #expect(normalFraming.lensNativeGuide == "4:3")
+        #expect(abs(state.resolvedViewfinderAspectRatio - 4.0 / 3.0) < 1e-9)
+        // Explicit aspect crop in Normal mode is still honoured at native 1.0× zoom.
+        state.setAspectRatio(.ratio3x2)
+        let croppedNormal = state.currentCaptureFraming()
+        #expect(abs(croppedNormal.cropZoomFactor - 1.0) < 1e-6)
+        #expect(croppedNormal.aspectRatio == .ratio3x2)
+        #expect(abs(state.resolvedViewfinderAspectRatio - 1.5) < 1e-9)
+
+        // PhotoKit edit output: JPEG passthrough; non-JPEG transcodes to a valid upright JPEG.
+        let jpeg = try #require(Self.tinyImageData(type: .jpeg))
+        #expect(try PhotoKitSaver.makeEditJPEGData(from: jpeg) == jpeg)
+        let png = try #require(Self.tinyImageData(type: .png))
+        let converted = try PhotoKitSaver.makeEditJPEGData(from: png)
+        #expect(PhotoKitSaver.encodedUniformTypeIdentifier(for: converted) == UTType.jpeg.identifier)
+        #expect(PhotoKitSaver.imagePixelDimensions(for: converted) == PhotoKitPixelDimensions(width: 96, height: 64))
+        #expect(CGImageSourceCreateWithData(converted as CFData, nil) != nil)
+        if let heic = Self.tinyImageData(type: .heic) {
+            let fromHEIC = try PhotoKitSaver.makeEditJPEGData(from: heic)
+            #expect(PhotoKitSaver.encodedUniformTypeIdentifier(for: fromHEIC) == UTType.jpeg.identifier)
+            #expect(PhotoKitSaver.imagePixelDimensions(for: fromHEIC) == PhotoKitPixelDimensions(width: 96, height: 64))
+        }
+        // Rotated input (EXIF orientation 6) is baked upright: orientation 1, dims swapped 96×64 → 64×96.
+        let rotatedJPEG = try #require(Self.tinyImageData(type: .jpeg, properties: [kCGImagePropertyOrientation: 6]))
+        let bakedJPEG = try PhotoKitSaver.makeEditJPEGData(from: rotatedJPEG)
+        #expect(PhotoKitSaver.encodedUniformTypeIdentifier(for: bakedJPEG) == UTType.jpeg.identifier)
+        #expect(PhotoKitSaver.imagePixelDimensions(for: bakedJPEG) == PhotoKitPixelDimensions(width: 64, height: 96))
+        let bakedSource = try #require(CGImageSourceCreateWithData(bakedJPEG as CFData, nil))
+        let bakedProps = CGImageSourceCopyPropertiesAtIndex(bakedSource, 0, nil) as? [CFString: Any]
+        #expect((bakedProps?[kCGImagePropertyOrientation] as? NSNumber)?.intValue == 1)
+        if let rotatedHEIC = Self.tinyImageData(type: .heic, properties: [kCGImagePropertyOrientation: 6]) {
+            let bakedFromHEIC = try PhotoKitSaver.makeEditJPEGData(from: rotatedHEIC)
+            #expect(PhotoKitSaver.encodedUniformTypeIdentifier(for: bakedFromHEIC) == UTType.jpeg.identifier)
+            #expect(PhotoKitSaver.imagePixelDimensions(for: bakedFromHEIC) == PhotoKitPixelDimensions(width: 64, height: 96))
+            let heicSource = try #require(CGImageSourceCreateWithData(bakedFromHEIC as CFData, nil))
+            let heicProps = CGImageSourceCopyPropertiesAtIndex(heicSource, 0, nil) as? [CFString: Any]
+            #expect((heicProps?[kCGImagePropertyOrientation] as? NSNumber)?.intValue == 1)
+        }
+    }
+
+    @Test("Camera resume gate is closed while the app is not active (no camera:resumed after backgrounding)")
+    func cameraResumeGateRequiresActiveApp() {
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: false
+        ))
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: false
+        ))
+        #expect(AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: true
+        ))
+        // Default keeps the legacy call sites active.
+        #expect(AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false
+        ))
+    }
+
     // MARK: - Helpers
 
     private static func makeLiveDepthMetalTexture(
@@ -2987,7 +3335,12 @@ struct Stage9DTests {
         return texture
     }
 
-    private static func tinyImageData(type: UTType, width: Int = 96, height: Int = 64) -> Data? {
+    private static func tinyImageData(
+        type: UTType,
+        width: Int = 96,
+        height: Int = 64,
+        properties: [CFString: Any]? = nil
+    ) -> Data? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let bytes = [UInt8](repeating: 140, count: width * height * 4)
         guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
@@ -3018,7 +3371,7 @@ struct Stage9DTests {
         ) else {
             return nil
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary?)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data
     }

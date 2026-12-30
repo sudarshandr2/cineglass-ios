@@ -103,7 +103,18 @@ final class DarkroomState {
     /// `true` while the pending preview is waiting for its completed session to be persisted.
     private(set) var isAwaitingCaptureSession = false
     private(set) var imageAspectRatio: CGFloat = 3.0 / 2.0
+    /// Derived cropped depth view matching the currently displayed preview crop (Depth Overlay
+    /// band + tap-to-focus sampling both read this exact texture).
     private(set) var depthMap: MetricDepthMap?
+    /// Immutable base depth map (source of truth: a restored full-frame map or a fresh Depth Pro 2
+    /// estimate). `depthMap` is always derived fresh from this base; the base is NEVER overwritten
+    /// by a cropped output (prevents recursive 1/cropZoom depth cropping).
+    private(set) var baseDepthMap: MetricDepthMap?
+    /// Geometry the base map was **estimated in** when it is a cropped working-frame estimate
+    /// (`nil` = restored full-frame base that can be re-cropped for any geometry). A cropped
+    /// estimate is only valid for the same crop aspect/orientation; an aspect/guide change drops
+    /// it so the next render re-estimates depth on the new working frame (never mis-crops it).
+    private(set) var baseDepthGeometry: CaptureCropGeometry?
     private(set) var depthSourceLabel = "Preparing…"
     /// Live Depth Pro 2 runtime snapshot (load state, ms, source, memory estimate).
     private(set) var depthRuntime = DepthEngineRuntimeSnapshot.idle
@@ -419,6 +430,7 @@ final class DarkroomState {
         cameraMode = snapshot.cameraMode
         selectedAspectRatio = snapshot.aspectRatio
         exportOrientation = snapshot.exportOrientation
+        refreshDerivedDepthView()
         applyLabSettings(snapshot.filmLab)
         if renderedImage == nil, let aspect = snapshotDisplayAspect(snapshot) {
             imageAspectRatio = CGFloat(aspect)
@@ -588,6 +600,8 @@ final class DarkroomState {
         pendingCapturePreviewImage = nil
         isAwaitingCaptureSession = false
         depthMap = nil
+        baseDepthMap = nil
+        baseDepthGeometry = nil
         depthSourceLabel = "Preparing…"
         recordedDepthTelemetry = nil
         refinedDepthPreview = nil
@@ -622,6 +636,10 @@ final class DarkroomState {
         isAwaitingCaptureSession = false
         activeSessionId = record.id
         activeRecord = record
+        // Reset any previous session's full-resolution dims so the derived depth view resolves
+        // against THIS record's pixel size until `preparePreviewSource` refreshes them.
+        fullPixelWidth = 0
+        fullPixelHeight = 0
         activeSourceData = loaded.sourceData
         activeCompanionData = loaded.companionData
         activeSourceFormat = record.sourceFormat
@@ -648,7 +666,19 @@ final class DarkroomState {
         if let map = restoredDepth, map.source == .heuristicFallback, modelInstaller.isReady {
             restoredDepth = nil
         }
+        // The loaded map is the immutable base; the cropped view is derived fresh for the open
+        // session's crop geometry (never chain-cropped from a previous view). A persisted map
+        // whose aspect/orientation already matches the open crop is a cropped working-frame
+        // estimate (tagged with this geometry so an aspect/guide change re-estimates); otherwise
+        // it is a legacy full-frame map that `derivedCroppedDepthMap` crops fresh per render.
+        baseDepthMap = restoredDepth
+        baseDepthGeometry = nil
         depthMap = restoredDepth
+        if let restoredDepth, let geometry = activeCropGeometry,
+           restoredDepth.matchesCroppedFrame(geometry), !Self.isFullFrameCrop(geometry) {
+            baseDepthGeometry = geometry
+        }
+        refreshDerivedDepthView(scheduleReEstimate: false)
         depthSourceLabel = restoredDepth.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
         recordedDepthTelemetry = record.depthTelemetry
         refinedDepthPreview = nil
@@ -703,7 +733,7 @@ final class DarkroomState {
     /// depth on imported photos and caches it for every later edit).
     private func preparePreviewSource(generation: Int) async {
         guard let coordinator, let payload = makePayload() else { return }
-        if depthMap == nil {
+        if baseDepthMap == nil {
             isEstimatingDepth = true
         }
         do {
@@ -738,6 +768,9 @@ final class DarkroomState {
         selectedLensId = lens.id
         let range = CameraControlState.apertureRange(for: lens)
         aperture = min(max(lens.defaultAperture, range.lowerBound), range.upperBound)
+        // Keep the derived depth view aligned with the displayed crop while the debounced render
+        // is in flight (tap-to-focus sampling in the debounce window uses `depthMap`).
+        refreshDerivedDepthView()
         haptics.play(.lensDetent)
     }
 
@@ -757,6 +790,7 @@ final class DarkroomState {
     func selectLensNone() {
         guard selectedLensId != CameraNoneSelection.id else { return }
         selectedLensId = CameraNoneSelection.id
+        refreshDerivedDepthView()
         haptics.play(.manualTick)
     }
 
@@ -838,6 +872,9 @@ final class DarkroomState {
             depthMapPreviewImage = nil
             return
         }
+        // Make sure a tagged cropped estimate is still valid for the displayed crop before the
+        // fallback view is derived from it.
+        refreshDerivedDepthView(scheduleReEstimate: false)
         let map = refinedDepthPreview ?? fallbackCroppedDepthPreview()
         guard let map else {
             depthMapPreviewImage = nil
@@ -851,21 +888,75 @@ final class DarkroomState {
     }
 
     private func fallbackCroppedDepthPreview() -> MetricDepthMap? {
-        guard let map = depthMap, map.width > 0, map.height > 0 else { return nil }
-        guard let geometry = activeCropGeometry else { return map }
-        if map.matchesCroppedFrame(geometry) {
-            return map
-        }
-        let longEdge = max(geometry.outputWidth, geometry.outputHeight)
-        let scale = min(1.0, Double(DepthMapVisualizer.maximumLongEdge) / Double(max(longEdge, 1)))
-        let width = max(Int((Double(geometry.outputWidth) * scale).rounded()), 1)
-        let height = max(Int((Double(geometry.outputHeight) * scale).rounded()), 1)
+        guard let base = baseDepthMap, base.width > 0, base.height > 0 else { return nil }
+        guard let geometry = activeCropGeometry else { return base }
+        // Always derive from the immutable base (never from a previously cropped view).
+        let derived = MasterRenderCoordinator.derivedCroppedDepthMap(base, geometry: geometry)
+        let longEdge = max(derived.width, derived.height)
+        guard longEdge > DepthMapVisualizer.maximumLongEdge else { return derived }
+        let scale = Double(DepthMapVisualizer.maximumLongEdge) / Double(max(longEdge, 1))
+        let width = max(Int((Double(derived.width) * scale).rounded()), 1)
+        let height = max(Int((Double(derived.height) * scale).rounded()), 1)
         return AspectCropper.cropDepthMap(
-            map,
+            base,
             geometry: geometry,
             outputWidth: width,
             outputHeight: height
         )
+    }
+
+    /// Recomputes the cropped `depthMap` view for the open session's active crop geometry from the
+    /// immutable `baseDepthMap`. Pure derivation — repeated calls for the same geometry return
+    /// identical dimensions and never shrink the base (Stage 10C Bug 1).
+    ///
+    /// A base tagged as a **cropped working-frame estimate** (`baseDepthGeometry != nil`) is only
+    /// valid while the displayed crop geometry keeps the same aspect/orientation. When an aspect /
+    /// guide change makes it mismatch, the cropped estimate cannot cover the new crop — it is
+    /// dropped (with its stale derived state cleared) so the coordinator estimates depth fresh on
+    /// the new working frame; `runPreview` / `exportToPhotos` call this before rendering so a
+    /// mismatched estimate is never consumed. External geometry edits schedule a re-render when
+    /// `scheduleReEstimate` is true.
+    func refreshDerivedDepthView(scheduleReEstimate: Bool = true) {
+        guard let base = baseDepthMap else {
+            depthMap = nil
+            return
+        }
+        guard let geometry = activeCropGeometry else {
+            depthMap = base
+            return
+        }
+        if baseDepthGeometry != nil {
+            if base.matchesCroppedFrame(geometry) {
+                depthMap = base
+            } else {
+                baseDepthMap = nil
+                baseDepthGeometry = nil
+                depthMap = nil
+                refinedDepthPreview = nil
+                renderedFocusDistanceMeters = nil
+                recordedDepthTelemetry = nil
+                depthMapPreviewImage = nil
+                depthSourceLabel = "Preparing…"
+                if activeSessionId != nil {
+                    isEstimatingDepth = true
+                    if scheduleReEstimate {
+                        schedulePreview(debounceMilliseconds: 0)
+                    }
+                }
+            }
+            return
+        }
+        depthMap = MasterRenderCoordinator.derivedCroppedDepthMap(base, geometry: geometry)
+    }
+
+    /// `true` when the crop geometry's working frame is the full upright sensor frame (no zoom, no
+    /// aspect crop, no rotation): a fresh estimate on it covers the whole frame and can be treated
+    /// as a full-frame base; any other geometry produces a cropped working-frame estimate.
+    private static func isFullFrameCrop(_ geometry: CaptureCropGeometry) -> Bool {
+        let rect = geometry.normalizedRect
+        return geometry.rotationSteps == 0
+            && abs(rect.origin.x) < 1e-6 && abs(rect.origin.y) < 1e-6
+            && abs(rect.width - 1.0) < 1e-6 && abs(rect.height - 1.0) < 1e-6
     }
 
     /// Binds any of the 23 calibrated film stocks by `FilmStockProfile.id` (stocks 5–23 included).
@@ -1194,7 +1285,7 @@ final class DarkroomState {
             ?? launchSnapshot?.physicalCameraBaseFocalMm
             ?? targetFocal
         let hasRaw = activeSourceFormat == .dng
-        let hasDepth = depthMap != nil || activeRecord?.depthSource != nil
+        let hasDepth = baseDepthMap != nil || activeRecord?.depthSource != nil
         let sidecars: CineGlassAdjustmentPayload.SidecarAvailability = {
             switch (hasRaw, hasDepth) {
             case (true, true): return .rawAndDepth
@@ -1251,6 +1342,10 @@ final class DarkroomState {
               let source = previewSource else {
             return
         }
+        // Drop a tagged cropped depth estimate that no longer matches the displayed crop BEFORE
+        // rendering — the coordinator then estimates depth fresh on the new working frame in this
+        // same pass (a mismatched cropped estimate is never consumed by the optical pipeline).
+        refreshDerivedDepthView(scheduleReEstimate: false)
         // Lens: None / Film: None still renders — placeholder profiles carry the request ABI and
         // the explicit `applyOptical` / `applyFilm` flags skip the bypassed stages.
         guard let lens = selectedLens ?? lenses.first ?? lensCatalog.first,
@@ -1276,7 +1371,9 @@ final class DarkroomState {
                 linearRGB: source.rgb,
                 width: source.width,
                 height: source.height,
-                depthMap: depthMap,
+                // Always hand the IMMUTABLE base depth map to the coordinator — it derives the
+                // cropped working view fresh for this render (never a chain-cropped map).
+                depthMap: baseDepthMap,
                 metadata: nil,
                 request: request
             )
@@ -1286,7 +1383,7 @@ final class DarkroomState {
             }
             let telemetry = await currentDepthTelemetry(
                 for: result.depthMap,
-                reusingCachedDepth: depthMap != nil
+                reusingCachedDepth: baseDepthMap != nil
             )
             guard generation == previewGeneration, !Task.isCancelled, activeSessionId == sessionId else {
                 return
@@ -1344,15 +1441,22 @@ final class DarkroomState {
     }
 
     /// Stores a freshly estimated depth map (first render of an imported photo) in memory, samples
-    /// the focus distance readout, and caches it on disk for every later edit.
-    private func absorbDepth(
+    /// the focus distance readout, caches it on disk for every later edit, and unloads the resident
+    /// Depth Pro 2 CoreML model as soon as the computed map is cached.
+    ///
+    /// `map` is the render's derived cropped view. It is adopted as the new immutable `baseDepthMap`
+    /// ONLY when no base exists yet; a cropped view of an existing base is never written back over
+    /// the base (Stage 10C Bug 1 — no recursive 1/cropZoom shrink). A freshly adopted estimate is
+    /// tagged with the geometry it was estimated in (`baseDepthGeometry`), so an aspect/guide
+    /// change re-estimates rather than mis-cropping the cropped estimate.
+    func absorbDepth(
         _ map: MetricDepthMap?,
         sessionId: UUID,
         telemetry: DepthSessionTelemetry? = nil
     ) {
         isEstimatingDepth = false
         guard let map else {
-            depthSourceLabel = depthMap.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
+            depthSourceLabel = baseDepthMap.map { Self.depthSourceLabel(for: $0.source) } ?? "Preparing…"
             return
         }
         depthSourceLabel = Self.depthSourceLabel(for: map.source)
@@ -1361,22 +1465,45 @@ final class DarkroomState {
             recordedDepthTelemetry = telemetry
         }
         let telemetryChanged = telemetry != nil && telemetry != previousTelemetry
-        let needsCache = depthMap == nil
-            || depthMap?.source != map.source
-            || depthMap?.width != map.width
-            || depthMap?.height != map.height
-        guard needsCache || telemetryChanged else { return }
-        if needsCache {
-            depthMap = map
+        let adoptedFreshBase = baseDepthMap == nil
+        if adoptedFreshBase {
+            baseDepthMap = map
+            // A fresh estimate on a cropped working frame is tagged with its estimate geometry
+            // (so an aspect/guide change drops + re-estimates); an estimate on the full upright
+            // sensor frame is a full-frame base (`nil`) that can be re-cropped for any geometry.
+            baseDepthGeometry = activeCropGeometry.flatMap { Self.isFullFrameCrop($0) ? nil : $0 }
+        }
+        let previousDerived = depthMap
+        refreshDerivedDepthView()
+        let derivedChanged = depthMap?.width != previousDerived?.width
+            || depthMap?.height != previousDerived?.height
+            || depthMap?.source != previousDerived?.source
+        if adoptedFreshBase || derivedChanged {
             refreshFocusDistanceFromDepth()
         }
+        guard adoptedFreshBase || telemetryChanged else { return }
         let telemetryToPersist = recordedDepthTelemetry
+        let baseToPersist = baseDepthMap
         Task { [weak self] in
+            guard let baseToPersist else { return }
             try? await self?.sessionStore.storeDepthMap(
                 id: sessionId,
-                depthMap: map,
+                depthMap: baseToPersist,
                 telemetry: telemetryToPersist
             )
+        }
+        // Bug 4: the computed depth map is now cached for the open session — unload the resident
+        // Depth Pro 2 CoreML model immediately (~820 MB RAM reclaimed; it reloads only if a new
+        // photo without a cached depth map is opened).
+        if adoptedFreshBase, let baseToPersist,
+           baseToPersist.source == .depthPro2Global || baseToPersist.source == .depthPro2Tiled {
+            let estimator = DepthPro2CoreMLEstimator.shared
+            Task { [weak self] in
+                await estimator.unloadModel()
+                let snapshot = await estimator.runtimeSnapshot()
+                guard let self else { return }
+                self.depthRuntime = snapshot
+            }
         }
     }
 
@@ -1415,7 +1542,7 @@ final class DarkroomState {
                     record: updated,
                     previewURL: previewURL ?? sessions[index].previewURL,
                     totalBytes: sessions[index].totalBytes,
-                    hasDepth: sessions[index].hasDepth || depthMap != nil
+                    hasDepth: sessions[index].hasDepth || baseDepthMap != nil
                 )
             } else {
                 await refreshLibrary()
@@ -1462,12 +1589,23 @@ final class DarkroomState {
             return
         }
         ActionBreadcrumb.write("export:prepare")
+        // Drop a tagged cropped depth estimate that no longer matches the export crop BEFORE the
+        // export render — the coordinator then estimates depth fresh for the export geometry (a
+        // mismatched cropped estimate is never baked into the Photos export).
+        refreshDerivedDepthView(scheduleReEstimate: false)
         let exportCap = MemoryBudgetMonitor.fullExportWorkingLongEdge(
             totalPhysicalBytes: MemoryBudgetMonitor.current().totalPhysicalBytes
         )
+        let bypassFlags = Self.renderBypassFlags(lensID: selectedLensId, filmStockID: selectedFilmStockId)
+        let activePipeline = MasterRenderCoordinator.resolvedPipelineTag(
+            mode: pipelineMode,
+            applyOptical: bypassFlags.applyOptical,
+            applyFilm: bypassFlags.applyFilm,
+            filmEngineVersion: FilmEngineVersion.current
+        )
         AppSessionLogger.shared.log(
             .export,
-            "export:start session=\(sessionId.uuidString) lens=\(lens.id) aperture=\(String(format: "f/%.1f", aperture)) stock=\(stock.id) source=\(fullPixelWidth)x\(fullPixelHeight) tier=fullCinemaExport cap=\(exportCap)px cachedDepth=\(depthMap != nil) pipeline=\(pipelineMode.pipelineTag)",
+            "export:start session=\(sessionId.uuidString) lens=\(lens.id) aperture=\(String(format: "f/%.1f", aperture)) stock=\(stock.id) source=\(fullPixelWidth)x\(fullPixelHeight) tier=fullCinemaExport cap=\(exportCap)px cachedDepth=\(baseDepthMap != nil) pipeline=\(activePipeline)",
             flushImmediately: true
         )
         // Upgrade a low-resolution preview depth cache to the export bucket when the user selected
@@ -1487,7 +1625,7 @@ final class DarkroomState {
         // full-resolution Metal textures when no depth re-estimate is needed: CoreML RAM never
         // overlaps the optical/film render heaps. When upgrading, the model stays loaded for the
         // coordinator's export-resolution pass and is unloaded right after the guided pass.
-        if depthMap != nil && !upgradeDepthForExport {
+        if baseDepthMap != nil && !upgradeDepthForExport {
             let estimator = DepthPro2CoreMLEstimator.shared
             await estimator.unloadModel()
             depthRuntime = await estimator.runtimeSnapshot()
@@ -1524,7 +1662,8 @@ final class DarkroomState {
             let result = try await coordinator.render(
                 payload: payload,
                 request: request,
-                cachedDepthMap: upgradeDepthForExport ? nil : depthMap,
+                // Always pass the immutable base map; the coordinator derives the export crop view.
+                cachedDepthMap: upgradeDepthForExport ? nil : baseDepthMap,
                 progress: { [weak self] event in
                     Task { @MainActor [weak self] in
                         self?.handleExportProgress(event, generation: generation)
@@ -1538,22 +1677,18 @@ final class DarkroomState {
                 "export:rendered \(result.width)x\(result.height) depth=\(result.depthSource?.rawValue ?? "none") optical=\(Int(result.opticalMilliseconds.rounded()))ms film=\(Int(result.filmMilliseconds.rounded()))ms total=\(Int(result.totalMilliseconds.rounded()))ms pipeline=\(result.pipelineTag)",
                 flushImmediately: true
             )
-            let storedDepthNeedsUpdate: Bool = {
-                guard let map = result.depthMap else { return false }
-                if depthMap == nil || upgradeDepthForExport { return true }
-                guard let existing = depthMap else { return true }
-                return map.width != existing.width
-                    || map.height != existing.height
-                    || map.source != existing.source
-            }()
-            if let map = result.depthMap, storedDepthNeedsUpdate {
-                let previousDepth = depthMap
-                let wasUpgrade = upgradeDepthForExport || previousDepth == nil
-                depthMap = map
+            // The export result's depth map is either a derived view of the cached base or a fresh
+            // estimate (`upgradeDepthForExport` / no base yet). Adopt a fresh estimate as the new
+            // immutable base; never overwrite the base with a derived cropped view.
+            let wasFreshDepthEstimate = upgradeDepthForExport || baseDepthMap == nil
+            if let map = result.depthMap, wasFreshDepthEstimate {
+                baseDepthMap = map
+                baseDepthGeometry = activeCropGeometry.flatMap { Self.isFullFrameCrop($0) ? nil : $0 }
                 depthSourceLabel = Self.depthSourceLabel(for: map.source)
                 if let telemetry = await currentDepthTelemetry(for: map, reusingCachedDepth: false) {
                     recordedDepthTelemetry = telemetry
                 }
+                refreshDerivedDepthView()
                 refreshFocusDistanceFromDepth()
                 refreshDepthMapPreviewImage()
                 try? await sessionStore.storeDepthMap(
@@ -1563,11 +1698,11 @@ final class DarkroomState {
                 )
                 // A freshly estimated / upgraded export depth map is now cached; drop CoreML RAM
                 // before encoding / saving the 24 MP master.
-                if wasUpgrade {
-                    let estimator = DepthPro2CoreMLEstimator.shared
-                    await estimator.unloadModel()
-                    depthRuntime = await estimator.runtimeSnapshot()
-                }
+                let estimator = DepthPro2CoreMLEstimator.shared
+                await estimator.unloadModel()
+                depthRuntime = await estimator.runtimeSnapshot()
+            } else if result.depthMap != nil {
+                refreshDerivedDepthView()
             }
             ActionBreadcrumb.write("export:encode")
             let printerLights = result.filmRender?.timing.printerLightsRGB
@@ -1737,7 +1872,7 @@ final class DarkroomState {
     /// than the resolved export bucket (e.g. cached 640×360 preview → selected 896×512 / 1138×640
     /// export) and must be re-estimated during export instead of upsampled 6×–10×.
     private func shouldUpgradeDepthForExport() -> Bool {
-        guard let map = depthMap,
+        guard let map = baseDepthMap,
               map.source == .depthPro2Global || map.source == .depthPro2Tiled else {
             return false
         }
@@ -1812,9 +1947,12 @@ final class DarkroomState {
     /// Native aspect guide of the lens the session was CAPTURED with. `.native` working aspect
     /// resolves against this guide so retroactive lens swaps update the optical rendering without
     /// ever reframing the captured crop or its depth alignment.
+    ///
+    /// A capture with `Lens: None` (Normal mode default) uses the iPhone sensor-native 4:3 guide —
+    /// it must never be re-cropped to a 3:2 lens guide when reopened in the Darkroom.
     private var capturedLensNativeGuide: String {
         let capturedID = activeRecord?.captureMetadata.lensID ?? activeBaseMetadata?.lensID
-        if let capturedID,
+        if let capturedID, !CameraNoneSelection.isNone(capturedID),
            let lens = lensCatalog.first(where: { $0.id == capturedID })
             ?? lenses.first(where: { $0.id == capturedID }) {
             return lens.aspectRatioGuide
@@ -1822,7 +1960,9 @@ final class DarkroomState {
         if let guide = launchSnapshot?.lensNativeGuide, !guide.isEmpty {
             return guide
         }
-        return selectedLens?.aspectRatioGuide ?? "3:2"
+        // Captured with Lens: None (Normal default) / unknown / blank lens id → sensor-native 4:3
+        // (a Normal 4:3 capture must never be re-cropped to a 3:2 lens guide).
+        return "4:3"
     }
 
     /// Display aspect (width ÷ height) of the upright cropped working frame for the open session.
@@ -1997,14 +2137,14 @@ final class DarkroomState {
             }
             return DepthEngineRuntimeSnapshot.depthBadgeText(tier: tier, function: function, inferenceMs: nil)
         case .failed:
-            return depthMap?.source == .avDepthData || depthRuntime.lastDepthSource == .avDepthData
+            return baseDepthMap?.source == .avDepthData || depthRuntime.lastDepthSource == .avDepthData
                 ? "AVDepthData"
                 : "Fallback"
         case .unloaded:
             if isEstimatingDepth {
                 return "Depth Pro 2 · Running…"
             }
-            if let source = depthMap?.source ?? depthRuntime.lastDepthSource {
+            if let source = baseDepthMap?.source ?? depthRuntime.lastDepthSource {
                 switch source {
                 case .depthPro2Tiled, .depthPro2Global:
                     if let recorded = recordedDepthTelemetry, recorded.isDepthPro2 {

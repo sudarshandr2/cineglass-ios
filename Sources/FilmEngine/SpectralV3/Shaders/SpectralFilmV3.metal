@@ -38,7 +38,7 @@ struct SpectralV3Uniforms {
     float4 couplerRow2; // xyz=row2
     float4 printTone;   // x=filterWarmth, y=filterTint, z=printGamma, w=printMidTone fraction
     float4 printRange;  // x=printDMin, y=printDMax, z=paperBlack, w=fadeLift
-    float4 printLook;   // x=saturation, y/z/w=reserved
+    float4 printLook;   // x=saturation, y/z/w=inputBalanceRGB film balance gain (1 = identity)
     float4 halation;    // x=threshold, y=strength, z=wideSigmaPx, w=coreSigmaPx
     float4 halationTint;// xyz=tint, w=reserved
     float4 grain;       // x=sigma, y=scale, z=dyeCloudSize, w=reserved
@@ -213,6 +213,11 @@ kernel void spectralV3PointKernel(
     }
     bool mono = (u.dimensions.w & 1u) != 0u;
     float3 rgb = max(v3Sanitize3(scene.read(gid).rgb), float3(0.0f));
+
+    // 0. Film balance gain (tungsten-balance compensation): cancels the CAT16 warm bias of the
+    //    shared V2 prepare step for tungsten-balanced stocks so 500T prints balanced vs 250D.
+    float3 balanceGain = clamp(v3Sanitize3(u.printLook.yzw), float3(0.05f), float3(8.0f));
+    rgb *= balanceGain;
 
     // 1. Scene-linear -> emulsion log-exposure (+EV offset, channel crosstalk).
     float ev = clamp(u.exposure.x, -8.0f, 8.0f);

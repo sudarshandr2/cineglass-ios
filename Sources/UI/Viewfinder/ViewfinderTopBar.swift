@@ -149,7 +149,7 @@ struct ViewfinderTopBar: View {
     private var aspectCaption: String {
         let ratio: String = {
             if appState.selectedAspectRatio == .native {
-                return appState.selectedLens?.aspectRatioGuide ?? "3:2"
+                return appState.activeLensNativeGuide
             }
             return appState.selectedAspectRatio.label
         }()
@@ -164,7 +164,7 @@ struct ViewfinderTopBar: View {
         let option = appState.selectedAspectRatio
         let guide: String = {
             if option == .native {
-                let native = appState.selectedLens?.aspectRatioGuide ?? "3:2"
+                let native = appState.activeLensNativeGuide
                 return "Lens native, \(native)"
             }
             return option.accessibilityName

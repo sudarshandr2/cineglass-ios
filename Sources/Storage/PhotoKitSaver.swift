@@ -568,6 +568,10 @@ actor PhotoKitSaver {
         guard let input = inputBox.value else {
             throw PhotoKitSaveError.saveFailed("Photos did not provide an editable input for this asset.")
         }
+        // Photos rejects non-JPEG edit output with PHPhotosErrorDomain 3302 (invalidResource).
+        guard encodedUniformTypeIdentifier(for: jpegData) == UTType.jpeg.identifier else {
+            throw PhotoKitSaveError.encodingFailed
+        }
         let output = PHContentEditingOutput(contentEditingInput: input)
         output.adjustmentData = PHAdjustmentData(
             formatIdentifier: CineGlassAdjustmentPayload.formatIdentifier,
@@ -582,27 +586,63 @@ actor PhotoKitSaver {
     }
 
     /// Transcodes rendered output bytes (HEIC/HEIF or JPEG) into the **JPEG** payload that
-    /// `PHContentEditingOutput.renderedContentURL` requires (PhotoKit rejects HEIC with 3300).
-    /// Metadata and color profile are preserved through ImageIO.
+    /// `PHContentEditingOutput.renderedContentURL` requires (PhotoKit rejects HEIC with 3300 and
+    /// invalid edit output with 3302).
+    ///
+    /// The image is decoded with its EXIF orientation baked in (Apple requires edited content to
+    /// be upright with orientation "up") and re-encoded as a clean JPEG carrying only
+    /// `kCGImagePropertyOrientation = 1` — never copying HEIC-specific source property
+    /// dictionaries that can produce an invalid edit resource (`PHPhotosErrorDomain` 3302).
     nonisolated static func makeEditJPEGData(from data: Data) throws -> Data {
         guard !data.isEmpty else { throw PhotoKitSaveError.encodingFailed }
-        if encodedUniformTypeIdentifier(for: data) == UTType.jpeg.identifier {
-            return data
-        }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw PhotoKitSaveError.encodingFailed
         }
-        let properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let sourceProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let sourceOrientation = (sourceProperties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // JPEGs pass through verbatim only when already upright with orientation 1; a rotated
+        // JPEG (imported / external) is baked upright and re-encoded clean like HEIC input.
+        if encodedUniformTypeIdentifier(for: data) == UTType.jpeg.identifier, sourceOrientation == 1 {
+            return data
+        }
+        let image = try uprightEditImage(from: source)
+        let properties: [CFString: Any] = [kCGImagePropertyOrientation: 1]
         guard let jpeg = encode(
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
             quality: 0.95
-        ) else {
+        ),
+              encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier else {
             throw PhotoKitSaveError.encodingFailed
         }
         return jpeg
+    }
+
+    /// Decodes the source image with any EXIF orientation applied (upright pixels), preferring the
+    /// full-resolution image when already upright and ImageIO's transform-aware thumbnail path
+    /// otherwise.
+    nonisolated private static func uprightEditImage(from source: CGImageSource) throws -> CGImage {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        if orientation == 1, let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return image
+        }
+        let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxPixelSize = max(max(pixelWidth, pixelHeight), 1)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        // A rotated source must be baked upright; never fall back to un-rotated pixels with
+        // orientation 1 (that would emit a sideways edit).
+        guard let transformed = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw PhotoKitSaveError.encodingFailed
+        }
+        return transformed
     }
 
     /// Reads the `PHAdjustmentData` recipe for a Photos asset and resolves the vault sidecar

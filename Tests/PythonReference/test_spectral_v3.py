@@ -9,6 +9,7 @@ the explicit ``SpectralStockParams(...)`` literals in
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from pathlib import Path
@@ -65,6 +66,7 @@ def _stock(**overrides):
         couplerRow2=list(_COUPLER_ROWS[2]),
         printFilterWarmth=-0.006,
         printFilterTint=0.0015,
+        inputBalanceRGB=[1.0, 1.0, 1.0],
         printGamma=2.90,
         printMidTone=0.282,
         printDMin=0.045,
@@ -90,7 +92,13 @@ def _stock(**overrides):
 
 # Mirrors Sources/FilmEngine/SpectralV3/SpectralFilmV3Stocks.swift 1:1.
 STOCKS = {
-    "vision3_500t_2383": _stock(id="vision3_500t_2383"),
+    # Vision3 500T is tungsten-balanced: its cool `inputBalanceRGB` gain cancels the CAT16 warm
+    # bias of the shared V2 prepare step (D65 scene → 3200K balance) so 500T prints balanced
+    # relative to daylight 250D instead of a heavy orange cast with warm-brown lifted shadows.
+    "vision3_500t_2383": _stock(
+        id="vision3_500t_2383",
+        inputBalanceRGB=[0.742, 1.073, 1.529],
+    ),
     "vision3_250d_2383": _stock(
         id="vision3_250d_2383",
         negativeGamma=0.61,
@@ -365,6 +373,13 @@ def make_uniforms(
     h_strength = params["halationStrength"] if halation_strength is None else halation_strength
     g_scale = params["grainScale"] if grain_scale is None else grain_scale
     sat = params["saturation"] if saturation is None else saturation
+    balance = list(params.get("inputBalanceRGB", [1.0, 1.0, 1.0]))
+    while len(balance) < 3:
+        balance.append(1.0)
+    balance_gain = [
+        min(max(float(balance[i]), 0.05), 8.0) if math.isfinite(float(balance[i])) else 1.0
+        for i in range(3)
+    ]
     ev = ev_offset if math.isfinite(ev_offset) else 0.0
     stock_warmth = float(params["printFilterWarmth"])
     stock_tint = float(params["printFilterTint"])
@@ -404,7 +419,7 @@ def make_uniforms(
             max(params["paperBlack"], 0.0),
             max(params["fadeLift"], 0.0),
         ],
-        "printLook": [max(sat, 0.0), 0.0, 0.0, 0.0],
+        "printLook": [max(sat, 0.0), balance_gain[0], balance_gain[1], balance_gain[2]],
         "halation": [params["halationThreshold"], max(h_strength, 0.0), wide_sigma, core_sigma],
         "halationTint": list(params["halationTint"][:3]) + [0.0],
         "grain": [max(params["grainSigma"], 0.0), max(g_scale, 0.0), max(params["grainDyeCloudSize"], 1.0), 0.0],
@@ -447,6 +462,9 @@ def print_density(density_delta, u):
 def point_transform_uniform(rgb, u):
     scene = np.maximum(np.asarray(rgb, dtype=np.float64), 0.0)
     scene = sanitize(scene)
+    # Film balance gain (tungsten-balance compensation) applied before log exposure.
+    gain = np.clip(sanitize(np.asarray(u["printLook"][1:4], dtype=np.float64)), 0.05, 8.0)
+    scene = scene * gain
     mono = (u["dimensions"][3] & 1) != 0
     ev = min(max(u["exposure"][0], -8.0), 8.0)
     exposed_linear = scene * (2.0 ** ev)
@@ -497,6 +515,39 @@ def point_transform_uniform(rgb, u):
     if mono:
         linear = np.repeat(luma(linear)[..., None], 3, axis=-1)
     return np.clip(sanitize(linear), 0.0, 1.0)
+
+
+# D65 reference scene chromaticity for a white-balanced camera frame (the shared CAT16 prepare
+# step's gray-world illuminant estimate) and the typical mid-grey adapting luminance used by
+# `LabTimingEngine.adaptationDegree`.
+D65_SCENE_XY = (0.3127, 0.3290)
+REFERENCE_ADAPTING_LUMINANCE = 18.0
+
+
+def cat16_balance_input(stock_id: str, rgb) -> np.ndarray:
+    """Applies the shared Film V2 CAT16 prepare balance (scene D65 → stock `balanceKelvin`)
+    exactly like `LabTimingEngine.cat16Params` / `FilmPipeline.preparePhase`."""
+    import ref_film_v2 as film_ref
+
+    path = FILM_STOCKS_DIR / f"{stock_id}.json"
+    if not path.exists():
+        path = FILM_STOCKS_DIR / "catalog" / f"{stock_id}.json"
+    stock = json.loads(path.read_text(encoding="utf-8"))
+    matrix, _ = film_ref.cat16_matrix(
+        D65_SCENE_XY,
+        float(stock["balanceKelvin"]),
+        float(stock["cat16DegreeFactor"]),
+        REFERENCE_ADAPTING_LUMINANCE,
+    )
+    return np.asarray(rgb, dtype=np.float64) @ matrix.T
+
+
+def pipeline_input(stock_id: str, rgb) -> np.ndarray:
+    """Real pipeline input to the V3 point transform: stocks with a tungsten-balance gain are
+    evaluated after the shared CAT16 prepare balance (the warm bias that gain compensates)."""
+    if STOCKS[stock_id]["inputBalanceRGB"] != [1.0, 1.0, 1.0]:
+        return cat16_balance_input(stock_id, rgb)
+    return np.asarray(rgb, dtype=np.float64)
 
 
 def point_transform(params: dict, rgb, width: int = 64, ev_offset: float = 0.0,
@@ -694,7 +745,9 @@ def test_neutral_grey_balance(stock_id):
     params = STOCKS[stock_id]
     stops = np.array([0.05, 0.18, 0.5, 1.0, 4.0])
     rgb = np.repeat(stops[:, None], 3, axis=1)
-    out = point_transform(params, rgb, width=8)
+    # Stocks with a tungsten-balance gain (500T) are checked on the real pipeline path after the
+    # shared CAT16 prepare balance; unit-gain stocks stay on the direct neutral point transform.
+    out = point_transform(params, pipeline_input(stock_id, rgb), width=8)
     for index, level in enumerate(stops):
         channels = out[index]
         assert np.all(np.isfinite(channels))
@@ -718,6 +771,45 @@ def test_neutral_grey_balance(stock_id):
         assert 0.38 < mid_srgb < 0.62
 
 
+def test_500t_tungsten_balance_relative_to_250d():
+    """Vision3 500T (tungsten-balanced) must print balanced relative to daylight 250D after the
+    shared CAT16 prepare step — not the pre-fix heavy orange cast with warm-brown lifted shadows."""
+    t_params = STOCKS["vision3_500t_2383"]
+    d_params = STOCKS["vision3_250d_2383"]
+    # The compensation is a real cool gain (blue > green > red) that cancels the CAT16 warm bias.
+    gain = t_params["inputBalanceRGB"]
+    assert gain[2] > gain[1] > gain[0] > 0.0
+    assert 0.6 < gain[0] < 1.0 and 1.0 < gain[1] < 1.2 and 1.3 < gain[2] < 1.8
+
+    mid = np.array([[0.18, 0.18, 0.18]])
+    t_mid = point_transform(t_params, cat16_balance_input("vision3_500t_2383", mid), width=4)[0]
+    d_mid = point_transform(d_params, cat16_balance_input("vision3_250d_2383", mid), width=4)[0]
+    t_chroma = float(t_mid.max() - t_mid.min())
+    d_chroma = float(d_mid.max() - d_mid.min())
+    t_ratio = float(t_mid[0] / max(t_mid[2], 1e-6))
+    d_ratio = float(d_mid[0] / max(d_mid[2], 1e-6))
+    # 500T prints balanced (tiny warm-neutral trim) instead of a saturated orange cast...
+    assert t_chroma < 0.02, f"500T still warm/orange at mid-grey: {t_mid}"
+    assert 0.9 < t_ratio < 1.2, f"500T mid-grey not tungsten-balanced: {t_mid}"
+    # ...while daylight 250D keeps its mild warm bias → 500T is the cooler tungsten balance.
+    assert d_ratio > 1.3 and d_chroma > 0.03, f"250D daylight warm bias missing: {d_mid}"
+    assert t_ratio < d_ratio
+
+    # Deep shadows stay dense neutral 2383 black (no warm-brown lifted haze).
+    lows = np.repeat(np.array([0.0, 0.002, 0.05])[:, None], 3, axis=1)
+    t_low = point_transform(t_params, cat16_balance_input("vision3_500t_2383", lows), width=8)
+    t_luma = luma(t_low)
+    assert float(t_luma[1]) < 0.004, f"500T deep shadow lifted: {t_low[1]}"
+    assert float(t_low[1].max() - t_low[1].min()) < 0.002, f"500T warm-brown shadow cast: {t_low[1]}"
+    assert float(t_luma[2]) < 0.022, f"500T shadow haze at 0.05: {t_low[2]}"
+    assert float(t_low[2].max() - t_low[2].min()) < 0.01
+
+    # Pre-fix regression: without the balance gain the same 500T input was a heavy orange cast.
+    no_gain = dict(t_params, inputBalanceRGB=[1.0, 1.0, 1.0])
+    warm_mid = point_transform(no_gain, cat16_balance_input("vision3_500t_2383", mid), width=4)[0]
+    assert float(warm_mid.max() - warm_mid.min()) > 0.15
+
+
 def test_mid_grey_anchor_open():
     anchors = {
         "vision3_500t_2383": 0.156,
@@ -729,7 +821,11 @@ def test_mid_grey_anchor_open():
         "kodak_trix_400": 0.204,
     }
     for stock_id, anchor in anchors.items():
-        out = point_transform(STOCKS[stock_id], np.array([[0.18, 0.18, 0.18]]), width=4)
+        out = point_transform(
+            STOCKS[stock_id],
+            pipeline_input(stock_id, np.array([[0.18, 0.18, 0.18]])),
+            width=4,
+        )
         mid = float(luma(out[0]))
         assert 0.14 < mid < 0.285, f"mid-grey collapsed/blew out for {stock_id}: {mid}"
         assert abs(mid - anchor) < 0.006, f"mid-grey drifted for {stock_id}: {mid} vs {anchor}"
@@ -819,7 +915,8 @@ def test_highlight_saturation_rolloff():
 
 
 def test_dir_coupler_separation_vs_zero():
-    params = STOCKS["vision3_500t_2383"]
+    # Unit-gain daylight stock so the zero-row-sum neutral invariant holds on a neutral input.
+    params = STOCKS["vision3_250d_2383"]
     no_coupler = dict(params, couplerStrength=0.0)
     patches = np.array(
         [

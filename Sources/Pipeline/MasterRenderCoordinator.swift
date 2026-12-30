@@ -106,6 +106,30 @@ final class MasterRenderCoordinator: Sendable {
         }
     }
 
+    /// Resolves the actual active engine label for `export:start` / `capture:begin` logs from the
+    /// Lens/Film bypass flags and selected film engine — mirrors `dispatchResolved` routing so
+    /// logs never hardcode `Optical23+FilmV2` when Spectral V3, Neutral or Optical-only runs.
+    static func resolvedPipelineTag(
+        mode: PipelineMode,
+        applyOptical: Bool,
+        applyFilm: Bool,
+        filmEngineVersion: FilmEngineVersion
+    ) -> String {
+        switch mode {
+        case .filmOnly:
+            if !applyFilm && !applyOptical { return "Neutral" }
+            if !applyFilm { return PipelineMode.opticalOnly.pipelineTag }
+            return filmPipelineTag(for: .filmOnly, version: filmEngineVersion)
+        case .opticalOnly:
+            return applyOptical ? PipelineMode.opticalOnly.pipelineTag : "Neutral"
+        case .cinemaFull:
+            if !applyOptical && !applyFilm { return "Neutral" }
+            if !applyOptical { return filmPipelineTag(for: .filmOnly, version: filmEngineVersion) }
+            if !applyFilm { return PipelineMode.opticalOnly.pipelineTag }
+            return filmPipelineTag(for: .cinemaFull, version: filmEngineVersion)
+        }
+    }
+
     private func logFilmEngine(
         version: FilmEngineVersion,
         stock: FilmStockProfile,
@@ -436,11 +460,13 @@ final class MasterRenderCoordinator: Sendable {
                 longAxisCropFraction: longAxisFraction
             )
 
-            // Depth is stored in the same upright cropped coordinates as the working frame. Cached
-            // maps from older builds (full-sensor raw coordinates) are migrated exactly once.
+            // Depth is stored in the same upright cropped coordinates as the working frame. The
+            // caller passes the IMMUTABLE base depth map; the cropped working view is always
+            // derived fresh from it (never from a previously cropped map) so repeated renders can
+            // never compound-crop the map.
             let resolvedDepth: MetricDepthMap?
             if let depthMap {
-                resolvedDepth = Self.migrateCachedDepthIfNeeded(depthMap, geometry: geometry)
+                resolvedDepth = Self.derivedCroppedDepthMap(depthMap, geometry: geometry)
             } else if request.applyOptical, request.mode != .filmOnly {
                 breadcrumb?("depth")
                 resolvedDepth = try await opticalPipeline.estimateMetricDepth(
@@ -591,9 +617,14 @@ final class MasterRenderCoordinator: Sendable {
         return Self.replacingDepth(in: rendered, with: resolvedLegacyDepth ?? rendered.depthMap)
     }
 
-    /// Migrates a cached full-sensor raw-orientation depth map to the upright cropped working
-    /// frame. Maps already in cropped working coordinates pass through untouched.
-    private static func migrateCachedDepthIfNeeded(
+    /// Derives the upright cropped working-frame depth view for `geometry` from the **immutable**
+    /// base depth map (`baseDepthMap`). Maps already in cropped working coordinates pass through
+    /// untouched; full-sensor base maps are cropped fresh on every call — the derivation is pure
+    /// and deterministic, so repeated preview / refocus / lens-switch renders on the same base
+    /// always produce identical dimensions (never a compounding 1/cropZoom shrink).
+    ///
+    /// Callers must NEVER overwrite the base map with the returned view (Stage 10C Bug 1).
+    static func derivedCroppedDepthMap(
         _ map: MetricDepthMap,
         geometry: CaptureCropGeometry
     ) -> MetricDepthMap {
@@ -886,15 +917,31 @@ final class MasterRenderCoordinator: Sendable {
                 guard let spectralPipeline else {
                     throw MasterRenderError.renderingFailed("Spectral V3 pipeline is unavailable on this device.")
                 }
-                film = try await spectralPipeline.render(
+                // Run the shared V2 prepare (Light Analysis → Lab Timing → CAT16 chromatic
+                // adaptation → virtual exposure) before V3, exactly like `.cinemaFull`, so the
+                // stock balance Kelvin / tungsten-balance gain behave identically in both modes.
+                let prepared = try await filmPipeline.prepareLinearExposure(
                     linearTexture: inputTexture,
                     stock: request.stock,
-                    overrides: request.overrides,
                     metadata: metadata,
-                    pipelineTag: pipelineTag,
-                    applyEVOverride: true,
-                    onPhase: breadcrumb
+                    overrides: request.overrides,
+                    pipelineTag: pipelineTag
                 )
+                do {
+                    film = try await spectralPipeline.render(
+                        linearTexture: prepared.linearTexture,
+                        stock: request.stock,
+                        overrides: request.overrides,
+                        metadata: metadata,
+                        pipelineTag: pipelineTag,
+                        applyEVOverride: false,
+                        onPhase: breadcrumb
+                    )
+                } catch {
+                    await filmPipeline.releasePreparedInput(prepared)
+                    throw error
+                }
+                await filmPipeline.releasePreparedInput(prepared)
             } else {
                 film = try await filmPipeline.render(
                     linearTexture: inputTexture,
