@@ -129,6 +129,9 @@ struct RenderRequest: Sendable, Equatable {
     let applyOptical: Bool
     /// `false` when the Film picker is `None`: skips film stock LUT / emulsion / grain / halation.
     let applyFilm: Bool
+    /// Film engine selection for the film stage (`Standard V2` default, opt-in `Spectral V3`).
+    /// Only consulted when `applyFilm == true`; `Film: None` still bypasses both engines.
+    let filmEngineVersion: FilmEngineVersion
 
     /// Resolved `0...1` guided depth upsampler strength for this request.
     var resolvedGuidedDepthUpsampleStrength: Double {
@@ -165,7 +168,8 @@ struct RenderRequest: Sendable, Equatable {
         guidedDepthUpsampleEnabled: Bool? = nil,
         guidedDepthUpsampleStrength: Double? = nil,
         applyOptical: Bool = true,
-        applyFilm: Bool = true
+        applyFilm: Bool = true,
+        filmEngineVersion: FilmEngineVersion = .v2
     ) {
         self.mode = mode
         self.stock = stock
@@ -192,6 +196,7 @@ struct RenderRequest: Sendable, Equatable {
         self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
         self.applyOptical = applyOptical
         self.applyFilm = applyFilm
+        self.filmEngineVersion = filmEngineVersion
     }
 
     /// True when neither optical nor film effect is active (clean neutral pass-through).

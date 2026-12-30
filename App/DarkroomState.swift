@@ -1785,7 +1785,8 @@ final class DarkroomState {
             focusPointNormalized: focusNormalized,
             fullFrameFocalLength35mm: activeRecord?.physicalCameraBaseFocalMm,
             applyOptical: flags.applyOptical,
-            applyFilm: flags.applyFilm
+            applyFilm: flags.applyFilm,
+            filmEngineVersion: FilmEngineVersion.current
         )
     }
 

@@ -38,6 +38,7 @@ let package = Package(
                 "App/Assets.xcassets",
                 "Sources/Camera/Shaders",
                 "Sources/FilmEngine/Shaders",
+                "Sources/FilmEngine/SpectralV3/Shaders",
                 "Sources/OpticalEngine/Shaders",
             ],
             sources: [

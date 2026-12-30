@@ -29,6 +29,8 @@ struct ModelDownloadSheet: View {
     @State private var liveDepth = LiveDepthCoordinator.shared
     /// Darkroom depth refinement toggle (persisted, default ON).
     @State private var visionPersonMattingEnabled = VisionPersonDepthFusion.isVisionPersonMattingEnabled()
+    /// Capture / Darkroom film renderer (`Standard V2` default, `Spectral V3 (Beta)` opt-in).
+    @State private var filmEngineVersion = FilmEngineVersion.current
 
     /// Quiet grouped surfaces used across the Settings sheet.
     enum Palette {
@@ -104,6 +106,9 @@ struct ModelDownloadSheet: View {
             if !trimmedURL.isEmpty {
                 showsCustomMirror = true
             }
+        }
+        .onChange(of: filmEngineVersion) { _, newVersion in
+            FilmEngineVersion.save(newVersion)
         }
         .onChange(of: installer.downloadURLString) { _, _ in
             importErrorMessage = nil
@@ -793,6 +798,7 @@ struct ModelDownloadSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             DisclosureGroup(isExpanded: $isAdvancedExpanded) {
                 VStack(alignment: .leading, spacing: 14) {
+                    filmEngineCard
                     performancePillCard
                     compactLiveModelCard
                     manualModelInstallCard
@@ -816,6 +822,61 @@ struct ModelDownloadSheet: View {
             .padding(.horizontal, 4)
         }
         .id(ScrollAnchor.advanced)
+    }
+
+    private var filmEngineCard: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Film Engine")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.opticalWhite)
+                Text("Standard V2 is the default film renderer")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(FilmEngineVersion.allCases, id: \.self) { version in
+                    Button {
+                        filmEngineVersion = version
+                    } label: {
+                        if version == filmEngineVersion {
+                            Label(version.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(version.displayName)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(filmEngineVersion.displayName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ThemeTokens.secondaryInk)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
+                }
+            }
+            .accessibilityLabel("Film Engine")
+            .accessibilityValue(filmEngineVersion.displayName)
+            .accessibilityHint("Chooses the film renderer for captures and Darkroom exports.")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .settingsCard()
     }
 
     private var performancePillCard: some View {

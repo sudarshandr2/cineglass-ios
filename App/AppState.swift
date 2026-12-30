@@ -3021,7 +3021,8 @@ final class AppState {
             focusPointNormalized: nil,
             fullFrameFocalLength35mm: framing.physicalBaseFocalMm,
             applyOptical: applyOptical,
-            applyFilm: applyFilm
+            applyFilm: applyFilm,
+            filmEngineVersion: FilmEngineVersion.current
         )
         let result: MasterRenderResult
         do {

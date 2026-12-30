@@ -56,12 +56,14 @@ final class MasterRenderCoordinator: Sendable {
     static let shared: MasterRenderCoordinator? = try? MasterRenderCoordinator()
 
     private let filmPipeline: FilmPipeline
+    private let spectralPipeline: SpectralFilmV3Pipeline?
     private let opticalPipeline: OpticalPipeline
 
     init(
         filmPipeline: FilmPipeline? = nil,
         opticalPipeline: OpticalPipeline? = nil,
-        depthEstimator: (any DepthEstimatorProtocol)? = nil
+        depthEstimator: (any DepthEstimatorProtocol)? = nil,
+        spectralPipeline: SpectralFilmV3Pipeline? = nil
     ) throws {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw MasterRenderError.metalUnavailable
@@ -84,6 +86,48 @@ final class MasterRenderCoordinator: Sendable {
                 throw MasterRenderError.renderingFailed("OpticalPipeline: \(error.localizedDescription)")
             }
         }
+        // Spectral V3 is opt-in (default `.v2`); a missing V3 shader set never disables V2.
+        self.spectralPipeline = spectralPipeline ?? (try? SpectralFilmV3Pipeline())
+    }
+
+    /// Resolves which film engine renders the film stage. `Film: None` (`applyFilm == false`)
+    /// bypasses both V2 and V3 regardless of the persisted engine version.
+    static func resolvedFilmEngine(applyFilm: Bool, version: FilmEngineVersion) -> FilmEngineVersion? {
+        applyFilm ? version : nil
+    }
+
+    /// PhotoKit EXIF `"pipeline"` tag for the selected film engine.
+    static func filmPipelineTag(for mode: PipelineMode, version: FilmEngineVersion) -> String {
+        guard version == .v3, mode != .opticalOnly else { return mode.pipelineTag }
+        switch mode {
+        case .cinemaFull: return "Optical23+SpectralV3"
+        case .filmOnly: return "SpectralV3"
+        case .opticalOnly: return mode.pipelineTag
+        }
+    }
+
+    private func logFilmEngine(
+        version: FilmEngineVersion,
+        stock: FilmStockProfile,
+        elapsedMilliseconds: Double,
+        tier: RenderQualityTier
+    ) {
+        guard tier == .fullCinemaExport else { return }
+        let coupler: Float
+        let printGamma: Float
+        if version == .v3 {
+            let params = SpectralFilmV3Stocks.params(for: stock)
+            coupler = params.couplerStrength
+            printGamma = params.printGamma
+        } else {
+            coupler = Float(stock.dirCoupler.densityModulation)
+            printGamma = Float(stock.printStock.gammaRGB.first ?? 0)
+        }
+        AppSessionLogger.shared.log(
+            .capture,
+            "film:engine version=\(version.rawValue) stock=\(stock.id) coupler=\(String(format: "%.2f", coupler)) printGamma=\(String(format: "%.2f", printGamma)) elapsedMs=\(Int(elapsedMilliseconds.rounded()))",
+            flushImmediately: true
+        )
     }
 
     // MARK: - Public entry points
@@ -624,7 +668,8 @@ final class MasterRenderCoordinator: Sendable {
             guidedDepthUpsampleEnabled: request.guidedDepthUpsampleEnabled,
             guidedDepthUpsampleStrength: request.guidedDepthUpsampleStrength,
             applyOptical: request.applyOptical,
-            applyFilm: request.applyFilm
+            applyFilm: request.applyFilm,
+            filmEngineVersion: request.filmEngineVersion
         )
     }
 
@@ -832,20 +877,45 @@ final class MasterRenderCoordinator: Sendable {
         demosaicMilliseconds: Double,
         breadcrumb: (@Sendable (String) -> Void)?
     ) async throws -> MasterRenderResult {
+        let engine = Self.resolvedFilmEngine(applyFilm: request.applyFilm, version: request.filmEngineVersion) ?? .v2
         breadcrumb?("film")
+        let pipelineTag = Self.filmPipelineTag(for: .filmOnly, version: engine)
         let film: FilmRenderOutput
         do {
-            film = try await filmPipeline.render(
-                linearTexture: inputTexture,
-                stock: request.stock,
-                metadata: metadata,
-                overrides: request.overrides,
-                pipelineTag: PipelineMode.filmOnly.pipelineTag,
-                onPhase: breadcrumb
-            )
+            if engine == .v3 {
+                guard let spectralPipeline else {
+                    throw MasterRenderError.renderingFailed("Spectral V3 pipeline is unavailable on this device.")
+                }
+                film = try await spectralPipeline.render(
+                    linearTexture: inputTexture,
+                    stock: request.stock,
+                    overrides: request.overrides,
+                    metadata: metadata,
+                    pipelineTag: pipelineTag,
+                    applyEVOverride: true,
+                    onPhase: breadcrumb
+                )
+            } else {
+                film = try await filmPipeline.render(
+                    linearTexture: inputTexture,
+                    stock: request.stock,
+                    metadata: metadata,
+                    overrides: request.overrides,
+                    pipelineTag: pipelineTag,
+                    onPhase: breadcrumb
+                )
+            }
+        } catch let error as MasterRenderError {
+            throw error
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }
+        logFilmEngine(
+            version: engine,
+            stock: request.stock,
+            elapsedMilliseconds: film.renderMilliseconds,
+            tier: request.qualityTier
+        )
         return MasterRenderResult(
             mode: .filmOnly,
             width: film.width,
@@ -862,7 +932,7 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: 0,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + film.renderMilliseconds,
-            pipelineTag: PipelineMode.filmOnly.pipelineTag
+            pipelineTag: pipelineTag
         )
     }
 
@@ -1035,19 +1105,45 @@ final class MasterRenderCoordinator: Sendable {
         // 216 MB at the 24 MP cap) is dead once the optical engine has produced its own result;
         // release it before the finishing phase allocates its Steps 6–15 intermediates.
         await filmPipeline.releasePreparedInput(prepared)
-        // Film V2 Steps 6-15: Halation → Negative/DIR/Grain/Fade → Print → Viewing →
-        // Oklab Hunt → Dye Matrix + Export (EXIF pipeline "Optical23+FilmV2").
+        // Film stage: V2 Steps 6-15 (default) or Spectral V3 (opt-in).
+        let engine = Self.resolvedFilmEngine(applyFilm: request.applyFilm, version: request.filmEngineVersion) ?? .v2
+        let pipelineTag = Self.filmPipelineTag(for: .cinemaFull, version: engine)
         breadcrumb?("film")
         let film: FilmRenderOutput
         do {
-            film = try await filmPipeline.finishFromLinearExposure(
-                linearTexture: optical.linearTexture,
-                context: context,
-                onPhase: breadcrumb
-            )
+            if engine == .v3 {
+                guard let spectralPipeline else {
+                    throw MasterRenderError.renderingFailed("Spectral V3 pipeline is unavailable on this device.")
+                }
+                // The V2 prepare phase above already applied CAT16 + virtual exposure (including
+                // any manual negative EV), so V3 runs with `applyEVOverride: false`.
+                film = try await spectralPipeline.render(
+                    linearTexture: optical.linearTexture,
+                    stock: request.stock,
+                    overrides: request.overrides,
+                    metadata: metadata,
+                    pipelineTag: pipelineTag,
+                    applyEVOverride: false,
+                    onPhase: breadcrumb
+                )
+            } else {
+                film = try await filmPipeline.finishFromLinearExposure(
+                    linearTexture: optical.linearTexture,
+                    context: context,
+                    onPhase: breadcrumb
+                )
+            }
+        } catch let error as MasterRenderError {
+            throw error
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }
+        logFilmEngine(
+            version: engine,
+            stock: request.stock,
+            elapsedMilliseconds: film.renderMilliseconds,
+            tier: request.qualityTier
+        )
         return MasterRenderResult(
             mode: .cinemaFull,
             width: film.width,
@@ -1064,7 +1160,7 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,
-            pipelineTag: PipelineMode.cinemaFull.pipelineTag
+            pipelineTag: pipelineTag
         )
     }
 
