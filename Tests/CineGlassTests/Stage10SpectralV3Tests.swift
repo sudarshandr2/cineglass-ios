@@ -240,7 +240,7 @@ struct Stage10SpectralV3Tests {
 
     @Test("Real-Metal Spectral V3 kernels: finite output, neutral ramp monotonic, halation only above 1.0")
     func spectralV3KernelsExecuteCleanly() throws {
-        let assets = try loadMetal()
+        let assets = try Self.loadMetal()
         let stock = try #require(FilmStockLoader.loadAll(from: .main).first(where: { $0.id == "vision3_500t_2383" }))
         let params = SpectralFilmV3Stocks.params(for: stock)
         let seed: UInt32 = 7
@@ -255,8 +255,8 @@ struct Stage10SpectralV3Tests {
             ramp[index * 3 + 1] = value
             ramp[index * 3 + 2] = value
         }
-        let rampInput = try makeTexture(assets, width: rampCount, height: 1, format: .rgba32Float, rgb: ramp)
-        let rampOutput = try makeTexture(assets, width: rampCount, height: 1, format: .rgba32Float)
+        let rampInput = try Self.makeTexture(assets, width: rampCount, height: 1, format: .rgba32Float, rgb: ramp)
+        let rampOutput = try Self.makeTexture(assets, width: rampCount, height: 1, format: .rgba32Float)
         let pointUniforms = SpectralV3Uniforms.make(
             params: params,
             width: rampCount,
@@ -316,8 +316,8 @@ struct Stage10SpectralV3Tests {
         }
 
         // --- Grain + display encode kernel on the bright composite ---
-        let brightLinear = try makeTexture(assets, width: 16, height: 4, format: .rgba32Float)
-        let display = try makeTexture(assets, width: 16, height: 4, format: .rgba16Float)
+        let brightLinear = try Self.makeTexture(assets, width: 16, height: 4, format: .rgba32Float)
+        let display = try Self.makeTexture(assets, width: 16, height: 4, format: .rgba16Float)
         try Self.dispatch(assets, kernel: "spectralV3PointKernel", width: 16, height: 4) { encoder in
             encoder.setTexture(bright, index: 0)
             encoder.setTexture(brightLinear, index: 1)
@@ -338,7 +338,7 @@ struct Stage10SpectralV3Tests {
     /// Runs the real-Metal halation chain (excess â†’ wide/core H+V blur â†’ composite).
     @Test("Real-Metal Spectral V3 dye-cloud grain is visible at midtone and tapered in shadows and speculars")
     func spectralV3GrainVisibilityAndGating() throws {
-        let assets = try loadMetal()
+        let assets = try Self.loadMetal()
         let stock = try #require(FilmStockLoader.loadAll(from: .main).first(where: { $0.id == "vision3_500t_2383" }))
         let params = SpectralFilmV3Stocks.params(for: stock)
         let width = 64
