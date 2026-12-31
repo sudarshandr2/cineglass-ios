@@ -655,21 +655,37 @@ actor PhotoKitSaver {
         ) != nil
         if hasGainMap, sourceOrientation == 1 {
             let sdrCI = CIImage(cgImage: image).settingProperties([kCGImagePropertyOrientation as String: 1])
-            var hdrCI = CIImage(data: data, options: [.expandToHDR: true])
-            if hdrCI == nil, let gainMapCI = CIImage(data: data, options: [.auxiliaryHDRGainMap: true]) {
-                hdrCI = sdrCI.applyingGainMap(gainMapCI)
-            }
             let colorSpace = image.colorSpace
                 ?? CGColorSpace(name: CGColorSpace.sRGB)
                 ?? CGColorSpaceCreateDeviceRGB()
-            if let hdrCI, let jpeg = writeCoreImageRepresentation(
-                sdrCI: sdrCI,
-                hdrCI: hdrCI,
-                typeIdentifier: UTType.jpeg.identifier as CFString,
-                colorSpace: colorSpace,
-                format: .RGBA8,
-                quality: 0.95
-            ), encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier {
+            func writePreservingGainMap(_ hdrCI: CIImage) -> Data? {
+                guard let jpeg = writeCoreImageRepresentation(
+                    sdrCI: sdrCI,
+                    hdrCI: hdrCI,
+                    typeIdentifier: UTType.jpeg.identifier as CFString,
+                    colorSpace: colorSpace,
+                    format: .RGBA8,
+                    quality: 0.95
+                ), encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier,
+                   HDRGainMapExporter.containsGainMapAuxiliaryData(jpeg) else {
+                    return nil
+                }
+                return jpeg
+            }
+            // Prefer Core Image's gain-map reader; fall back to expanding the HDR source, then
+            // to rebuilding the HDR image from the ISO 21496-1 auxiliary bitmap.
+            if let gainMapCI = CIImage(data: data, options: [.auxiliaryHDRGainMap: true]) {
+                let applied = sdrCI.applyingGainMap(gainMapCI)
+                if applied !== sdrCI, let jpeg = writePreservingGainMap(applied) {
+                    return jpeg
+                }
+            }
+            if let expanded = CIImage(data: data, options: [.expandToHDR: true]),
+               let jpeg = writePreservingGainMap(expanded) {
+                return jpeg
+            }
+            if let rebuilt = makeEditHDRFromAuxiliary(source: source, sdrCI: sdrCI),
+               let jpeg = writePreservingGainMap(rebuilt) {
                 return jpeg
             }
         }
@@ -1621,6 +1637,41 @@ actor PhotoKitSaver {
             return cropped.settingContentHeadroom(headroom)
         }
         return cropped
+    }
+
+    /// Rebuilds an HDR CIImage from the ISO 21496-1 auxiliary bitmap when Core Image cannot read
+    /// the source HDR rendition directly. Uses the default 2.5-stop headroom (the file's gain map
+    /// values are preserved; only the headroom scale falls back to the default).
+    private static func makeEditHDRFromAuxiliary(
+        source: CGImageSource,
+        sdrCI: CIImage
+    ) -> CIImage? {
+        guard let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source,
+            0,
+            kCGImageAuxiliaryDataTypeISOGainMap
+        ) as? [CFString: Any],
+              let pixels = info[kCGImageAuxiliaryDataInfoData] as? Data,
+              let description = info[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any],
+              let width = (description[kCGImagePropertyWidth] as? NSNumber)?.intValue,
+              let height = (description[kCGImagePropertyHeight] as? NSNumber)?.intValue,
+              let bytesPerRow = (description[kCGImagePropertyBytesPerRow] as? NSNumber)?.intValue,
+              let pixelFormat = (description[kCGImagePropertyPixelFormat] as? NSNumber)?.uint32Value,
+              pixelFormat == kCVPixelFormatType_OneComponent8,
+              width > 0, height > 0, bytesPerRow > 0,
+              pixels.count >= bytesPerRow * height else {
+            return nil
+        }
+        let stops: Float = 2.5
+        let bitmap = HDRGainMapBitmap(
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            pixels: pixels,
+            headroomStops: stops,
+            maxLinearGain: Float(pow(2.0, stops))
+        )
+        return makeHDRGainMapCIImage(sdrCI: sdrCI, gainMap: bitmap)
     }
 
     /// Writes an SDR + HDR CIImage pair as JPEG/HEIF with an ISO 21496-1 gain map.
