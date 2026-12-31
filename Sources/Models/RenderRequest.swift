@@ -129,7 +129,7 @@ struct RenderRequest: Sendable, Equatable {
     let applyOptical: Bool
     /// `false` when the Film picker is `None`: skips film stock LUT / emulsion / grain / halation.
     let applyFilm: Bool
-    /// Film engine selection for the film stage (`Standard V2` default, opt-in `Spectral V3`).
+    /// Film engine selection for the film stage (`Standard V2` default, opt-in `Spectral V3` / `V4`).
     /// Only consulted when `applyFilm == true`; `Film: None` still bypasses both engines.
     let filmEngineVersion: FilmEngineVersion
 

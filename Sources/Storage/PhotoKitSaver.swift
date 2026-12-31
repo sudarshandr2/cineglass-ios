@@ -48,6 +48,36 @@ struct PhotoKitResourceSpec: Sendable, Equatable {
             originalFilename: originalFilename
         )
     }
+
+    /// How this resource is handed to `PHAssetCreationRequest.addResource`:
+    ///
+    /// * `.inMemoryData` — processed HEIC/JPEG/PNG bytes go through
+    ///   `addResource(with:data:options:)` (works for `.photo` and `.alternatePhoto`).
+    /// * `.stagedFileURL(shouldMoveFile:)` — RAW DNG bytes are staged as a temporary `.dng` file and
+    ///   passed through `addResource(with:fileURL:options:)` with `shouldMoveFile = true`. Photos
+    ///   rejects a DNG `.alternatePhoto` passed as in-memory `Data` with `PHPhotosErrorDomain`
+    ///   3300 (`invalidResource`) — the device log showed 7/7 paired Film captures falling back to
+    ///   a single asset because of this.
+    var transport: PhotoKitResourceTransport {
+        if uniformTypeIdentifier == UTType.dng.identifier {
+            return .stagedFileURL(shouldMoveFile: true)
+        }
+        return .inMemoryData
+    }
+}
+
+/// Transport for one `PHAssetCreationRequest` resource (see `PhotoKitResourceSpec.transport`).
+enum PhotoKitResourceTransport: Sendable, Equatable {
+    case inMemoryData
+    case stagedFileURL(shouldMoveFile: Bool)
+}
+
+/// A resource materialized for one `PHAssetCreationRequest`: processed bytes stay in memory while
+/// RAW DNG resources are staged on disk as a `.dng` file URL.
+struct StagedPhotoKitResource: Sendable, Equatable {
+    let spec: PhotoKitResourceSpec
+    let transport: PhotoKitResourceTransport
+    let fileURL: URL?
 }
 
 /// Pixel dimensions parsed from an encoded image container (ImageIO metadata), used to gate
@@ -149,8 +179,10 @@ actor PhotoKitSaver {
     /// * never saves the RAW as a second standalone asset (that split one press into two tiles).
     /// * `rawIsPrimary` is accepted for source compatibility only: Photos' canonical order always
     ///   keeps the processed image as `.photo` and the RAW as `.alternatePhoto`.
-    /// * Bytes are passed in-memory (`addResource(with:data:options:)`); no temporary file URL is
-    ///   ever handed to PhotoKit, so nothing can be moved or deleted prematurely.
+    /// * Processed HEIC/JPEG/PNG bytes are passed in-memory (`addResource(with:data:options:)`);
+    ///   RAW DNG resources are staged as temporary `.dng` files and added with
+    ///   `addResource(with:fileURL:options:)` + `shouldMoveFile = true` (Photos rejects in-memory
+    ///   DNG data with `PHPhotosErrorDomain` 3300) and the staging directory is removed afterwards.
     @discardableResult
     func save(encodedData: Data?, rawDNGData: Data?, rawIsPrimary: Bool) async throws -> String? {
         guard let plan = Self.savePlan(encodedData: encodedData, rawDNGData: rawDNGData, rawIsPrimary: rawIsPrimary),
@@ -725,23 +757,88 @@ actor PhotoKitSaver {
 
     /// Performs one `PHAssetCreationRequest` with `.photo` added before any `.alternatePhoto`
     /// resource (canonical PhotoKit RAW+HEIF order) and captures the created asset identifier.
+    ///
+    /// Processed HEIC/JPEG/PNG resources are added in-memory (`addResource(with:data:options:)`);
+    /// RAW DNG resources are staged as temporary `.dng` files and added with
+    /// `addResource(with:fileURL:options:)` + `shouldMoveFile = true` (Photos rejects in-memory DNG
+    /// data with `PHPhotosErrorDomain` 3300 `invalidResource`). The staging directory is removed
+    /// after the change block completes.
     nonisolated private static func createAsset(resources: [PhotoKitResourceSpec]) async throws -> String {
+        let stagingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CineGlassPhotoKit-\(UUID().uuidString)", isDirectory: true)
+        // Register cleanup before staging so a partial DNG write can never leak the temp directory.
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+        let staged = try stageResources(resources, directory: stagingDirectory)
         let box = AssetCreationIdentifierBox()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            for resource in resources {
-                guard let uti = resource.uniformTypeIdentifier, !uti.isEmpty else { continue }
+            for resource in staged {
+                guard let uti = resource.spec.uniformTypeIdentifier, !uti.isEmpty else { continue }
                 let options = PHAssetResourceCreationOptions()
-                options.uniformTypeIdentifier = uti
-                options.originalFilename = resource.originalFilename
-                let type: PHAssetResourceType = resource.kind == .alternatePhoto ? .alternatePhoto : .photo
-                request.addResource(with: type, data: resource.data, options: options)
+                let type: PHAssetResourceType = resource.spec.kind == .alternatePhoto ? .alternatePhoto : .photo
+                switch resource.transport {
+                case .inMemoryData:
+                    options.uniformTypeIdentifier = uti
+                    options.originalFilename = resource.spec.originalFilename
+                    request.addResource(with: type, data: resource.spec.data, options: options)
+                case .stagedFileURL(let shouldMoveFile):
+                    // File-URL resources carry their format through the `.dng` extension (Apple's
+                    // canonical ProRAW pairing sample sets only `shouldMoveFile`).
+                    options.shouldMoveFile = shouldMoveFile
+                    guard let fileURL = resource.fileURL else { continue }
+                    request.addResource(with: type, fileURL: fileURL, options: options)
+                }
             }
             if let identifier = request.placeholderForCreatedAsset?.localIdentifier {
                 box.set(identifier)
             }
         }
         return try validatedAssetIdentifier(box.get())
+    }
+
+    /// Materializes `resources` for one `PHAssetCreationRequest`: `.inMemoryData` resources are
+    /// passed through untouched; `.stagedFileURL` resources (RAW DNG) are written to `directory`
+    /// with a `.dng` extension. Pure file staging, unit-testable without PhotoKit.
+    nonisolated static func stageResources(
+        _ resources: [PhotoKitResourceSpec],
+        directory: URL
+    ) throws -> [StagedPhotoKitResource] {
+        var staged: [StagedPhotoKitResource] = []
+        var needsDirectory = false
+        for resource in resources {
+            if case .stagedFileURL = resource.transport {
+                needsDirectory = true
+            }
+        }
+        if needsDirectory {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        for resource in resources {
+            switch resource.transport {
+            case .inMemoryData:
+                staged.append(StagedPhotoKitResource(spec: resource, transport: .inMemoryData, fileURL: nil))
+            case .stagedFileURL(let shouldMoveFile):
+                let url = directory.appendingPathComponent(stagedFilename(for: resource), isDirectory: false)
+                try resource.data.write(to: url, options: .atomic)
+                staged.append(
+                    StagedPhotoKitResource(
+                        spec: resource,
+                        transport: .stagedFileURL(shouldMoveFile: shouldMoveFile),
+                        fileURL: url
+                    )
+                )
+            }
+        }
+        return staged
+    }
+
+    /// Ensures a staged RAW file always carries the `.dng` extension matching its UTI (Photos
+    /// identifies a file-URL RAW resource by its `.dng` extension).
+    nonisolated static func stagedFilename(for resource: PhotoKitResourceSpec) -> String {
+        let original = resource.originalFilename
+        let stem = (original as NSString).deletingPathExtension
+        let base = stem.isEmpty ? "CineGlass-RAW" : stem
+        return "\(base).dng"
     }
 
     /// Rejects missing, empty or sentinel (`"unknown"`) Photos identifiers so a created asset id

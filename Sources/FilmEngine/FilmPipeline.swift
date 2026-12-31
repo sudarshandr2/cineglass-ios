@@ -94,6 +94,13 @@ struct FilmLinearExposure: @unchecked Sendable {
     let context: FilmSessionContext
 }
 
+/// Neutral scene-linear exposure texture returned by `prepareNeutralExposure` (Spectral V3/V4:
+/// virtual exposure only, no CAT16 stock-gel chromatic warping). Pool-owned; release with
+/// `releaseNeutralExposure(_:)`.
+struct FilmNeutralExposure: @unchecked Sendable {
+    let linearTexture: MTLTexture
+}
+
 /// Non-`MainActor` Metal actor owning the Film V2 15-step physical film pipeline.
 ///
 /// All GPU resources (`MTLDevice`, `MTLCommandQueue`, compiled `MTLComputePipelineState`s,
@@ -256,6 +263,61 @@ actor FilmPipeline {
         }
     }
 
+    /// Neutral scene-linear preparation for Spectral V3/V4: applies ONLY the virtual exposure
+    /// (manual negative EV + clip extension) on the already scene-linear texture — no CAT16
+    /// stock-gel chromatic adaptation and no sensor-clip neutralization — so balanced whites stay
+    /// genuinely clean and all stock colour character is governed by the 3D spectral + OKLab
+    /// pipeline. Film V2's `prepareLinearExposure` path is untouched.
+    func prepareNeutralExposure(
+        linearTexture: sending MTLTexture,
+        stock: FilmStockProfile,
+        overrides: LabTimingOverrides = LabTimingOverrides()
+    ) async throws -> FilmNeutralExposure {
+        let width = linearTexture.width
+        let height = linearTexture.height
+        guard width > 0, height > 0 else {
+            throw FilmPipelineError.invalidInput("Input texture has zero dimensions.")
+        }
+        let evOffset = LabTimingEngine.clampNegativeExposureEV(overrides.negativeExposureEV ?? 0)
+        let uniforms = FilmUniforms(
+            dimensions: SIMD4<UInt32>(UInt32(width), UInt32(height), 0, overrides.grainSeed),
+            sensor: SIMD4<Float>(
+                Float(stock.sensor.clipLevel),
+                0,
+                Float(stock.sensor.clipExtensionHeadroom),
+                evOffset
+            ),
+            flags: SIMD4<UInt32>(0, 0, 0, 0),
+            frame: SIMD4<Float>(Float(width), Float(height), 0, 0)
+        )
+        do {
+            let exposed = try texturePool.acquire(width: width, height: height, pixelFormat: .rgba32Float)
+            let commandBuffer = try makeCommandBuffer()
+            try encode2D(
+                commandBuffer,
+                kernel: FilmKernelName.virtualExposure,
+                width: width,
+                height: height
+            ) { encoder in
+                encoder.setTexture(linearTexture, index: 0)
+                encoder.setTexture(exposed, index: 1)
+                bindUniform(uniforms, to: encoder, index: 0)
+            }
+            try await commitAndWait(commandBuffer)
+            texturePool.drain()
+            return FilmNeutralExposure(linearTexture: exposed)
+        } catch {
+            texturePool.drain()
+            throw error
+        }
+    }
+
+    /// Releases the neutral-exposure texture owned by `texturePool`.
+    func releaseNeutralExposure(_ exposure: FilmNeutralExposure) {
+        texturePool.recycle(exposure.linearTexture)
+        texturePool.drain()
+    }
+
     /// Film V2 Steps 6–15 (Halation → Negative/DIR/Grain/Fade → 2383/3513
     /// Print/Fade → Viewing → Oklab Hunt → Dye Matrix + Export) on the
     /// scene-linear texture produced by the optical engine.
@@ -279,6 +341,15 @@ actor FilmPipeline {
     func releasePreparedInput(_ exposure: FilmLinearExposure) {
         texturePool.recycle(exposure.linearTexture)
         texturePool.drain()
+    }
+
+    /// Releases cached transient textures (idle-memory trim after the capture queue drains, at
+    /// render completion or on a memory warning): full-resolution export intermediates (> 2048 px
+    /// long edge) are purged first, then every remaining idle pool entry. Returns the number of
+    /// textures released.
+    @discardableResult
+    func purgeIdleTextures() -> Int {
+        texturePool.purgeLargeTextures(aboveLongEdge: 2048) + texturePool.drain()
     }
 
     // MARK: Split phase implementations

@@ -2292,6 +2292,18 @@ actor OpticalPipeline {
         return min(max(value, 0.0), max(ceiling, 0.0))
     }
 
+    /// Drops persistent idle caches (baked PSF atlases + Stage 23 distortion LUTs) so idle RAM
+    /// returns to baseline after a capture render finishes or on a memory warning. Returns the
+    /// number of cached entries released.
+    @discardableResult
+    func purgeIdleCaches() async -> Int {
+        let atlases = await psfBaker.cachedAtlasCount()
+        let luts = await lutGenerator.cachedCount()
+        await psfBaker.clearCache()
+        await lutGenerator.clearCache()
+        return atlases + luts
+    }
+
     /// Crops (and optionally quarter-turn rotates) a scene-linear texture to an exact centered
     /// focal-length + aspect-ratio rectangle, bilinearly resampled into `targetWidth × targetHeight`.
     /// Shared by Darkroom preview and full-resolution export so both match Live View 1:1.

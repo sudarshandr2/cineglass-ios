@@ -123,7 +123,13 @@ enum LabTimingEngine {
         let autoEV = computeAutoExposureOffset(analysis: analysis, timing: stock.timing)
         let negativeEV = clampNegativeExposureEV(overrides.negativeExposureEV ?? autoEV)
         let contrast = overrides.printContrast ?? Float(stock.timing.printContrast)
-        let saturation = overrides.saturation ?? Float(stock.timing.printSaturation)
+        // Stage 10E P0 fix: every monochrome (B&W silver) stock must render strictly achromatic in
+        // Film V2 preview/export too. The B&W JSONs carry timing.printSaturation = 1.0, so force
+        // Hunt saturation to 0 for monochrome stocks (Live Film LUT already did this); color stocks
+        // keep their exact V2 saturation path untouched.
+        let saturation: Float = stock.isMonochrome
+            ? 0
+            : (overrides.saturation ?? Float(stock.timing.printSaturation))
         let sceneXY = resolveIlluminantXY(overrides: overrides, analysis: analysis)
         let negFade = overrides.negativeFadeOverride ?? stock.negativeFade.enabled
         let printFade = overrides.printFadeOverride ?? stock.printFade.enabled

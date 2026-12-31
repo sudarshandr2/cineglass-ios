@@ -335,6 +335,10 @@ final class LiveDepthCoordinator {
     private(set) var depthAvailable = false
     private(set) var telemetry = LiveDepthTelemetrySnapshot.idle
     private(set) var lastBlockedReason: LiveDepthBlockReason?
+    /// `true` while a background capture render owns the GPU/ANE (Depth Pro 2 export depth,
+    /// Optical23, Spectral V3/V4): live neural inference is paused and the last depth texture
+    /// stays displayed so the viewfinder never flickers.
+    private(set) var isPausedForCaptureRender = false
 
     @ObservationIgnored private var camera: CameraActor?
     @ObservationIgnored private var broker: LiveFrameBroker?
@@ -354,6 +358,10 @@ final class LiveDepthCoordinator {
     @ObservationIgnored private var lastThermalPausedLogged = false
     @ObservationIgnored private var hardwareConfigured = false
     @ObservationIgnored private var hardwareDeviceUnsupported = false
+    @ObservationIgnored private var hardwareAutoEnableAttempted = false
+    /// Bumped on every capture-render pause/resume so a prediction started before the pause can
+    /// never overwrite the display or touch the `LatestFrameGate` owned by post-resume inference.
+    @ObservationIgnored private var inferencePauseEpoch = 0
     @ObservationIgnored private var hardwareDisableTask: Task<Void, Never>?
     @ObservationIgnored private var retainedHardwareDepthImage: CVMetalTexture?
     @ObservationIgnored private var currentFocalLengthMm: Double = 24.0
@@ -459,6 +467,7 @@ final class LiveDepthCoordinator {
             lastBlockedReason = nil
             statusMessage = nil
             hardwareNotice = nil
+            hardwareAutoEnableAttempted = false
             if approach == .hardwareDepth, mode == .hardwareDepth, hardwareConfigured, hardwareFormatCompatible {
                 status = .active
                 return decision
@@ -588,6 +597,7 @@ final class LiveDepthCoordinator {
     /// compatible with `AVCaptureDepthDataOutput` (processed HEIF 12MP only). Never falls back to
     /// neural depth; incompatible formats force the sharp preview + HUD banner.
     func updateHardwareContext(deviceAvailable: Bool, formatCompatible: Bool) {
+        let wasFormatCompatible = hardwareFormatCompatible
         hardwareDeviceAvailable = deviceAvailable
         hardwareFormatCompatible = formatCompatible
         guard mode == .hardwareDepth else {
@@ -605,16 +615,25 @@ final class LiveDepthCoordinator {
             setHardwareUnavailable(message: LiveDepthBlockReason.hardwareDeviceUnavailable.message)
             return
         }
-        if !hardwareConfigured {
-            setHardwareUnavailable(
-                message: hardwareDeviceUnsupported
-                    ? LiveDepthBlockReason.hardwareDeviceUnavailable.message
-                    : LiveDepthBlockReason.hardwareFormatIncompatible.message
-            )
+        if !formatCompatible {
+            hardwareAutoEnableAttempted = false
+            setHardwareUnavailable(message: LiveDepthBlockReason.hardwareFormatIncompatible.message)
             return
         }
-        if !formatCompatible {
-            setHardwareUnavailable(message: LiveDepthBlockReason.hardwareFormatIncompatible.message)
+        if !hardwareConfigured {
+            // Format is now compatible (processed HEIF 12MP) but the camera has not attached the
+            // depth output yet (e.g. the initial enable was requested from an incompatible format
+            // and the camera's shared gate refused it): enable it once for this compatible span.
+            if !wasFormatCompatible, !hardwareAutoEnableAttempted, !hardwareDeviceUnsupported {
+                hardwareAutoEnableAttempted = true
+                startHardwareDepth(formatCompatible: true)
+            } else {
+                setHardwareUnavailable(
+                    message: hardwareDeviceUnsupported
+                        ? LiveDepthBlockReason.hardwareDeviceUnavailable.message
+                        : LiveDepthBlockReason.hardwareFormatIncompatible.message
+                )
+            }
             return
         }
         hardwareNotice = nil
@@ -639,6 +658,49 @@ final class LiveDepthCoordinator {
         depthTexture = nil
         retainedHardwareDepthImage = nil
         telemetry.isPaused = true
+    }
+
+    // MARK: - Capture-render pause
+
+    /// Pauses live neural-depth inference while a background capture render is active (Depth Pro 2
+    /// export depth, Optical23 and Spectral V3/V4 need the GPU/ANE and RAM). The last depth texture
+    /// stays displayed (no viewfinder flicker); hardware depth output is zero-cost and keeps
+    /// streaming. Returns `true` when this call transitioned into the paused state (logged once).
+    @discardableResult
+    func pauseForCaptureRender() -> Bool {
+        guard mode.isNeural, !isPausedForCaptureRender else { return false }
+        isPausedForCaptureRender = true
+        inferencePauseEpoch &+= 1
+        inferenceGate.reset()
+        pendingFrame = nil
+        telemetry.isPaused = true
+        AppSessionLogger.shared.log(
+            .depth,
+            "live-depth:paused mode=\(mode.logName) reason=capture-render",
+            flushImmediately: true
+        )
+        return true
+    }
+
+    /// Resumes live neural-depth inference after the capture queue drains
+    /// (`queue:done remaining=0`). The existing frame loop keeps running, so the next viewfinder
+    /// frame resumes inference immediately. Returns `true` when this call resumed a pause.
+    @discardableResult
+    func resumeAfterCaptureRender() -> Bool {
+        guard isPausedForCaptureRender else { return false }
+        isPausedForCaptureRender = false
+        inferencePauseEpoch &+= 1
+        inferenceGate.reset()
+        pendingFrame = nil
+        if mode.isNeural {
+            telemetry.isPaused = false
+        }
+        AppSessionLogger.shared.log(
+            .depth,
+            "live-depth:resumed mode=\(mode.logName) reason=capture-render",
+            flushImmediately: true
+        )
+        return true
     }
 
     // MARK: - Lifecycle hooks
@@ -684,6 +746,7 @@ final class LiveDepthCoordinator {
     func handleCameraPause(reason: String) async {
         guard mode != .off else { return }
         generation &+= 1
+        isPausedForCaptureRender = false
         frameTask?.cancel()
         frameTask = nil
         hardwareTask?.cancel()
@@ -726,6 +789,8 @@ final class LiveDepthCoordinator {
         generation &+= 1
         let currentGeneration = generation
         cancelActiveWork(disableHardware: approach != .hardwareDepth)
+        isPausedForCaptureRender = false
+        hardwareAutoEnableAttempted = false
         inferenceGate.reset()
         pendingFrame = nil
         lastResultTimestamp = nil
@@ -868,28 +933,32 @@ final class LiveDepthCoordinator {
             self.hardwareDisableTask = nil
             self.hardwareConfigured = availability.isReady
             self.hardwareDeviceUnsupported = availability == .unsupportedDevice
-            if availability.isReady {
-                self.hardwareFormatCompatible = formatCompatible
-                if formatCompatible {
-                    self.hardwareNotice = nil
-                    self.status = .active
-                    self.statusMessage = nil
-                    self.lastResultTimestamp = nil
-                    self.startHardwareLoop(generation: currentGeneration)
-                    AppSessionLogger.shared.log(
-                        .depth,
-                        "live-depth:start mode=hardwareDepth source=capture-depth-output",
-                        flushImmediately: true
-                    )
-                } else {
-                    self.setHardwareUnavailable(message: LiveDepthBlockReason.hardwareFormatIncompatible.message)
-                    AppSessionLogger.shared.log(
-                        .depth,
-                        level: .warning,
-                        "live-depth:blocked mode=hardwareDepth reason=format-incompatible",
-                        flushImmediately: true
-                    )
-                }
+            // The camera owns the authoritative hardware-depth format gate
+            // (`HardwareDepthCompatibility`: processed HEIF 12MP only). Refresh the coordinator's
+            // cached format flag from the camera so CameraActor and LiveDepthCoordinator can never
+            // disagree (previously the camera enabled depth output while the coordinator blocked
+            // with `format-incompatible` on a stale flag).
+            let liveFormatCompatible = await camera?.hardwareDepthFormatCompatible() ?? formatCompatible
+            self.hardwareFormatCompatible = liveFormatCompatible
+            if availability.isReady, liveFormatCompatible {
+                self.hardwareNotice = nil
+                self.status = .active
+                self.statusMessage = nil
+                self.lastResultTimestamp = nil
+                self.startHardwareLoop(generation: currentGeneration)
+                AppSessionLogger.shared.log(
+                    .depth,
+                    "live-depth:start mode=hardwareDepth source=capture-depth-output",
+                    flushImmediately: true
+                )
+            } else if availability.isReady {
+                self.setHardwareUnavailable(message: LiveDepthBlockReason.hardwareFormatIncompatible.message)
+                AppSessionLogger.shared.log(
+                    .depth,
+                    level: .warning,
+                    "live-depth:blocked mode=hardwareDepth reason=format-incompatible",
+                    flushImmediately: true
+                )
             } else {
                 self.hardwareConfigured = false
                 let message = availability.notice ?? LiveDepthBlockReason.hardwareDeviceUnavailable.message
@@ -924,6 +993,8 @@ final class LiveDepthCoordinator {
     private func stopCurrent(reason: String) {
         generation &+= 1
         cancelActiveWork(disableHardware: true)
+        isPausedForCaptureRender = false
+        hardwareAutoEnableAttempted = false
         inferenceGate.reset()
         pendingFrame = nil
         lastResultTimestamp = nil
@@ -955,7 +1026,8 @@ final class LiveDepthCoordinator {
     }
 
     private func receiveNeuralFrame(_ frame: LiveDepthInputFrame, generation currentGeneration: Int) {
-        guard mode.isNeural, status.isActive, generation == currentGeneration else { return }
+        guard mode.isNeural, status.isActive, generation == currentGeneration,
+              !isPausedForCaptureRender else { return }
         if isThermalThrottled() {
             if !lastThermalPausedLogged {
                 lastThermalPausedLogged = true
@@ -985,13 +1057,20 @@ final class LiveDepthCoordinator {
         let runner = self.runner
         let approach = mode
         let focalLengthMm = currentFocalLengthMm
+        let pauseEpoch = inferencePauseEpoch
         Task { @MainActor [weak self] in
             do {
                 let result = try await runner.predict(frame: frame, focalLength35mm: focalLengthMm)
-                guard let self, self.generation == currentGeneration, self.mode == approach else { return }
-                self.handleNeuralResult(result)
+                guard let self, self.generation == currentGeneration, self.mode == approach,
+                      self.inferencePauseEpoch == pauseEpoch else { return }
+                // While a capture render owns the GPU/ANE keep the last depth texture displayed
+                // and drop this late result; inference resumes on the next frame after queue:done.
+                if !self.isPausedForCaptureRender {
+                    self.handleNeuralResult(result)
+                }
             } catch {
-                guard let self, self.generation == currentGeneration else { return }
+                guard let self, self.generation == currentGeneration,
+                      self.inferencePauseEpoch == pauseEpoch else { return }
                 self.telemetry.isPaused = true
                 AppSessionLogger.shared.log(
                     .depth,
@@ -999,13 +1078,18 @@ final class LiveDepthCoordinator {
                     "live-depth:infer-failed mode=\(approach.logName) reason=\(error.localizedDescription)"
                 )
             }
-            guard let self, self.generation == currentGeneration else { return }
-            if let nextIndex = self.inferenceGate.finishInference(),
+            // A pause/resume bumped the epoch and reset the gate; a stale task must not touch the
+            // gate owned by post-resume inference.
+            guard let self, self.generation == currentGeneration,
+                  self.inferencePauseEpoch == pauseEpoch else { return }
+            if !self.isPausedForCaptureRender,
+               let nextIndex = self.inferenceGate.finishInference(),
                let pending = self.pendingFrame,
                pending.frameIndex == nextIndex {
                 self.pendingFrame = nil
                 self.startInference(pending, generation: currentGeneration)
             } else {
+                self.inferenceGate.reset()
                 self.pendingFrame = nil
             }
         }

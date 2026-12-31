@@ -440,9 +440,34 @@ actor CameraActor {
             hardwareDepthAvailability = .disabled
             return .disabled
         }
+        let activeMode = captureMode
+        let activeResolution = captureResolution ?? .mp12
+        let formatCompatible = Self.hardwareDepthFormatCompatible(
+            mode: activeMode,
+            resolution: activeResolution
+        )
         if hardwareDepthExperimentEnabled, hardwareDepthAvailability.isReady, let activeDevice = device,
            activeDevice.uniqueID == Self.preferredHardwareDepthDevice()?.uniqueID || frameBroker.depthAttached {
+            guard formatCompatible else {
+                hardwareDepthAvailability = .unsupportedFormat("hardware depth requires processed HEIF 12MP")
+                return hardwareDepthAvailability
+            }
             return .ready
+        }
+        // Single source of truth for the hardware-depth format gate: `HardwareDepthCompatibility`
+        // (processed HEIF 12MP only). Enabling from an incompatible capture mode/resolution must
+        // not switch to the depth-capable virtual device or attach `AVCaptureDepthDataOutput`
+        // (previously the camera logged `camera:depth-output enabled ... format=heif-12mp` while
+        // LiveDepthCoordinator blocked with `format-incompatible` on its own stale flag).
+        guard formatCompatible else {
+            hardwareDepthAvailability = .unsupportedFormat("hardware depth requires processed HEIF 12MP")
+            AppSessionLogger.shared.log(
+                .camera,
+                level: .warning,
+                "camera:depth-output unavailable reason=format-incompatible mode=\(activeMode.rawValue) resolution=\(activeResolution.label)",
+                flushImmediately: true
+            )
+            return hardwareDepthAvailability
         }
         guard let virtualDevice = Self.preferredHardwareDepthDevice() else {
             hardwareDepthAvailability = .unsupportedDevice
@@ -571,10 +596,24 @@ actor CameraActor {
         updateActiveDescriptorCapabilities()
         AppSessionLogger.shared.log(
             .camera,
-            "camera:depth-output enabled device=\(virtualDevice.deviceType.rawValue) filtered=true format=heif-12mp",
+            "camera:depth-output enabled device=\(virtualDevice.deviceType.rawValue) filtered=true format=heif-12mp mode=\(activeMode.rawValue) resolution=\(activeResolution.label)",
             flushImmediately: true
         )
         return .ready
+    }
+
+    /// Shared hardware-depth format gate (`HardwareDepthCompatibility`: processed HEIF 12MP only).
+    nonisolated static func hardwareDepthFormatCompatible(
+        mode: CaptureProcessingMode,
+        resolution: CaptureProcessingMode.Resolution
+    ) -> Bool {
+        HardwareDepthCompatibility.isFormatCompatible(mode: mode, resolution: resolution)
+    }
+
+    /// Authoritative hardware-depth format compatibility for the actor's current capture
+    /// mode/resolution (queried by `LiveDepthCoordinator` so both sides share one gate).
+    func hardwareDepthFormatCompatible() -> Bool {
+        Self.hardwareDepthFormatCompatible(mode: captureMode, resolution: captureResolution ?? .mp12)
     }
 
     /// Rolls back actor + pipeline state after a failed Approach 3 enable: the previous input was

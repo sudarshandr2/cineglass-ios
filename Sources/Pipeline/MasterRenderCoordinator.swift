@@ -96,13 +96,34 @@ final class MasterRenderCoordinator: Sendable {
         applyFilm ? version : nil
     }
 
+    /// Releases idle render caches across Film V2, Spectral V3/V4 and Optical 23 (transient texture
+    /// pools + baked PSF atlas / distortion LUT caches). Called at the end of every master render,
+    /// after the background capture queue drains (`queue:done remaining=0`) and on memory warnings
+    /// so idle viewfinder RAM returns to baseline instead of holding dead 48 MP Metal textures.
+    /// `clearOpticalCaches` is false for interactive Darkroom previews so PSF atlases / distortion
+    /// LUTs stay cached while scrubbing sliders; full exports and queue drain / memory warnings
+    /// clear them.
+    @discardableResult
+    func purgeIdleRenderCaches(clearOpticalCaches: Bool = true) async -> Int {
+        var released = await filmPipeline.purgeIdleTextures()
+        if let spectralPipeline {
+            released += await spectralPipeline.purgeIdleTextures()
+        }
+        if clearOpticalCaches {
+            released += await opticalPipeline.purgeIdleCaches()
+        }
+        return released
+    }
+
     /// PhotoKit EXIF `"pipeline"` tag for the selected film engine.
     static func filmPipelineTag(for mode: PipelineMode, version: FilmEngineVersion) -> String {
-        guard version == .v3, mode != .opticalOnly else { return mode.pipelineTag }
-        switch mode {
-        case .cinemaFull: return "Optical23+SpectralV3"
-        case .filmOnly: return "SpectralV3"
-        case .opticalOnly: return mode.pipelineTag
+        guard mode != .opticalOnly else { return mode.pipelineTag }
+        switch (version, mode) {
+        case (.v3, .cinemaFull): return "Optical23+SpectralV3"
+        case (.v3, .filmOnly): return "SpectralV3"
+        case (.v4, .cinemaFull): return "Optical23+SpectralV4"
+        case (.v4, .filmOnly): return "SpectralV4"
+        default: return mode.pipelineTag
         }
     }
 
@@ -139,7 +160,7 @@ final class MasterRenderCoordinator: Sendable {
         guard tier == .fullCinemaExport else { return }
         let coupler: Float
         let printGamma: Float
-        if version == .v3 {
+        if version == .v3 || version == .v4 {
             let params = SpectralFilmV3Stocks.params(for: stock)
             coupler = params.couplerStrength
             printGamma = params.printGamma
@@ -229,8 +250,10 @@ final class MasterRenderCoordinator: Sendable {
                     flushImmediately: true
                 )
             }
+            _ = await purgeIdleRenderCaches(clearOpticalCaches: request.qualityTier == .fullCinemaExport)
             return result
         } catch {
+            _ = await purgeIdleRenderCaches(clearOpticalCaches: request.qualityTier == .fullCinemaExport)
             AppSessionLogger.shared.log(
                 .capture,
                 level: .error,
@@ -336,8 +359,10 @@ final class MasterRenderCoordinator: Sendable {
                     flushImmediately: true
                 )
             }
+            _ = await purgeIdleRenderCaches(clearOpticalCaches: request.qualityTier == .fullCinemaExport)
             return result
         } catch {
+            _ = await purgeIdleRenderCaches(clearOpticalCaches: request.qualityTier == .fullCinemaExport)
             AppSessionLogger.shared.log(
                 .capture,
                 level: .error,
@@ -913,19 +938,18 @@ final class MasterRenderCoordinator: Sendable {
         let pipelineTag = Self.filmPipelineTag(for: .filmOnly, version: engine)
         let film: FilmRenderOutput
         do {
-            if engine == .v3 {
+            if engine == .v3 || engine == .v4 {
                 guard let spectralPipeline else {
-                    throw MasterRenderError.renderingFailed("Spectral V3 pipeline is unavailable on this device.")
+                    throw MasterRenderError.renderingFailed("Spectral film pipeline is unavailable on this device.")
                 }
-                // Run the shared V2 prepare (Light Analysis → Lab Timing → CAT16 chromatic
-                // adaptation → virtual exposure) before V3, exactly like `.cinemaFull`, so the
-                // stock balance Kelvin / tungsten-balance gain behave identically in both modes.
-                let prepared = try await filmPipeline.prepareLinearExposure(
+                // Stage 10E: Spectral V3/V4 use neutral scene-linear preparation (virtual
+                // exposure only) — the V2 CAT16 stock-gel chromatic warping is skipped so balanced
+                // whites stay genuinely clean and all stock colour comes from the 3D spectral +
+                // OKLab pipeline. V2's own prepare path below is untouched.
+                let prepared = try await filmPipeline.prepareNeutralExposure(
                     linearTexture: inputTexture,
                     stock: request.stock,
-                    metadata: metadata,
-                    overrides: request.overrides,
-                    pipelineTag: pipelineTag
+                    overrides: request.overrides
                 )
                 do {
                     film = try await spectralPipeline.render(
@@ -935,13 +959,15 @@ final class MasterRenderCoordinator: Sendable {
                         metadata: metadata,
                         pipelineTag: pipelineTag,
                         applyEVOverride: false,
+                        version: engine,
+                        preview: request.qualityTier.isInteractive,
                         onPhase: breadcrumb
                     )
                 } catch {
-                    await filmPipeline.releasePreparedInput(prepared)
+                    await filmPipeline.releaseNeutralExposure(prepared)
                     throw error
                 }
-                await filmPipeline.releasePreparedInput(prepared)
+                await filmPipeline.releaseNeutralExposure(prepared)
             } else {
                 film = try await filmPipeline.render(
                     linearTexture: inputTexture,
@@ -1093,77 +1119,91 @@ final class MasterRenderCoordinator: Sendable {
         breadcrumb: (@Sendable (String) -> Void)?,
         demosaicMilliseconds: Double
     ) async throws -> MasterRenderResult {
-        // Film V2 Steps 2-5: Light Analysis → Lab Timing → CAT16 + Virtual Exposure.
-        let prepared: FilmLinearExposure
+        let engine = Self.resolvedFilmEngine(applyFilm: request.applyFilm, version: request.filmEngineVersion) ?? .v2
+        let usesSpectral = engine == .v3 || engine == .v4
+        let optical: OpticalRenderResult
+        var v2Context: FilmSessionContext?
         do {
-            prepared = try await filmPipeline.prepareLinearExposure(
-                linearTexture: inputTexture,
-                stock: request.stock,
-                metadata: metadata,
-                overrides: request.overrides,
-                pipelineTag: PipelineMode.cinemaFull.pipelineTag,
-                priorMilliseconds: 0
-            )
+            if usesSpectral {
+                // Stage 10E: neutral scene-linear preparation for V3/V4 (virtual exposure only;
+                // no CAT16 stock-gel chromatic warping). Optical 23 operates on neutral exposed light.
+                let neutral = try await filmPipeline.prepareNeutralExposure(
+                    linearTexture: inputTexture,
+                    stock: request.stock,
+                    overrides: request.overrides
+                )
+                do {
+                    if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
+                        breadcrumb?("guided")
+                    }
+                    optical = try await opticalPipeline.render(
+                        request: makeCinemaOpticalRequest(
+                            linearTexture: neutral.linearTexture,
+                            metadata: metadata,
+                            depthMap: depthMap,
+                            depthArchive: depthArchive,
+                            request: request
+                        ),
+                        progress: progress
+                    )
+                } catch {
+                    await filmPipeline.releaseNeutralExposure(neutral)
+                    throw error
+                }
+                await filmPipeline.releaseNeutralExposure(neutral)
+            } else {
+                // Film V2 Steps 2-5 (unchanged): Light Analysis → Lab Timing → CAT16 + Virtual Exposure.
+                let prepared: FilmLinearExposure
+                do {
+                    prepared = try await filmPipeline.prepareLinearExposure(
+                        linearTexture: inputTexture,
+                        stock: request.stock,
+                        metadata: metadata,
+                        overrides: request.overrides,
+                        pipelineTag: PipelineMode.cinemaFull.pipelineTag,
+                        priorMilliseconds: 0
+                    )
+                } catch {
+                    throw MasterRenderError.renderingFailed(error.localizedDescription)
+                }
+                v2Context = prepared.context
+                do {
+                    if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
+                        breadcrumb?("guided")
+                    }
+                    optical = try await opticalPipeline.render(
+                        request: makeCinemaOpticalRequest(
+                            linearTexture: prepared.linearTexture,
+                            metadata: metadata,
+                            depthMap: depthMap,
+                            depthArchive: depthArchive,
+                            request: request
+                        ),
+                        progress: progress
+                    )
+                } catch {
+                    await filmPipeline.releasePreparedInput(prepared)
+                    throw error
+                }
+                // Stage 9B-Fix-2B: release the Step 5 scene-linear exposure copy before finishing.
+                await filmPipeline.releasePreparedInput(prepared)
+            }
+        } catch let error as MasterRenderError {
+            throw error
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
         }
-        // Optical Stages 1-23 operate on scene-linear exposed light. The request (which retains
-        // `prepared.linearTexture`) is scoped to this block so its reference is released right
-        // after the optical render completes, before `releasePreparedInput`.
-        let optical: OpticalRenderResult
-        do {
-            let opticalRequest = OpticalRenderRequest(
-                linearTexture: prepared.linearTexture,
-                lens: request.lens,
-                aperture: request.aperture,
-                focusTapX: request.focusTapX,
-                focusTapY: request.focusTapY,
-                manualFocusDistanceMeters: request.manualFocusDistanceMeters,
-                manualFocalLengthMM: request.manualFocalLengthMM,
-                maxCoCPx: request.maxCoCPx,
-                qualityTier: request.qualityTier,
-                backgroundSamples: request.backgroundSamplesOverride,
-                foregroundSamples: request.foregroundSamplesOverride,
-                rlIterations: nil,
-                applyGlare: request.applyGlare,
-                applyDistortion: request.applyDistortion,
-                produceDisplayOutput: false,
-                depthMap: depthMap,
-                depthArchive: depthArchive,
-                exifFocalLength35mm: metadata?.exifFocalLength35mm,
-                depthRGBLinear: nil,
-                guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
-                captureRefinedDepth: request.qualityTier == .interactivePreview,
-                unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
-            )
-            if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
-                breadcrumb?("guided")
-            }
-            do {
-                optical = try await opticalPipeline.render(request: opticalRequest, progress: progress)
-            } catch {
-                throw MasterRenderError.renderingFailed(error.localizedDescription)
-            }
-        }
-        // Extract the context first so `prepared` (which retains the Step 5 exposure texture) is
-        // no longer referenced after `releasePreparedInput`.
-        let context = prepared.context
-        // Stage 9B-Fix-2B: the Step 5 scene-linear exposure copy (pool-owned, px × 16 B —
-        // 216 MB at the 24 MP cap) is dead once the optical engine has produced its own result;
-        // release it before the finishing phase allocates its Steps 6–15 intermediates.
-        await filmPipeline.releasePreparedInput(prepared)
-        // Film stage: V2 Steps 6-15 (default) or Spectral V3 (opt-in).
-        let engine = Self.resolvedFilmEngine(applyFilm: request.applyFilm, version: request.filmEngineVersion) ?? .v2
+        // Film stage: V2 Steps 6-15 (default) or Spectral V3/V4 (opt-in 3D color science).
         let pipelineTag = Self.filmPipelineTag(for: .cinemaFull, version: engine)
         breadcrumb?("film")
         let film: FilmRenderOutput
         do {
-            if engine == .v3 {
+            if usesSpectral {
                 guard let spectralPipeline else {
-                    throw MasterRenderError.renderingFailed("Spectral V3 pipeline is unavailable on this device.")
+                    throw MasterRenderError.renderingFailed("Spectral film pipeline is unavailable on this device.")
                 }
-                // The V2 prepare phase above already applied CAT16 + virtual exposure (including
-                // any manual negative EV), so V3 runs with `applyEVOverride: false`.
+                // The neutral prepare above already applied manual negative EV, so the spectral
+                // engine runs with `applyEVOverride: false`.
                 film = try await spectralPipeline.render(
                     linearTexture: optical.linearTexture,
                     stock: request.stock,
@@ -1171,9 +1211,14 @@ final class MasterRenderCoordinator: Sendable {
                     metadata: metadata,
                     pipelineTag: pipelineTag,
                     applyEVOverride: false,
+                    version: engine,
+                    preview: request.qualityTier.isInteractive,
                     onPhase: breadcrumb
                 )
             } else {
+                guard let context = v2Context else {
+                    throw MasterRenderError.renderingFailed("Missing Film V2 session context.")
+                }
                 film = try await filmPipeline.finishFromLinearExposure(
                     linearTexture: optical.linearTexture,
                     context: context,
@@ -1208,6 +1253,39 @@ final class MasterRenderCoordinator: Sendable {
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,
             pipelineTag: pipelineTag
+        )
+    }
+
+    private func makeCinemaOpticalRequest(
+        linearTexture: MTLTexture,
+        metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
+        depthArchive: DepthMapArchive?,
+        request: RenderRequest
+    ) -> OpticalRenderRequest {
+        OpticalRenderRequest(
+            linearTexture: linearTexture,
+            lens: request.lens,
+            aperture: request.aperture,
+            focusTapX: request.focusTapX,
+            focusTapY: request.focusTapY,
+            manualFocusDistanceMeters: request.manualFocusDistanceMeters,
+            manualFocalLengthMM: request.manualFocalLengthMM,
+            maxCoCPx: request.maxCoCPx,
+            qualityTier: request.qualityTier,
+            backgroundSamples: request.backgroundSamplesOverride,
+            foregroundSamples: request.foregroundSamplesOverride,
+            rlIterations: nil,
+            applyGlare: request.applyGlare,
+            applyDistortion: request.applyDistortion,
+            produceDisplayOutput: false,
+            depthMap: depthMap,
+            depthArchive: depthArchive,
+            exifFocalLength35mm: metadata?.exifFocalLength35mm,
+            depthRGBLinear: nil,
+            guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
+            captureRefinedDepth: request.qualityTier == .interactivePreview,
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
         )
     }
 
