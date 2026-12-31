@@ -172,23 +172,12 @@ enum CubeLUTExporter {
             for g in 0..<edge {
                 for r in 0..<edge {
                     let index = r + edge * g + edge * edge * b
-                    let linear = SIMD3<Double>(
-                        Double(finiteOrZero(linearSRGB[index * 3])),
-                        Double(finiteOrZero(linearSRGB[index * 3 + 1])),
-                        Double(finiteOrZero(linearSRGB[index * 3 + 2]))
+                    let linear = SIMD3<Float>(
+                        finiteOrZero(linearSRGB[index * 3]),
+                        finiteOrZero(linearSRGB[index * 3 + 1]),
+                        finiteOrZero(linearSRGB[index * 3 + 2])
                     )
-                    let targetLinear: SIMD3<Double>
-                    switch target {
-                    case .rec709:
-                        targetLinear = linear
-                    case .displayP3:
-                        targetLinear = multiply(srgbToP3, linear)
-                    }
-                    let encoded = SIMD3<Double>(
-                        linearToSRGB(targetLinear.x),
-                        linearToSRGB(targetLinear.y),
-                        linearToSRGB(targetLinear.z)
-                    )
+                    let encoded = displayEncodedRGB(linearSRGB: linear, target: target)
                     let line = String(
                         format: "%.6f %.6f %.6f",
                         locale: posix,
@@ -199,6 +188,32 @@ enum CubeLUTExporter {
             }
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Converts linear sRGB/Rec.709 point-kernel output to display-encoded RGB in `target`.
+    /// Shared by `.cube` serialization and the Stage 12A live Spectral 3D LUT baker so both
+    /// Display P3 outputs use the exact same matrices and IEC 61966-2-1 OETF.
+    static func displayEncodedRGB(
+        linearSRGB: SIMD3<Float>,
+        target: Target
+    ) -> SIMD3<Double> {
+        let linear = SIMD3<Double>(
+            Double(finiteOrZero(linearSRGB.x)),
+            Double(finiteOrZero(linearSRGB.y)),
+            Double(finiteOrZero(linearSRGB.z))
+        )
+        let targetLinear: SIMD3<Double>
+        switch target {
+        case .rec709:
+            targetLinear = linear
+        case .displayP3:
+            targetLinear = multiply(srgbToP3, linear)
+        }
+        return SIMD3<Double>(
+            linearToSRGB(targetLinear.x),
+            linearToSRGB(targetLinear.y),
+            linearToSRGB(targetLinear.z)
+        )
     }
 
     /// Writes the `.cube` text to a sanitized temporary file for the system Share sheet.

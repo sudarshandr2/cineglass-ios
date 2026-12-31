@@ -60,6 +60,12 @@ final class AppState {
     var isFilmStripPresented = false
     var selectedFrameGuide: FrameGuideMode = .lensNative
     var showsRuleOfThirds = false
+    /// Stage 12A persisted preview-only assists (horizon level / focus peaking / zebras; all off).
+    var assistSettings: ViewfinderAssistSettings = ViewfinderAssistSettings.load()
+    /// Stage 12A active film engine mirrored from UserDefaults for live Spectral LUT parity.
+    var filmEngineVersion: FilmEngineVersion = FilmEngineVersion.current
+    /// Stage 12A lifecycle-gated CoreMotion horizon level monitor.
+    let horizonLevel = HorizonLevelMonitor()
     var focusReticle: FocusReticleState?
     /// Live View Depth Experiment Lab focus plane (meters): updated by tap-to-focus / manual
     /// focus and kept after the reticle fades so the live bokeh disc gather stays focused.
@@ -343,6 +349,7 @@ final class AppState {
         guard !isGalleryPresented else { return }
         isGalleryPresented = true
         suspendCamera(reason: "gallery")
+        syncHorizonLevelMonitor()
     }
 
     /// Pauses the live camera + Live Depth while the Settings sheet is presented (battery, heat & RAM).
@@ -350,6 +357,7 @@ final class AppState {
         guard !isSettingsPresented else { return }
         isSettingsPresented = true
         suspendCamera(reason: "settings")
+        syncHorizonLevelMonitor()
     }
 
     private func suspendCamera(reason: String) {
@@ -361,6 +369,7 @@ final class AppState {
         if hasStarted {
             isCameraSuspended = true
         }
+        syncHorizonLevelMonitor()
         let camera = self.camera
         cameraStopTask = Task { [weak self] in
             await camera.stop()
@@ -376,6 +385,7 @@ final class AppState {
         guard isGalleryPresented else { return }
         isGalleryPresented = false
         resumeCameraIfNeeded()
+        syncHorizonLevelMonitor()
     }
 
     /// Resumes the capture session when Settings closes (unless backgrounded or another cover is open).
@@ -383,6 +393,7 @@ final class AppState {
         guard isSettingsPresented else { return }
         isSettingsPresented = false
         resumeCameraIfNeeded()
+        syncHorizonLevelMonitor()
     }
 
     private func resumeCameraIfNeeded() {
@@ -404,6 +415,7 @@ final class AppState {
             _ = await pendingStop?.value
             await self?.resumeCameraAfterBackground()
         }
+        syncHorizonLevelMonitor()
     }
 
     /// Pure lifecycle gate shared by the Darkroom-dismiss and foreground-resume paths: the camera
@@ -491,6 +503,7 @@ final class AppState {
         isCameraAvailable = false
         cameraError = nil
         captureError = nil
+        syncHorizonLevelMonitor()
         let pendingStop = cameraStopTask
         Task { [weak self] in
             _ = await pendingStop?.value
@@ -515,6 +528,7 @@ final class AppState {
             if isAppActive, !isAppInBackground, !isGalleryPresented, !isSettingsPresented, isCameraSuspended {
                 resumeCameraIfNeeded()
             }
+            syncHorizonLevelMonitor()
         }
         isCameraAvailable = false
         do {
@@ -607,6 +621,7 @@ final class AppState {
         isCameraSuspended = true
         isAppActive = false
         isAppInBackground = true
+        syncHorizonLevelMonitor()
         telemetryTask?.cancel()
         telemetryTask = nil
         histogramTask?.cancel()
@@ -637,6 +652,7 @@ final class AppState {
     func enterForeground() {
         isAppActive = true
         isAppInBackground = false
+        syncHorizonLevelMonitor()
         guard Self.shouldResumeCamera(
             isDarkroomPresented: false,
             isGalleryPresented: isGalleryPresented,
@@ -667,6 +683,7 @@ final class AppState {
             if isAppActive, !isAppInBackground, !isGalleryPresented, !isSettingsPresented, isCameraSuspended {
                 resumeCameraIfNeeded()
             }
+            syncHorizonLevelMonitor()
         }
         // A resume can race with the Gallery/Settings opening or the app backgrounding
         // (`lifecycle: enter background`): bail out before touching the session or publishing
@@ -740,6 +757,7 @@ final class AppState {
     /// immediately. Downloaded weights stay on disk and reload lazily on the next depth pass.
     func handleMemoryWarning() {
         let estimator = DepthPro2CoreMLEstimator.shared
+        LiveSpectralLUTTextureCache.shared.removeAll()
         Task { [weak self] in
             await estimator.unloadModel()
             let snapshot = await estimator.runtimeSnapshot()
@@ -788,6 +806,7 @@ final class AppState {
         hasStarted = false
         isStartInFlight = false
         isCameraStarting = false
+        syncHorizonLevelMonitor()
         await camera.stop()
         isCameraAvailable = false
         telemetry = simulatedTelemetry()
@@ -820,7 +839,11 @@ final class AppState {
 
     private func applyResolvedOrientation(_ resolved: CameraInterfaceOrientation) {
         let angle = CameraVideoRotation.rotationAngle(for: resolved)
+        let orientationChanged = interfaceOrientation != resolved
         interfaceOrientation = resolved
+        if orientationChanged {
+            syncHorizonLevelMonitor()
+        }
         guard angle != videoRotationAngle else { return }
         videoRotationAngle = angle
         Task { [camera, angle] in
@@ -857,7 +880,8 @@ final class AppState {
         haptics.play(.manualTick)
     }
 
-    /// Current live Metal viewfinder configuration (active mode, lens, stock, focal crop, MF peaking, aspect crop).
+    /// Current live Metal viewfinder configuration (active mode, lens, stock, focal crop, preview
+    /// assists, film engine and aspect crop).
     var livePreviewConfiguration: LivePreviewConfiguration {
         let liveFocusMeters = controlState.focusDistanceMeters
             ?? focusReticle?.distanceMeters
@@ -865,7 +889,7 @@ final class AppState {
         return LivePreviewConfiguration.make(
             processingMode: captureMode,
             rotationSteps: AspectCropper.rotationSteps(forVideoRotationAngle: videoRotationAngle),
-            focusPeaking: controlState.focusMode == .manual,
+            focusPeaking: assistSettings.focusPeakingEnabled,
             lens: selectedLens,
             aspectOption: selectedAspectRatio,
             orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation,
@@ -875,7 +899,53 @@ final class AppState {
             filmLab: filmLab,
             focusDistanceMeters: liveFocusMeters,
             aperture: controlState.aperture,
+            filmEngine: filmEngineVersion,
+            zebrasEnabled: assistSettings.zebrasEnabled,
+            zebrasReduceMotion: UIAccessibility.isReduceMotionEnabled,
             filmNone: selectedFilmStockProfile == nil
+        )
+    }
+
+    // MARK: - Stage 12A preview assists
+
+    /// `true` while the live camera is running and no Gallery / Settings cover or background
+    /// stop is active; the CoreMotion horizon monitor runs only when this is true AND the level
+    /// assist is enabled.
+    var shouldResumeCameraForAssists: Bool {
+        hasStarted
+            && isCameraAvailable
+            && !isCameraSuspended
+            && !isStartInFlight
+            && isAppActive
+            && !isAppInBackground
+            && !isGalleryPresented
+            && !isSettingsPresented
+    }
+
+    func setAssist(_ assist: ViewfinderAssistSettings.Assist, enabled: Bool) {
+        guard assistSettings.isEnabled(assist) != enabled else { return }
+        assistSettings.setEnabled(enabled, for: assist)
+        ViewfinderAssistSettings.save(assistSettings)
+        syncHorizonLevelMonitor()
+    }
+
+    func toggleAssist(_ assist: ViewfinderAssistSettings.Assist) {
+        setAssist(assist, enabled: !assistSettings.isEnabled(assist))
+    }
+
+    /// Reloads persisted Settings / FormatPopover values after the Settings sheet closes so the
+    /// live configuration (film engine + assists) updates immediately.
+    func reloadPersistedSettings() {
+        assistSettings = ViewfinderAssistSettings.load()
+        filmEngineVersion = FilmEngineVersion.current
+        syncHorizonLevelMonitor()
+    }
+
+    private func syncHorizonLevelMonitor() {
+        horizonLevel.update(
+            isLevelEnabled: assistSettings.levelEnabled,
+            shouldResumeCamera: shouldResumeCameraForAssists,
+            orientation: interfaceOrientation == .unknown ? .portrait : interfaceOrientation
         )
     }
 

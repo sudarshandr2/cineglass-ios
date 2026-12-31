@@ -12,15 +12,21 @@ using namespace metal;
 //         cropZoomFactor -> sensor aspect -> orientation rotation, ALL around
 //         UV center (0.5, 0.5)), subtle radial distortion, live LensProfile
 //         vignette / glass tint / glare, active CaptureProcessingMode look,
-//         Tungsten Amber focus peaking when MF is active, sRGB display encoding.
+//         preview-only highlight zebras and 3×3 Sobel focus peaking (AF/MF when
+//         enabled), sRGB display encoding.
 //
 // Mirrors LivePreviewUniforms (112 bytes: 6 float4 + 1 uint4).
 // extra.w carries the selected film stock's saturation (legacy fallback),
-// meta.z bit0 = full range / bit1 = 33³ Film V2 3D LUT active / bit2 = live
-// depth bokeh or heatmap texture (texture 4) active / bit3 = raw depth heatmap
-// (bypasses look/LUT/vignette/glow so the overlay reads as calibrated depth) /
-// bit4 = Film: None bypass (skips legacy mode look + stock saturation for neutral
-// output), and meta.w carries the live film grain strength as float bits.
+// meta.z bit0 = full range / bit1 = 33³ film 3D LUT active (Film V2 or Stage 10E
+// Spectral V3/V4) / bit2 = live depth bokeh or heatmap texture (texture 4) active /
+// bit3 = raw depth heatmap (bypasses look/LUT/vignette/glow so the overlay reads as
+// calibrated depth) / bit4 = Film: None bypass (skips legacy mode look + stock
+// saturation for neutral output) / bit5 = preview-only highlight zebras /
+// bit6 = static zebra hatch (Reduce Motion) / bit7 = Spectral V3/V4 Display P3
+// LUT (sRGB↔P3 conversion around the half-texel sample) / bits 8..15 = zebra
+// phase byte, and meta.w carries the live film grain strength as float bits.
+// Preview-only assists (zebras + Sobel focus peaking) are strictly disabled on
+// captured/exported photos and zero-cost bypassed when their flag is off.
 // ===========================================================================
 
 struct LivePreviewUniforms {
@@ -267,19 +273,49 @@ inline float4 liveCompositePixel(
         displayIn = clamp(liveYCbCrToDisplay(ySample, cbcrSample, fullRange), float3(0.0f), float3(1.0f));
     }
 
+    // Pre-LUT display-referred luminance drives the preview-only highlight zebras (0.95 clip).
+    float preLutLuma = dot(displayIn, float3(0.2126f, 0.7152f, 0.0722f));
+
     int mode = int(u.look.x + 0.5f);
     float contrast = max(u.extra.y, 0.5f);
     bool useFilmLUT = (u.meta.z & 2u) != 0u;
     float3 linear;
 
     if (useFilmLUT) {
-        // 33³ Film V2 3D LUT baked from CAT16, H&D curves, DIR matrix, print/dye curves,
-        // B&W luminance weights and Film Lab printer lights. Hardware trilinear filtering.
+        // 33³ 3D LUT: Film V2 (sRGB lattice) or Stage 10E Spectral V3/V4 (Display P3 lattice).
+        // Exact half-texel inset normalization keeps endpoints [0, 1] exact under hardware
+        // trilinear clamp-to-edge sampling: uvw = (0.5 + rgb * 32.0) / 33.0.
         constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         constexpr float lutSize = 33.0f;
-        float3 lutCoord = (clamp(displayIn, float3(0.0f), float3(1.0f)) * (lutSize - 1.0f) + 0.5f) / lutSize;
+        bool spectralP3 = (u.meta.z & 128u) != 0u;
+        float3 lutInput = clamp(displayIn, float3(0.0f), float3(1.0f));
+        if (spectralP3) {
+            // Live camera YCbCr is Rec.709/sRGB display-encoded; convert linear sRGB -> linear P3
+            // (same matrix as CubeLUTExporter / SpectralFilmV3Common.h) before sampling the
+            // Display P3 Spectral LUT.
+            float3 linSRGB = liveDecodeSRGB(lutInput);
+            float3 linP3 = float3(
+                0.82246196564f * linSRGB.r + 0.17753803436f * linSRGB.g,
+                0.03319419516f * linSRGB.r + 0.96680580484f * linSRGB.g,
+                0.017082627101f * linSRGB.r + 0.072397444167f * linSRGB.g + 0.910519928732f * linSRGB.b
+            );
+            lutInput = liveEncodeSRGB(clamp(linP3, float3(0.0f), float3(1.0f)));
+        }
+        float3 lutCoord = (0.5f + lutInput * 32.0f) / lutSize;
         float3 filmDisplay = clamp(lutTex.sample(lutSampler, lutCoord).rgb, float3(0.0f), float3(1.0f));
-        linear = liveDecodeSRGB(filmDisplay);
+        if (spectralP3) {
+            // Display P3 LUT output -> linear P3 -> linear sRGB working space for the shared
+            // lens character / glow / shoulder / sRGB output path.
+            float3 linP3 = liveDecodeSRGB(filmDisplay);
+            float3 linSRGB = float3(
+                1.22494018f * linP3.r - 0.22494018f * linP3.g,
+                -0.04205695f * linP3.r + 1.04205695f * linP3.g,
+                -0.01963755f * linP3.r - 0.07863605f * linP3.g + 1.09827360f * linP3.b
+            );
+            linear = max(linSRGB, float3(0.0f));
+        } else {
+            linear = liveDecodeSRGB(filmDisplay);
+        }
     } else {
         linear = liveDecodeSRGB(displayIn);
         bool filmBypass = (u.meta.z & 16u) != 0u;
@@ -351,14 +387,40 @@ inline float4 liveCompositePixel(
         display = clamp(display + float3(noise) * grainStrength * grainWeight, float3(0.0f), float3(1.0f));
     }
 
-    // Live focus peaking in Tungsten Amber (#F5A623) while MF is active.
+    // Preview-only highlight zebras: subtle crisp 45° diagonal hatching on pre-LUT clipped
+    // pixels (>= 0.95 display luma). Zero-cost bypassed when bit5 is off; static when Reduce
+    // Motion sets bit6; gentle phase drift otherwise from bits 8..15.
+    if ((u.meta.z & 32u) != 0u && preLutLuma >= 0.95f) {
+        float2 pixel = floor(clamp(viewUV, float2(0.0f), float2(1.0f)) * max(u.viewport.xy, float2(1.0f)));
+        float phase = 0.0f;
+        if ((u.meta.z & 64u) == 0u) {
+            uint phaseByte = (u.meta.z >> 8u) & 0xFFu;
+            phase = float(phaseByte) * (1.0f / 256.0f);
+        }
+        float stripe = fract((pixel.x + pixel.y) * (1.0f / 8.0f) + phase);
+        float3 zebraAmber = float3(0.9098f, 0.5098f, 0.1176f);
+        if (stripe >= 0.5f) {
+            display = mix(display, zebraAmber, 0.42f);
+        } else {
+            display = mix(display, display * 0.45f, 0.55f);
+        }
+    }
+
+    // Preview-only 3×3 Sobel focus peaking in Tungsten Amber (works in both AF and MF
+    // whenever enabled; zero-cost bypassed when viewport.w is off).
     if (u.viewport.w > 0.5f) {
-        float2 texel = 1.5f / float2(max(float(u.meta.x), 1.0f), max(float(u.meta.y), 1.0f));
-        float yl = yTex.sample(s, clamp(rawUV - float2(texel.x, 0.0f), float2(0.0f), float2(1.0f))).r;
-        float yr = yTex.sample(s, clamp(rawUV + float2(texel.x, 0.0f), float2(0.0f), float2(1.0f))).r;
-        float yu = yTex.sample(s, clamp(rawUV - float2(0.0f, texel.y), float2(0.0f), float2(1.0f))).r;
-        float yd = yTex.sample(s, clamp(rawUV + float2(0.0f, texel.y), float2(0.0f), float2(1.0f))).r;
-        float grad = length(float2(yr - yl, yd - yu));
+        float2 texel = 1.0f / max(float2(max(float(u.meta.x), 1.0f), max(float(u.meta.y), 1.0f)), float2(1.0f));
+        float tl = yTex.sample(s, clamp(rawUV + float2(-texel.x, -texel.y), float2(0.0f), float2(1.0f))).r;
+        float tm = yTex.sample(s, clamp(rawUV + float2(0.0f, -texel.y), float2(0.0f), float2(1.0f))).r;
+        float tr = yTex.sample(s, clamp(rawUV + float2(texel.x, -texel.y), float2(0.0f), float2(1.0f))).r;
+        float ml = yTex.sample(s, clamp(rawUV + float2(-texel.x, 0.0f), float2(0.0f), float2(1.0f))).r;
+        float mr = yTex.sample(s, clamp(rawUV + float2(texel.x, 0.0f), float2(0.0f), float2(1.0f))).r;
+        float bl = yTex.sample(s, clamp(rawUV + float2(-texel.x, texel.y), float2(0.0f), float2(1.0f))).r;
+        float bm = yTex.sample(s, clamp(rawUV + float2(0.0f, texel.y), float2(0.0f), float2(1.0f))).r;
+        float br = yTex.sample(s, clamp(rawUV + float2(texel.x, texel.y), float2(0.0f), float2(1.0f))).r;
+        float gx = (tr + 2.0f * mr + br) - (tl + 2.0f * ml + bl);
+        float gy = (bl + 2.0f * bm + br) - (tl + 2.0f * tm + tr);
+        float grad = length(float2(gx, gy)) * 0.25f;
         float threshold = max(u.halation.w, 0.02f);
         float peak = smoothstep(threshold, threshold + 0.16f, grad) * max(u.extra.x, 0.0f);
         // Suppress peaking on clipped flat whites.

@@ -23,7 +23,7 @@ struct LivePreviewUniforms: Sendable, Equatable {
     var halation: SIMD4<Float>   // x=threshold, y=strength, z=radius, w=peakingThreshold
     var extra: SIMD4<Float>      // x=peakingGain, y=contrast, z=glowTintStrength, w=stockSaturation (1.0 neutral)
     var crop: SIMD4<Float>       // x=originX, y=originY, z=width, w=height (normalized rotated-frame crop)
-    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange, bit1 filmLUT, bit2 depth bokeh/heatmap, bit3 raw heatmap, bit4 film bypass / Film None), w=grainStrength float bits
+    var meta: SIMD4<UInt32>      // x=sourceWidth, y=sourceHeight (landscape-normalized), z=flags(bit0 fullRange, bit1 filmLUT, bit2 depth bokeh/heatmap, bit3 raw heatmap, bit4 film bypass / Film None, bit5 zebras, bit6 zebra static / Reduce Motion, bit7 Spectral P3 LUT, bits 8...15 zebra phase byte), w=grainStrength float bits
 
     /// Landscape-normalized sensor dimensions (`width >= height`) + display rotation steps.
     ///
@@ -176,6 +176,30 @@ struct LivePreviewUniforms: Sendable, Equatable {
     /// Builds the ABI block for one drawable + live frame size. The working-aspect center crop is
     /// derived from the canonical `FramingGeometry` (same source of truth as capture / Darkroom),
     /// so a 4:3 sensor framed at 3:2 / 16:9 / 1:1 crops exactly like the exported HEIF/JPEG.
+    /// Exact half-texel inset 3D LUT coordinate `(0.5 + rgb * (n - 1)) / n` (for 33³:
+    /// `(0.5 + rgb * 32.0) / 33.0`) keeping endpoints `[0, 1]` exact under hardware trilinear
+    /// clamp-to-edge sampling. Shared by the Metal shader contract and Stage 12A tests.
+    static func halfTexelLUTCoordinate(
+        rgb: SIMD3<Float>,
+        size: Int = LiveFilmLUTData.defaultDimension
+    ) -> SIMD3<Float> {
+        let n = Float(max(size, 2))
+        let clamped = SIMD3<Float>(
+            min(max(rgb.x.isFinite ? rgb.x : 0, 0), 1),
+            min(max(rgb.y.isFinite ? rgb.y : 0, 0), 1),
+            min(max(rgb.z.isFinite ? rgb.z : 0, 0), 1)
+        )
+        return (SIMD3<Float>(repeating: 0.5) + clamped * (n - 1)) / n
+    }
+
+    /// Quantized gentle zebra hatch phase byte (`0...255`) derived from elapsed seconds.
+    static func zebraPhaseByte(timeSeconds: Double) -> UInt32 {
+        guard timeSeconds.isFinite else { return 0 }
+        let cycle = timeSeconds * 0.18
+        let fraction = cycle - cycle.rounded(.down)
+        return UInt32(fraction * 256.0) & 0xFF
+    }
+
     static func make(
         configuration: LivePreviewConfiguration,
         drawableWidth: Int,
@@ -184,7 +208,8 @@ struct LivePreviewUniforms: Sendable, Equatable {
         sourceHeight: Int,
         fullRange: Bool = true,
         depthBokehEnabled: Bool = false,
-        depthHeatmapEnabled: Bool = false
+        depthHeatmapEnabled: Bool = false,
+        zebraPhase: UInt32 = 0
     ) -> LivePreviewUniforms {
         let sensor = normalizedSensorSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
         let geometry = framingGeometry(
@@ -198,6 +223,10 @@ struct LivePreviewUniforms: Sendable, Equatable {
             | (depthBokehEnabled ? 4 : 0)
             | (depthHeatmapEnabled ? 8 : 0)
             | (configuration.filmBypass ? 16 : 0)
+            | (configuration.zebrasEnabled ? 32 : 0)
+            | (configuration.zebrasEnabled && configuration.zebrasReduceMotion ? 64 : 0)
+            | (configuration.usesSpectralLUT ? 128 : 0)
+            | ((zebraPhase & 0xFF) << 8)
         let grainBits = configuration.grainStrength.bitPattern
         return LivePreviewUniforms(
             viewport: SIMD4<Float>(

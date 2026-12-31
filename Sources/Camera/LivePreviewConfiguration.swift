@@ -11,7 +11,7 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var processingMode: CaptureProcessingMode = .nativeFilm
     /// Clockwise display rotation steps (`0` landscape right, `1` portrait, `2` landscape left).
     var rotationSteps: Int = 1
-    /// Draw Tungsten Amber focus peaking while manual focus is active.
+    /// Draw preview-only amber focus peaking (works in both Auto and Manual focus when enabled).
     var focusPeaking: Bool = false
     /// Live lens mechanical vignette strength (`0...1`).
     var vignette: Float = 0.45
@@ -38,8 +38,15 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     var stockSaturation: Float = 1.0
     /// Selected film stock (drives the asynchronous 33³ live film LUT bake).
     var filmStock: FilmStockProfile? = nil
+    /// Active film engine: Standard V2 keeps the existing live V2 LUT; Spectral V3/V4 reuse the
+    /// Stage 11A GPU point-kernel LUT baker for 1:1 Stage 10E live color parity.
+    var filmEngine: FilmEngineVersion = .v2
     /// Film Lab overrides included in the live LUT (printer lights, contrast, saturation, fades).
     var filmOverrides = LabTimingOverrides()
+    /// Preview-only highlight zebra hatching (`ViewfinderAssistSettings.zebrasEnabled`).
+    var zebrasEnabled: Bool = false
+    /// Freeze zebra hatch phase when Reduce Motion is enabled.
+    var zebrasReduceMotion: Bool = false
     /// Target 35mm-equivalent focal length selected in the viewfinder.
     var targetFocalLengthMm: Double = 24
     /// Native 35mm-equivalent focal length of the active physical lens (`13` / `24` / `100`).
@@ -79,6 +86,11 @@ struct LivePreviewConfiguration: Sendable, Equatable {
     /// `true` when the live film LUT should be sampled instead of the legacy mode approximation.
     var usesFilmLUT: Bool { filmStock != nil }
 
+    /// `true` when the live 3D LUT is baked from Stage 10E Spectral V3/V4 (Display P3 target).
+    var usesSpectralLUT: Bool {
+        filmStock != nil && (filmEngine == .v3 || filmEngine == .v4)
+    }
+
     /// Shader mode index: `0` Process Zero, `1` Native Film, `2` ProRAW, `3` Apple Max.
     var modeIndex: Int {
         switch processingMode {
@@ -107,12 +119,18 @@ struct LivePreviewConfiguration: Sendable, Equatable {
         filmLab: FilmLabSettings? = nil,
         focusDistanceMeters: Double? = nil,
         aperture: Double? = nil,
+        filmEngine: FilmEngineVersion = .v2,
+        zebrasEnabled: Bool = false,
+        zebrasReduceMotion: Bool = false,
         filmNone: Bool = false
     ) -> LivePreviewConfiguration {
         var config = LivePreviewConfiguration()
         config.processingMode = processingMode
         config.rotationSteps = ((rotationSteps % 4) + 4) % 4
         config.focusPeaking = focusPeaking
+        config.filmEngine = filmEngine
+        config.zebrasEnabled = zebrasEnabled
+        config.zebrasReduceMotion = zebrasReduceMotion
         if let lens {
             config.lensActive = true
             let overrides = lens.characterOverrides ?? LensCharacterOverrides()

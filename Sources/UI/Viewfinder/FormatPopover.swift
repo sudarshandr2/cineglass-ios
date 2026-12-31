@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// Compact matte format popover anchored directly below the top instrument bar: two crisp
-/// horizontal pill rows — `RESOLUTION` (`12MP | 24MP | 48MP`) and `ASPECT` (`Native | 4:3 | 3:2 |
-/// 16:9 | 1.85:1 | 2.39:1 | 1:1`). Zero prose descriptions; dismisses on selection or tap outside.
+/// Compact matte format popover anchored directly below the top instrument bar: crisp
+/// horizontal pill rows — `RESOLUTION` (`12MP | 24MP | 48MP`), `ASPECT` (`Native | 4:3 | 3:2 |
+/// 16:9 | 1.85:1 | 2.39:1 | 1:1`) and the Stage 12A `ASSISTS` row (`LEVEL | PEAK | ZEBRA`,
+/// preview-only 44 pt `tactileKey` toggles with `signalAmber` active state). Zero prose
+/// descriptions; resolution/aspect dismiss on selection, assists stay open for multi-toggle.
 struct FormatPopover: View {
     let appState: AppState
 
@@ -26,6 +28,14 @@ struct FormatPopover: View {
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
+            }
+            .frame(height: ThemeTokens.Layout.minTouchTarget)
+
+            HStack(spacing: ThemeTokens.Spacing.sm) {
+                rowLabel("ASSISTS", accessibilityLabel: "Viewfinder assists")
+                ForEach(ViewfinderAssistSettings.Assist.allCases) { assist in
+                    assistPill(assist)
+                }
             }
             .frame(height: ThemeTokens.Layout.minTouchTarget)
         }
@@ -108,5 +118,30 @@ struct FormatPopover: View {
         .accessibilityLabel(option.accessibilityName)
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private func assistPill(_ assist: ViewfinderAssistSettings.Assist) -> some View {
+        let isOn = appState.assistSettings.isEnabled(assist)
+        return Button {
+            appState.toggleAssist(assist)
+        } label: {
+            Text(assist.title)
+                .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
+                .foregroundStyle(isOn ? ThemeTokens.signalAmber : ThemeTokens.boneWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .ramsTile(
+                    cornerRadius: ThemeTokens.Radius.key,
+                    fill: ThemeTokens.tactileKey,
+                    isActive: isOn,
+                    showsHairline: true
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel(assist.accessibilityLabel)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(isOn ? [.isSelected] : [])
     }
 }

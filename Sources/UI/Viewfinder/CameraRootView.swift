@@ -113,9 +113,10 @@ struct CameraRootView: View {
                 // Pause the live AVCaptureSession + Live Depth behind Settings (battery, heat, RAM).
                 appState.suspendCameraForSettings()
             } else {
-                // Refresh the Developer HUD toggle after Settings closes, then resume the camera
-                // only if the app is active and no other cover is presented.
+                // Refresh the Developer HUD + persisted assist / film-engine values after Settings
+                // closes, then resume the camera only if active and no other cover is presented.
                 developerHUDEnabled = DeveloperHUDSetting.isEnabled()
+                appState.reloadPersistedSettings()
                 appState.resumeCameraFromSettings()
             }
         }
@@ -226,6 +227,13 @@ struct CameraRootView: View {
                 isNonNativeAspect: appState.selectedAspectRatio != .native
             )
 
+            if appState.assistSettings.levelEnabled {
+                HorizonLevelOverlayHost(monitor: appState.horizonLevel)
+                    .frame(width: frame.width, height: frame.height)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
             // Transient auto-zoom confirmation sits 16 pt INSIDE the top-centre of the clipped
             // viewfinder window. Status notices take priority in the same slot.
             if appState.activePanel == nil,
@@ -276,6 +284,13 @@ struct CameraRootView: View {
                 isNonNativeAspect: appState.selectedAspectRatio != .native,
                 frameRectOverride: CGRect(origin: .zero, size: frame.size)
             )
+
+            if appState.assistSettings.levelEnabled {
+                HorizonLevelOverlayHost(monitor: appState.horizonLevel)
+                    .frame(width: frame.width, height: frame.height)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
 
             if developerHUDEnabled {
                 DeveloperTelemetryTag(text: appState.liveDepth.telemetry.pillText)

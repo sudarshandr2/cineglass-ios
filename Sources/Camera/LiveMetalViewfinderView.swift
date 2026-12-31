@@ -86,8 +86,8 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
         private var pinchStartFocalLength: Double?
         private var lastReportedAngle: CGFloat = 0
         private var didReportRotation = false
-        var lutKey: LiveFilmLUTKey?
-        var lutTask: Task<Void, Never>?
+        private var lutRequest: LivePreviewLUTRequest?
+        private var lutTask: Task<Void, Never>?
         var lastPresentedGeneration: Int = -1
         private var frameGeneration = 0
 
@@ -165,21 +165,35 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
             frameTask = nil
             lutTask?.cancel()
             lutTask = nil
-            lutKey = nil
+            lutRequest = nil
             renderer = nil
         }
 
-        /// Re-bakes the 33³ Film V2 LUT asynchronously whenever the active stock or Film Lab look
-        /// (printer lights, contrast, saturation, exposure, fades) changes. Zero per-frame CPU cost.
+        /// Re-bakes the 33³ live LUT asynchronously whenever the active stock, film engine or Film
+        /// Lab look changes. Standard V2 keeps the existing CPU baker untouched; Spectral V3/V4
+        /// reuse the Stage 11A GPU point-kernel baker with a bounded LRU texture cache so
+        /// scrubbing across the Film drawer is instant without RAM growth.
         private func refreshFilmLUT(for configuration: LivePreviewConfiguration) {
             guard let stock = configuration.filmStock else { return }
+            if configuration.usesSpectralLUT {
+                refreshSpectralLUT(for: configuration, stock: stock)
+            } else {
+                refreshFilmV2LUT(for: configuration, stock: stock)
+            }
+        }
+
+        private func refreshFilmV2LUT(
+            for configuration: LivePreviewConfiguration,
+            stock: FilmStockProfile
+        ) {
             let key = LiveFilmLUTKey(
                 stock: stock,
                 overrides: configuration.filmOverrides,
                 dimension: LiveFilmLUTData.defaultDimension
             )
-            guard key != lutKey else { return }
-            lutKey = key
+            let request = LivePreviewLUTRequest.filmV2(key)
+            guard request != lutRequest else { return }
+            lutRequest = request
             lutTask?.cancel()
             let overrides = configuration.filmOverrides
             lutTask = Task { @MainActor [weak self] in
@@ -189,6 +203,50 @@ struct LiveMetalViewfinderView: UIViewRepresentable {
                 guard let texture = LiveFilmLUTTextureFactory.makeTexture(device: device, data: data) else { return }
                 self.renderer?.updateFilmLUT(texture)
                 self.view?.draw()
+            }
+        }
+
+        private func refreshSpectralLUT(
+            for configuration: LivePreviewConfiguration,
+            stock: FilmStockProfile
+        ) {
+            let key = LiveSpectralLUTKey(
+                stock: stock,
+                engine: configuration.filmEngine,
+                overrides: configuration.filmOverrides,
+                dimension: LiveSpectralLUTData.defaultDimension
+            )
+            let request = LivePreviewLUTRequest.spectral(key)
+            guard request != lutRequest else { return }
+            lutRequest = request
+            lutTask?.cancel()
+            if let cached = LiveSpectralLUTTextureCache.shared.texture(for: key) {
+                renderer?.updateFilmLUT(cached)
+                view?.draw()
+                return
+            }
+            let overrides = configuration.filmOverrides
+            let engine = configuration.filmEngine
+            lutTask = Task { @MainActor [weak self] in
+                do {
+                    let data = try await LiveSpectralLUTBaker.shared.bake(
+                        stock: stock,
+                        engine: engine,
+                        overrides: overrides
+                    )
+                    guard !Task.isCancelled, let self else { return }
+                    guard let device = self.view?.device ?? MTLCreateSystemDefaultDevice() else { return }
+                    guard let texture = LiveFilmLUTTextureFactory.makeTexture(device: device, data: data) else { return }
+                    LiveSpectralLUTTextureCache.shared.store(texture, for: key)
+                    self.renderer?.updateFilmLUT(texture)
+                    self.view?.draw()
+                } catch {
+                    AppSessionLogger.shared.log(
+                        .camera,
+                        level: .warning,
+                        "live:spectral-lut-failed stock=\(stock.id) engine=\(engine.rawValue) \(error.localizedDescription)"
+                    )
+                }
             }
         }
 

@@ -39,6 +39,8 @@ struct ModelDownloadSheet: View {
     @State private var filmEngineVersion = FilmEngineVersion.current
     /// Developer HUD toggle (persisted, default OFF — keeps the viewfinder optical frame clean).
     @State private var developerHUDEnabled = DeveloperHUDSetting.isEnabled()
+    /// Stage 12A preview-only viewfinder assists (persisted, all default OFF).
+    @State private var assistSettings = ViewfinderAssistSettings.load()
 
     private enum ScrollAnchor: Hashable {
         case advanced
@@ -96,6 +98,9 @@ struct ModelDownloadSheet: View {
         }
         .onChange(of: developerHUDEnabled) { _, newValue in
             DeveloperHUDSetting.setEnabled(newValue)
+        }
+        .onChange(of: assistSettings) { _, newValue in
+            ViewfinderAssistSettings.save(newValue)
         }
         .onChange(of: installer.downloadURLString) { _, _ in
             importErrorMessage = nil
@@ -233,8 +238,52 @@ struct ModelDownloadSheet: View {
                     .foregroundStyle(ThemeTokens.graphite)
                     .padding(.horizontal, 4)
             }
+            assistCard
         }
         .animation(settingsAnimation, value: liveDepth.mode != .off)
+    }
+
+    private var assistCard: some View {
+        VStack(spacing: 0) {
+            assistToggleRow(
+                title: ViewfinderAssistSettings.Assist.level.displayName,
+                subtitle: "Spirit level overlay with dead-level snap",
+                isOn: $assistSettings.levelEnabled
+            )
+            rowSeparator.padding(.leading, 16)
+            assistToggleRow(
+                title: ViewfinderAssistSettings.Assist.focusPeaking.displayName,
+                subtitle: "Highlight sharp edges in Auto and Manual focus",
+                isOn: $assistSettings.focusPeakingEnabled
+            )
+            rowSeparator.padding(.leading, 16)
+            assistToggleRow(
+                title: ViewfinderAssistSettings.Assist.zebras.displayName,
+                subtitle: "Diagonal hatching on clipped highlights",
+                isOn: $assistSettings.zebrasEnabled
+            )
+        }
+        .settingsCard()
+    }
+
+    private func assistToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(ThemeTokens.signalAmber)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: Self.controlHeight)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
     }
 
     private func liveDepthRow(

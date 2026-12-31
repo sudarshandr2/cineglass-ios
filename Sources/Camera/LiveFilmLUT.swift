@@ -683,8 +683,19 @@ extension LiveFilmLUTBaker {
 /// Creates Metal `.type3D` `.rgba16Float` LUT textures with trilinear sampling support.
 enum LiveFilmLUTTextureFactory {
     static func makeTexture(device: MTLDevice, data: LiveFilmLUTData) -> MTLTexture? {
-        let n = data.dimension
-        guard n >= 2, data.halfBits.count == n * n * n * 4 else { return nil }
+        makeTexture(device: device, dimension: data.dimension, halfBits: data.halfBits)
+    }
+
+    static func makeTexture(device: MTLDevice, data: LiveSpectralLUTData) -> MTLTexture? {
+        makeTexture(device: device, dimension: data.dimension, halfBits: data.halfBits)
+    }
+
+    private static func makeTexture(
+        device: MTLDevice,
+        dimension n: Int,
+        halfBits: [UInt16]
+    ) -> MTLTexture? {
+        guard n >= 2, halfBits.count == n * n * n * 4 else { return nil }
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type3D
         descriptor.pixelFormat = .rgba16Float
@@ -698,7 +709,7 @@ enum LiveFilmLUTTextureFactory {
         let rowBytes = n * 4 * MemoryLayout<UInt16>.stride
         let sliceBytes = rowBytes * n
         let region = MTLRegionMake3D(0, 0, 0, n, n, n)
-        let ok: Bool = data.halfBits.withUnsafeBytes { raw in
+        let ok: Bool = halfBits.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return false }
             texture.replace(
                 region: region,

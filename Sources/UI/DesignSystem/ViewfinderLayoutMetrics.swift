@@ -68,8 +68,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let lensDrawerHeight: CGFloat = 420
     static let filmDrawerHeight: CGFloat = 184
     static let filmDrawerHeightAccessibility: CGFloat = 196
-    static let formatPopoverHeight: CGFloat = 132
-    static let formatPopoverHeightAccessibility: CGFloat = 148
+    static let formatPopoverHeight: CGFloat = 172
+    static let formatPopoverHeightAccessibility: CGFloat = 188
 
     // MARK: - Inputs
 

@@ -217,6 +217,9 @@ final class LivePreviewRenderer {
                 return false
             }
         }
+        let zebraPhase: UInt32 = configuration.zebrasEnabled && !configuration.zebrasReduceMotion
+            ? LivePreviewUniforms.zebraPhaseByte(timeSeconds: CACurrentMediaTime())
+            : 0
         var uniforms = LivePreviewUniforms.make(
             configuration: configuration,
             drawableWidth: outWidth,
@@ -225,7 +228,8 @@ final class LivePreviewRenderer {
             sourceHeight: frame.height,
             fullRange: frame.isFullRange,
             depthBokehEnabled: depthActive,
-            depthHeatmapEnabled: depthActive && liveDepthVisualization == .heatmap
+            depthHeatmapEnabled: depthActive && liveDepthVisualization == .heatmap,
+            zebraPhase: zebraPhase
         )
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
         guard let compute = commandBuffer.makeComputeCommandEncoder() else { return false }

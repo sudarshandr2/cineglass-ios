@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>CineGlass needs camera access to capture cinematic RAW photos using physical lens and film simulations.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>CineGlass uses device motion to draw the optional precision horizon spirit level in the viewfinder.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>CineGlass needs photo library access to import photos into the Darkroom for lens and film re-creation.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
