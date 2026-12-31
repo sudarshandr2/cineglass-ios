@@ -350,15 +350,17 @@ struct Stage10DFixTests {
         let pipeline = try SpectralFilmV3Pipeline()
         let width = 64
         let height = 64
-        let linear = try Self.makeTexture(
-            assets,
-            width: width,
-            height: height,
-            format: .rgba32Float,
-            rgba: [Float](repeating: 0.18, count: width * height * 4)
-        )
 
         func render(scale: Int) async throws -> [Float] {
+            // Fresh texture per call: `render(linearTexture:)` consumes a `sending` texture, so a
+            // captured non-Sendable MTLTexture cannot cross the isolation boundary.
+            let linear = try Self.makeTexture(
+                assets,
+                width: width,
+                height: height,
+                format: .rgba32Float,
+                rgba: [Float](repeating: 0.18, count: width * height * 4)
+            )
             let output = try await pipeline.render(
                 linearTexture: linear,
                 stock: stock,
