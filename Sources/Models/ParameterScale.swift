@@ -1,6 +1,6 @@
 import Foundation
 
-/// Discrete detent scale for a `ManualScrubberPopover` precision ruler.
+/// Discrete detent scale for a precision ruler (Lens & Aperture drawer + Rams manual exposure tray).
 ///
 /// Every parameter — numeric or film stock — is scrubbed in detent-index space so the ruler UI,
 /// haptics, and VoiceOver adjustable actions share one code path. All formatting helpers are pure
@@ -253,6 +253,62 @@ extension ParameterScale {
             defaultIndex: 0
         )
     }
+
+    // MARK: Darkroom / Gallery Photo Mode precision ruler scales
+
+    /// Film Lab effect multiplier (`grainScale` / `halationScale`): `0.00 ... 2.00` in 0.05 detents.
+    static let filmEffectScale: ParameterScale = {
+        let values = (0...40).map { Double($0) * 0.05 }
+        return ParameterScale(
+            labels: values.map { value in
+                "×" + value.formatted(.number.precision(.fractionLength(2)).grouping(.never))
+            },
+            values: values,
+            majorStride: 10,
+            midStride: 5,
+            defaultIndex: 20
+        )
+    }()
+
+    /// Film Lab manual negative exposure: `-3.0 ... +3.0 EV` in 0.1 EV detents (`0.0` default).
+    static let negativeExposureEV: ParameterScale = {
+        let values = (0...60).map { Double($0 - 30) / 10.0 }
+        return ParameterScale(
+            labels: values.map(formatExposureBias),
+            values: values,
+            majorStride: 10,
+            midStride: 5,
+            defaultIndex: 30
+        )
+    }()
+
+    /// Film Lab print contrast multiplier: `0.50 ... 1.50` in 0.05 detents (`1.00` default).
+    static let printContrast: ParameterScale = {
+        let values = (0...20).map { 0.5 + Double($0) * 0.05 }
+        return ParameterScale(
+            labels: values.map { value in
+                value.formatted(.number.precision(.fractionLength(2)).grouping(.never))
+            },
+            values: values,
+            majorStride: 5,
+            midStride: 1,
+            defaultIndex: 10
+        )
+    }()
+
+    /// Cinema printer-light channel: `0 ... 50` in single-unit detents (neutral `25`).
+    static let printerLight: ParameterScale = {
+        let values = (0...50).map { Double($0) }
+        return ParameterScale(
+            labels: values.map { value in
+                value.formatted(.number.precision(.fractionLength(0)).grouping(.never))
+            },
+            values: values,
+            majorStride: 5,
+            midStride: 1,
+            defaultIndex: 25
+        )
+    }()
 
     /// Scale for the given parameter and mounted lens.
     static func scale(for parameter: ActiveParameterPopover, lens: LensProfile?) -> ParameterScale {

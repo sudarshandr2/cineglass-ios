@@ -34,7 +34,8 @@ struct DarkroomLaunchSnapshot: Sendable, Equatable {
 /// sessions from `DarkroomSessionStore`, saves custom recipes through `PresetStore`, runs
 /// debounced `.interactivePreview` renders through `MasterRenderCoordinator` with
 /// generation-token cancellation, and drives `.fullCinemaExport` with live `OpticalStageProgress`
-/// streaming into `RenderProgressHUD` before saving to Photos via `PhotoKitSaver`.
+/// streaming into `exportProgress` (surfaced by Gallery Photo Mode) before saving to Photos via
+/// `PhotoKitSaver`.
 @MainActor
 @Observable
 final class DarkroomState {
@@ -60,6 +61,19 @@ final class DarkroomState {
         var lab: FilmLabSettings
         var aspectRatio: AspectRatioOption
         var exportOrientation: CameraInterfaceOrientation
+    }
+
+    /// Snapshot of the edit parameters at the moment the photo was opened (persisted record or
+    /// capture launch snapshot). Drives the Gallery Photo Mode `Save` highlight and `Reset` key.
+    struct EditBaseline: Equatable {
+        var lensId: String
+        var aperture: Double
+        var focusPoint: FocusPointRecord?
+        var focusDistanceMeters: Double?
+        var filmStockId: String
+        var pipelineMode: PipelineMode
+        var lab: FilmLabSettings
+        var aspectRatio: AspectRatioOption
     }
 
     // MARK: - Dependencies
@@ -217,6 +231,14 @@ final class DarkroomState {
     @ObservationIgnored private var launchSnapshot: DarkroomLaunchSnapshot?
     @ObservationIgnored private var launchPhotosAssetIdentifier: String?
     @ObservationIgnored private var previewGradeGeneration = 0
+    /// Opening edit parameters for the current photo (nil until a session / snapshot is loaded).
+    @ObservationIgnored private var editBaseline: EditBaseline?
+    /// Serializes Depth Pro 2 unload + render-cache purge from `resetForDismissal()` before the
+    /// next photo opens.
+    @ObservationIgnored private var teardownTask: Task<Void, Never>?
+    /// Generation of the import currently holding `isImportingPhoto` (a newer open generation
+    /// may supersede a stale, generation-invalidated import instead of silently bailing out).
+    @ObservationIgnored private var activeImportGeneration: Int?
 
     init(
         lenses: [LensProfile]? = nil,
@@ -351,6 +373,59 @@ final class DarkroomState {
         )
     }
 
+    /// `true` when the current edit parameters differ from the photo's opening baseline.
+    var hasModifiedEdits: Bool {
+        guard let baseline = editBaseline else { return false }
+        if selectedLensId != baseline.lensId { return true }
+        if abs(aperture - baseline.aperture) > 1e-4 { return true }
+        if focusPoint != baseline.focusPoint { return true }
+        if selectedFilmStockId != baseline.filmStockId { return true }
+        if pipelineMode != baseline.pipelineMode { return true }
+        if selectedAspectRatio != baseline.aspectRatio { return true }
+        return effectiveLabSettings != baseline.lab
+    }
+
+    /// `true` when any metric depth map is available for the open photo.
+    var hasDepthMap: Bool {
+        baseDepthMap != nil || depthMap != nil || depthMapPreviewImage != nil
+    }
+
+    private func captureEditBaseline() {
+        editBaseline = EditBaseline(
+            lensId: selectedLensId,
+            aperture: aperture,
+            focusPoint: focusPoint,
+            focusDistanceMeters: focusDistanceMeters,
+            filmStockId: selectedFilmStockId,
+            pipelineMode: pipelineMode,
+            lab: effectiveLabSettings,
+            aspectRatio: selectedAspectRatio
+        )
+    }
+
+    /// Restores every edit parameter to the photo's opening baseline (utility-strip Reset key).
+    func resetEdits() {
+        guard let baseline = editBaseline else { return }
+        selectedLensId = baseline.lensId
+        let savedLens = lenses.first(where: { $0.id == baseline.lensId })
+            ?? lensCatalog.first(where: { $0.id == baseline.lensId })
+            ?? lenses.first
+        let range = CameraControlState.apertureRange(for: savedLens)
+        aperture = min(max(baseline.aperture, range.lowerBound), range.upperBound)
+        focusPoint = baseline.focusPoint
+        focusDistanceMeters = baseline.focusDistanceMeters
+        resolvedFocusDistanceMeters = baseline.focusPoint == nil ? nil : baseline.focusDistanceMeters
+        renderedFocusDistanceMeters = nil
+        selectedFilmStockId = baseline.filmStockId
+        pipelineMode = baseline.pipelineMode
+        selectedAspectRatio = baseline.aspectRatio
+        applyLabSettings(baseline.lab)
+        refreshDerivedDepthView()
+        refreshFocusDistanceFromDepth()
+        refreshDepthMapPreviewImage()
+        haptics.play(.resetAuto)
+    }
+
     // MARK: - Lifecycle
 
     /// Loads the library + recipes, starts the model installer observer, applies the capture
@@ -364,6 +439,10 @@ final class DarkroomState {
         photosAssetIdentifier: String? = nil,
         resolvePendingSession: (@MainActor (Int) async -> UUID?)? = nil
     ) async {
+        let pendingTeardown = teardownTask
+        let startGeneration = openGeneration
+        await pendingTeardown?.value
+        guard startGeneration == openGeneration, !Task.isCancelled else { return }
         launchPhotosAssetIdentifier = photosAssetIdentifier
         if !hasStarted {
             hasStarted = true
@@ -380,6 +459,9 @@ final class DarkroomState {
             depthRuntime = await estimator.runtimeSnapshot()
             await refreshLibrary()
         }
+        // A dismissal reset during first-open initialization bumps `openGeneration`: keep the
+        // populated library/installer state but never apply a launch snapshot or open a session.
+        guard startGeneration == openGeneration, !Task.isCancelled else { return }
         // Capture look/framing is visible immediately (pending preview, completed session, or
         // before the record lands). The persisted session record stays authoritative below.
         if let launchSnapshot {
@@ -390,7 +472,11 @@ final class DarkroomState {
             pendingSessionPollTask = nil
             pendingCapturePreviewImage = nil
             isAwaitingCaptureSession = false
-            await openSession(id: initialSessionId, photoAssetIdentifier: photosAssetIdentifier)
+            await openSession(
+                id: initialSessionId,
+                photoAssetIdentifier: photosAssetIdentifier,
+                expectedGeneration: startGeneration
+            )
             return
         }
         // Stage 9C: tapped immediately after the shutter while the capture job is still
@@ -435,6 +521,7 @@ final class DarkroomState {
         if renderedImage == nil, let aspect = snapshotDisplayAspect(snapshot) {
             imageAspectRatio = CGFloat(aspect)
         }
+        captureEditBaseline()
         lastPersistedSignature = nil
     }
 
@@ -518,6 +605,88 @@ final class DarkroomState {
         pendingSessionPollTask = nil
     }
 
+    /// Cancel-safe Gallery Photo Mode → Grid teardown: cancels every in-flight preview / depth /
+    /// export / notice task, bumps generation tokens so late results are dropped, closes the
+    /// session (drops image / depth / preview buffers), resets edit fields to engine defaults,
+    /// then unloads transient Depth Pro 2 state and purges idle render caches off the current
+    /// hop. `start` / `openSession` / `importPhoto` await the teardown before opening the next
+    /// photo, so RAM stays flat across repeated grid ↔ photo hops.
+    func resetForDismissal() {
+        previewTask?.cancel()
+        previewTask = nil
+        pendingSessionPollTask?.cancel()
+        pendingSessionPollTask = nil
+        exportPhaseTask?.cancel()
+        exportPhaseTask = nil
+        noticeTask?.cancel()
+        noticeTask = nil
+        previewGeneration += 1
+        openGeneration += 1
+        exportGeneration += 1
+        previewGradeGeneration += 1
+        isExporting = false
+        exportProgress = nil
+        exportSuccessMessage = nil
+        exportErrorMessage = nil
+        errorMessage = nil
+        noticeMessage = nil
+        activeImportGeneration = nil
+        isImportingPhoto = false
+        closeSession()
+        previewErrorMessage = nil
+        editBaseline = nil
+        resetEditFieldsToDefaults()
+        teardownTask?.cancel()
+        let coordinator = self.coordinator
+        teardownTask = Task { [weak self] in
+            let estimator = DepthPro2CoreMLEstimator.shared
+            await estimator.unloadModel()
+            let snapshot = await estimator.runtimeSnapshot()
+            _ = await coordinator?.purgeIdleRenderCaches()
+            guard !Task.isCancelled, let self else { return }
+            self.depthRuntime = snapshot
+        }
+    }
+
+    /// Resets every edit mirror to the same defaults a freshly constructed `DarkroomState` uses,
+    /// so the reused Gallery editor opens the next imported photo from a clean baseline.
+    private func resetEditFieldsToDefaults() {
+        let defaultLens = lenses.first(where: { $0.id == "hc_80_f28" }) ?? lenses.first
+        selectedLensId = defaultLens?.id ?? ""
+        aperture = defaultLens?.defaultAperture ?? 2.8
+        focusPoint = nil
+        focusDistanceMeters = nil
+        resolvedFocusDistanceMeters = nil
+        selectedFilmStockId = filmStocks.first?.id ?? FilmStockOption.default.rawValue
+        pipelineMode = .cinemaFull
+        captureMode = nil
+        cameraMode = nil
+        negativeExposureIsManual = false
+        negativeExposureEV = 0
+        printerLightsAreManual = false
+        resetPrinterLights()
+        printContrastIsManual = false
+        printContrast = 1.0
+        halationScale = 1.0
+        grainScale = 1.0
+        grainEnabled = true
+        if let stock = selectedFilmStock {
+            negativeFadeEnabled = stock.negativeFade.enabled
+            printFadeEnabled = stock.printFade.enabled
+        } else {
+            negativeFadeEnabled = false
+            printFadeEnabled = false
+        }
+        sceneIlluminantKelvinOverride = nil
+        selectedAspectRatio = .native
+        exportOrientation = .portrait
+        activeTab = .film
+        isCompareEnabled = false
+        isDepthMapViewEnabled = false
+        depthSourceLabel = "Preparing…"
+        depthRuntime = .idle
+    }
+
     /// Clears the transient quick-preview state on failure / timeout so the Darkroom never stays
     /// stuck on "Rendering preview." — falls back to the library (with any error banner).
     private func clearPendingCapturePreview() {
@@ -545,6 +714,24 @@ final class DarkroomState {
     /// Loads a saved session (record, original bytes, cached depth map, preview) and starts its
     /// first interactive render. Cached depth is reused immediately — no CoreML re-run on edit.
     func openSession(id: UUID, photoAssetIdentifier: String? = nil) async {
+        await openSession(
+            id: id,
+            photoAssetIdentifier: photoAssetIdentifier,
+            expectedGeneration: openGeneration
+        )
+    }
+
+    /// Generation-guarded open used by `start` / `importPhoto` / public callers: a dismissal
+    /// reset that lands while awaiting teardown or session I/O bumps `openGeneration`, so a stale
+    /// caller can never reopen a session after Photo Mode closed back to Grid.
+    private func openSession(
+        id: UUID,
+        photoAssetIdentifier: String?,
+        expectedGeneration: Int
+    ) async {
+        let pendingTeardown = teardownTask
+        await pendingTeardown?.value
+        guard expectedGeneration == openGeneration, !Task.isCancelled else { return }
         previewTask?.cancel()
         previewGeneration += 1
         openGeneration += 1
@@ -562,18 +749,18 @@ final class DarkroomState {
         }
         do {
             let loaded = try await sessionStore.loadSession(id: id)
-            guard generation == openGeneration else { return }
+            guard generation == openGeneration, !Task.isCancelled else { return }
             applyLoadedSession(loaded)
             // Slice 9D: keep the Photos asset link — explicit launch link first, otherwise the
             // identifier persisted on the session record (set after the capture's Photos save).
             sourcePhotoAssetIdentifier = photoAssetIdentifier ?? loaded.record.photosAssetIdentifier
             await loadDisplayImages(for: loaded, generation: generation)
-            guard generation == openGeneration else { return }
+            guard generation == openGeneration, !Task.isCancelled else { return }
             if coordinator != nil {
                 await preparePreviewSource(generation: generation)
             }
         } catch {
-            guard generation == openGeneration else { return }
+            guard generation == openGeneration, !Task.isCancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
@@ -623,6 +810,7 @@ final class DarkroomState {
         lastPersistedSessionId = nil
         selectedAspectRatio = .native
         launchSnapshot = nil
+        editBaseline = nil
         previewGradeGeneration += 1
     }
 
@@ -695,6 +883,7 @@ final class DarkroomState {
         } else if record.pixelWidth > 0, record.pixelHeight > 0 {
             imageAspectRatio = CGFloat(record.pixelWidth) / CGFloat(record.pixelHeight)
         }
+        captureEditBaseline()
         lastPersistedSignature = nil
         lastPersistedSessionId = record.id
     }
@@ -1115,35 +1304,59 @@ final class DarkroomState {
     /// when local vault files were purged). Missing / foreign / version-mismatched adjustment data
     /// opens cleanly as a standard non-destructive edit.
     func importPhoto(data: Data, assetIdentifier: String? = nil) async {
+        let pendingTeardown = teardownTask
+        let importGeneration = openGeneration
+        await pendingTeardown?.value
+        guard importGeneration == openGeneration, !Task.isCancelled else { return }
         guard !data.isEmpty else {
             errorMessage = "Couldn't read the selected photo."
             return
         }
-        guard !isImportingPhoto else { return }
+        // A newer open generation supersedes a stale in-flight import; same-generation double
+        // invocations still coalesce into one import.
+        if activeImportGeneration == importGeneration { return }
+        activeImportGeneration = importGeneration
         isImportingPhoto = true
         errorMessage = nil
-        defer { isImportingPhoto = false }
+        defer {
+            if activeImportGeneration == importGeneration {
+                activeImportGeneration = nil
+                isImportingPhoto = false
+            }
+        }
         var inspection: PhotoKitAdjustmentInspection?
         if let assetIdentifier {
             inspection = await photoSaver.inspectAdjustment(
                 forAssetIdentifier: assetIdentifier,
                 sessionStore: sessionStore
             )
+            guard importGeneration == openGeneration, !Task.isCancelled else { return }
         }
         let restoredPayload = inspection?.decodeResult.restoredPayload
-        if let restoredPayload, let sessionUUID = UUID(uuidString: restoredPayload.sessionID),
-           let loaded = try? await sessionStore.loadSession(id: sessionUUID) {
-            await refreshLibrary()
-            await openSession(id: loaded.record.id, photoAssetIdentifier: assetIdentifier)
-            logVaultLoad(
-                assetIdentifier: assetIdentifier,
-                restored: true,
-                sidecars: inspection?.sidecars ?? .none
-            )
-            return
+        if let restoredPayload, let sessionUUID = UUID(uuidString: restoredPayload.sessionID) {
+            let loaded = try? await sessionStore.loadSession(id: sessionUUID)
+            guard importGeneration == openGeneration, !Task.isCancelled else { return }
+            if let loaded {
+                await refreshLibrary()
+                guard importGeneration == openGeneration, !Task.isCancelled else { return }
+                let expectedAfterOpen = openGeneration + 1
+                await openSession(
+                    id: loaded.record.id,
+                    photoAssetIdentifier: assetIdentifier,
+                    expectedGeneration: importGeneration
+                )
+                guard openGeneration == expectedAfterOpen, !Task.isCancelled else { return }
+                logVaultLoad(
+                    assetIdentifier: assetIdentifier,
+                    restored: true,
+                    sidecars: inspection?.sidecars ?? .none
+                )
+                return
+            }
         }
         let info = await PhotoImportInspector.shared.inspect(data)
             ?? PhotoImportInfo(pixelWidth: 0, pixelHeight: 0, focalLength35mm: nil)
+        guard importGeneration == openGeneration, !Task.isCancelled else { return }
         let fallbackLens = selectedLens ?? lenses.first
         let restoredLens: LensProfile? = restoredPayload.flatMap { payload in
             lensCatalog.first(where: { $0.id == payload.lensID })
@@ -1206,11 +1419,20 @@ final class DarkroomState {
                 captureMode: restoredPayload?.captureMode,
                 cameraMode: (restoredPayload?.captureMode).map(CameraMode.init(legacyProcessingMode:))
             )
+            guard importGeneration == openGeneration, !Task.isCancelled else { return }
             if let assetIdentifier {
                 _ = try? await sessionStore.setPhotosAssetIdentifier(id: record.id, assetIdentifier: assetIdentifier)
+                guard importGeneration == openGeneration, !Task.isCancelled else { return }
             }
             await refreshLibrary()
-            await openSession(id: record.id, photoAssetIdentifier: assetIdentifier)
+            guard importGeneration == openGeneration, !Task.isCancelled else { return }
+            let expectedAfterOpen = openGeneration + 1
+            await openSession(
+                id: record.id,
+                photoAssetIdentifier: assetIdentifier,
+                expectedGeneration: importGeneration
+            )
+            guard openGeneration == expectedAfterOpen, !Task.isCancelled else { return }
             if inspection != nil {
                 logVaultLoad(
                     assetIdentifier: assetIdentifier,
@@ -1219,6 +1441,7 @@ final class DarkroomState {
                 )
             }
         } catch {
+            guard importGeneration == openGeneration, !Task.isCancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
@@ -1555,7 +1778,7 @@ final class DarkroomState {
     // MARK: - Full Cinema Export
 
     /// Runs `.fullCinemaExport` (full resolution, all 23 optical stages + Film V2 Steps 1–15),
-    /// streams `OpticalStageProgress` into `exportProgress` (→ `RenderProgressHUD`), encodes the
+    /// streams `OpticalStageProgress` into `exportProgress` (→ Gallery Photo Mode utility strip), encodes the
     /// graded rendered frame as Display P3 HEIF/JPEG with full lens + film EXIF metadata, and
     /// saves it as the PRIMARY `.photo` resource in Photos.
     ///
@@ -1621,6 +1844,11 @@ final class DarkroomState {
                 flushImmediately: true
             )
         }
+        // Claim the export generation BEFORE the pre-export Depth Pro 2 unload await so a
+        // dismissal reset during that await invalidates this export instead of letting it save
+        // after Photo Mode closed back to Grid.
+        exportGeneration += 1
+        let generation = exportGeneration
         // Free the resident CoreML Depth Pro 2 model BEFORE `.fullCinemaExport` allocates
         // full-resolution Metal textures when no depth re-estimate is needed: CoreML RAM never
         // overlaps the optical/film render heaps. When upgrading, the model stays loaded for the
@@ -1630,8 +1858,10 @@ final class DarkroomState {
             await estimator.unloadModel()
             depthRuntime = await estimator.runtimeSnapshot()
         }
-        exportGeneration += 1
-        let generation = exportGeneration
+        guard generation == exportGeneration, !Task.isCancelled else {
+            ActionBreadcrumb.finish()
+            return
+        }
         isExporting = true
         exportErrorMessage = nil
         exportSuccessMessage = nil

@@ -1,6 +1,7 @@
 import Foundation
 
-/// Thumb-deck parameter pills; the non-`nil` value identifies the open `ManualScrubberPopover`.
+/// Parameter scales driven by the Rams manual exposure tray and the Lens & Aperture drawer
+/// precision rulers (`AppState.scale(for:)` / `currentStepIndex(for:)` / `applyStep(_:for:)`).
 enum ActiveParameterPopover: String, CaseIterable, Identifiable, Sendable, Hashable {
     case aperture
     case focal

@@ -11,10 +11,17 @@ import UniformTypeIdentifiers
 /// * **Darkroom & Export** — Portrait Hair Refinement, Depth Engine 2×2 selector and Detail Level
 ///   menu picker.
 /// * **Storage** — downloaded size summary and confirmed removal of all models.
-/// * **Advanced** — collapsed `DisclosureGroup` with the performance pill, compact live model
-///   (`AI Fast`) installer, manual Files + mirror install, active model/FOV reinstall rows,
-///   engine runtime tools and Debug Logs.
+/// * **Advanced** — collapsed `DisclosureGroup` with the compact live model (`AI Fast`)
+///   installer, manual Files + mirror install, active model/FOV reinstall rows, engine runtime
+///   tools and Debug Logs.
+///
+/// All surfaces use the canonical `ThemeTokens` Rams palette (matte `chassis` / `recessedWell` /
+/// `tactileKey`, `boneWhite` / `graphite` labels, `signalAmber` active state, `instrumentRed`
+/// strictly destructive) and every interactive control shares one 44 pt minimum height.
 struct ModelDownloadSheet: View {
+    /// Shared minimum height for every interactive Settings control (44 pt HIG minimum).
+    static let controlHeight: CGFloat = ThemeTokens.Layout.minTouchTarget
+
     @Bindable var installer: ModelInstallerModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -24,24 +31,14 @@ struct ModelDownloadSheet: View {
     @State private var showsCustomMirror = false
     @State private var showsDebugLogs = false
     @State private var importErrorMessage: String?
-    @State private var incompleteBreadcrumb: String?
     @State private var isAdvancedExpanded = false
     @State private var liveDepth = LiveDepthCoordinator.shared
     /// Darkroom depth refinement toggle (persisted, default ON).
     @State private var visionPersonMattingEnabled = VisionPersonDepthFusion.isVisionPersonMattingEnabled()
     /// Capture / Darkroom film renderer (`Standard V2` default, `Spectral V3 (Beta)` opt-in).
     @State private var filmEngineVersion = FilmEngineVersion.current
-
-    /// Quiet grouped surfaces used across the Settings sheet.
-    enum Palette {
-        /// #141416 — primary grouped card surface.
-        static let surface = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 22.0 / 255.0)
-        /// #1C1C1F — elevated rows, fields and pills.
-        static let elevated = Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 31.0 / 255.0)
-        /// Subtle 0.5–1 pt hairline border.
-        static let hairline = Color.white.opacity(0.08)
-        static let cornerRadius: CGFloat = 16
-    }
+    /// Developer HUD toggle (persisted, default OFF — keeps the viewfinder optical frame clean).
+    @State private var developerHUDEnabled = DeveloperHUDSetting.isEnabled()
 
     private enum ScrollAnchor: Hashable {
         case advanced
@@ -65,22 +62,12 @@ struct ModelDownloadSheet: View {
 
     var body: some View {
         ZStack {
-            ThemeTokens.obsidian.ignoresSafeArea()
+            ThemeTokens.chassis.ignoresSafeArea()
 
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 26) {
+                    VStack(alignment: .leading, spacing: ThemeTokens.Spacing.xl) {
                         header
-                        if let crumb = incompleteBreadcrumb {
-                            DarkroomBannerView(
-                                kind: .error,
-                                message: "Previous session stopped during \(crumb)."
-                            ) {
-                                ActionBreadcrumb.clear()
-                                incompleteBreadcrumb = nil
-                            }
-                            .accessibilityLabel("Previous session stopped during \(crumb)")
-                        }
                         messageBanners
                         viewfinderSection(scrollProxy: scrollProxy)
                         darkroomExportSection
@@ -99,9 +86,6 @@ struct ModelDownloadSheet: View {
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .task {
-            if incompleteBreadcrumb == nil {
-                incompleteBreadcrumb = ActionBreadcrumb.incomplete()
-            }
             await installer.start()
             if !trimmedURL.isEmpty {
                 showsCustomMirror = true
@@ -109,6 +93,9 @@ struct ModelDownloadSheet: View {
         }
         .onChange(of: filmEngineVersion) { _, newVersion in
             FilmEngineVersion.save(newVersion)
+        }
+        .onChange(of: developerHUDEnabled) { _, newValue in
+            DeveloperHUDSetting.setEnabled(newValue)
         }
         .onChange(of: installer.downloadURLString) { _, _ in
             importErrorMessage = nil
@@ -167,29 +154,21 @@ struct ModelDownloadSheet: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: ThemeTokens.Spacing.sm) {
             Text("Settings")
                 .font(.title.weight(.bold))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            Button {
-                dismiss()
-            } label: {
+            RamsIconButton(
+                label: "Close settings",
+                action: { dismiss() }
+            ) {
                 Image(systemName: "xmark")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
-                    .background(Palette.elevated, in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(Palette.hairline, lineWidth: 0.75)
-                    }
-                    .contentShape(Circle())
             }
-            .buttonStyle(CineGlassPressStyle())
-            .accessibilityLabel("Close settings")
         }
         .padding(.top, 4)
     }
@@ -197,14 +176,14 @@ struct ModelDownloadSheet: View {
     private func sectionTitle(_ title: String) -> some View {
         Text(title)
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
+            .foregroundStyle(ThemeTokens.graphite)
             .accessibilityAddTraits(.isHeader)
             .padding(.horizontal, 4)
     }
 
     private var rowSeparator: some View {
         Rectangle()
-            .fill(Palette.hairline)
+            .fill(ThemeTokens.tactileHairline)
             .frame(height: 0.5)
             .accessibilityHidden(true)
     }
@@ -251,7 +230,7 @@ struct ModelDownloadSheet: View {
             if liveDepth.mode == .hardwareDepth, !liveDepth.hardwareFormatCompatible {
                 Text("LiDAR depth needs 12 MP HEIF.")
                     .font(.caption)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .padding(.horizontal, 4)
             }
         }
@@ -277,37 +256,34 @@ struct ModelDownloadSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(liveDepthTitle(for: approach))
                         .font(.body.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(liveDepthSubtitle(for: approach))
                         .font(.footnote)
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.graphite)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
                 if let badge {
                     Text(badge)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+                        .foregroundStyle(ThemeTokens.boneWhite)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(Palette.elevated, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(Palette.hairline, lineWidth: 0.75)
-                        }
+                        .background(ThemeTokens.tactileKey, in: Capsule())
                 }
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .foregroundStyle(ThemeTokens.signalAmber)
                         .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Self.controlHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(CineGlassPressStyle())
@@ -380,7 +356,7 @@ struct ModelDownloadSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Preview Mode")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.graphite)
                 .padding(.horizontal, 4)
             HStack(spacing: 4) {
                 ForEach(LiveDepthVisualization.allCases) { mode in
@@ -399,10 +375,10 @@ struct ModelDownloadSheet: View {
         } label: {
             Text(previewModeTitle(mode))
                 .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.82))
+                .foregroundStyle(isSelected ? ThemeTokens.signalAmber : ThemeTokens.graphite)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
-                    isSelected ? ThemeTokens.tungstenAmber.opacity(0.14) : Color.clear,
+                    isSelected ? ThemeTokens.tactileKey : Color.clear,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -479,17 +455,17 @@ struct ModelDownloadSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Portrait Hair Refinement")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Text("Keeps dark hair and portrait edges crisp.")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .tint(ThemeTokens.tungstenAmber)
+        .tint(ThemeTokens.signalAmber)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 56)
+        .frame(minHeight: Self.controlHeight)
         .onChange(of: visionPersonMattingEnabled) { _, enabled in
             VisionPersonDepthFusion.setVisionPersonMattingEnabled(enabled)
         }
@@ -502,7 +478,7 @@ struct ModelDownloadSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Depth Engine")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.graphite)
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
                 spacing: 8
@@ -514,7 +490,7 @@ struct ModelDownloadSheet: View {
             if installer.selectedTier == .l || installer.selectedTier == .h {
                 Text("Works best on high-memory iPhones.")
                     .font(.caption)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -533,7 +509,7 @@ struct ModelDownloadSheet: View {
                 HStack(alignment: .top, spacing: 6) {
                     Text(tierTitle(tier))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Spacer(minLength: 0)
@@ -542,36 +518,26 @@ struct ModelDownloadSheet: View {
                     } else if isInstalled {
                         Image(systemName: "checkmark")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.72))
+                            .foregroundStyle(isSelected ? ThemeTokens.signalAmber : ThemeTokens.graphite)
                             .accessibilityHidden(true)
                     } else {
                         Image(systemName: "arrow.down")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(ThemeTokens.tungstenAmber)
+                            .foregroundStyle(ThemeTokens.signalAmber)
                             .accessibilityHidden(true)
                     }
                 }
                 Text(tierSizeLabel(tier))
                     .font(.caption)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .lineLimit(2)
                     .minimumScaleFactor(0.8)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
-            .background(
-                isSelected ? ThemeTokens.tungstenAmber.opacity(0.10) : Palette.elevated,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? ThemeTokens.tungstenAmber.opacity(0.55) : Palette.hairline,
-                        lineWidth: 0.75
-                    )
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: Self.controlHeight + 20, alignment: .leading)
+            .ramsTile(cornerRadius: ThemeTokens.Radius.key, isActive: isSelected, showsHairline: false)
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())
         .disabled(installer.isBusy || installer.downloadingTier != nil)
@@ -624,10 +590,10 @@ struct ModelDownloadSheet: View {
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
         return ZStack {
             Circle()
-                .stroke(Color.white.opacity(0.12), lineWidth: 2)
+                .stroke(ThemeTokens.dimGraphite, lineWidth: 2)
             Circle()
                 .trim(from: 0, to: max(clamped, 0.06))
-                .stroke(ThemeTokens.tungstenAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .stroke(ThemeTokens.signalAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: 16, height: 16)
@@ -639,14 +605,14 @@ struct ModelDownloadSheet: View {
             HStack(alignment: .center, spacing: 12) {
                 Text("Detail Level")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Spacer(minLength: 8)
                 detailLevelMenu
             }
             if let capped = detailLevelCappedFootnote {
                 Text(capped)
                     .font(.caption)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -671,18 +637,14 @@ struct ModelDownloadSheet: View {
             HStack(spacing: 5) {
                 Text(detailLevelName(installer.selectedResolutionPreference))
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-            .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Palette.hairline, lineWidth: 0.75)
-            }
+            .frame(minHeight: Self.controlHeight)
+            .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .disabled(installer.isBusy)
@@ -720,10 +682,10 @@ struct ModelDownloadSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Downloaded Models")
                         .font(.body)
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                     Text(installedStorageSummary)
                         .font(.footnote)
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.graphite)
                 }
                 Button {
                     showsRemoveConfirmation = true
@@ -735,17 +697,13 @@ struct ModelDownloadSheet: View {
                         Text("Remove Downloaded Models")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(canRemove ? ThemeTokens.danger : ThemeTokens.danger.opacity(0.45))
-                    .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                    .foregroundStyle(canRemove ? ThemeTokens.instrumentRed : ThemeTokens.graphite)
+                    .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
                     .background(
-                        ThemeTokens.danger.opacity(canRemove ? 0.09 : 0.04),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        ThemeTokens.tactileKey,
+                        in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous)
                     )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(ThemeTokens.danger.opacity(canRemove ? 0.32 : 0.14), lineWidth: 0.75)
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
                 }
                 .buttonStyle(CineGlassPressStyle())
                 .disabled(!canRemove)
@@ -799,7 +757,7 @@ struct ModelDownloadSheet: View {
             DisclosureGroup(isExpanded: $isAdvancedExpanded) {
                 VStack(alignment: .leading, spacing: 14) {
                     filmEngineCard
-                    performancePillCard
+                    developerHUDCard
                     compactLiveModelCard
                     manualModelInstallCard
                     activeModelAndFOVCard
@@ -811,14 +769,14 @@ struct ModelDownloadSheet: View {
                 HStack {
                     Text("Advanced")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.72))
+                        .foregroundStyle(ThemeTokens.graphite)
                     Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight, alignment: .leading)
                 .contentShape(Rectangle())
                 .accessibilityAddTraits(.isHeader)
             }
-            .tint(ThemeTokens.secondaryInk)
+            .tint(ThemeTokens.graphite)
             .padding(.horizontal, 4)
         }
         .id(ScrollAnchor.advanced)
@@ -829,10 +787,10 @@ struct ModelDownloadSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Film Engine")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Text("Standard V2 is the default film renderer")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -852,22 +810,18 @@ struct ModelDownloadSheet: View {
                 HStack(spacing: 5) {
                     Text(filmEngineVersion.displayName)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                         .lineLimit(2)
                         .minimumScaleFactor(0.75)
                         .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.graphite)
                 }
                 .padding(.horizontal, 12)
-                .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
-                }
+                .frame(minHeight: Self.controlHeight)
+                .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .accessibilityLabel("Film Engine")
             .accessibilityValue(filmEngineVersion.displayName)
@@ -875,31 +829,29 @@ struct ModelDownloadSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 56)
+        .frame(minHeight: Self.controlHeight)
         .settingsCard()
     }
 
-    private var performancePillCard: some View {
-        Toggle(isOn: Binding(
-            get: { liveDepth.showsTelemetryPill },
-            set: { liveDepth.setShowsTelemetryPill($0) }
-        )) {
+    private var developerHUDCard: some View {
+        Toggle(isOn: $developerHUDEnabled) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Live Performance Pill")
+                Text("Developer HUD")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                Text("FPS · ms overlay on the viewfinder")
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                Text("Show frame timing and depth telemetry overlays")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .tint(ThemeTokens.tungstenAmber)
+        .tint(ThemeTokens.signalAmber)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 56)
+        .frame(minHeight: Self.controlHeight)
         .settingsCard()
-        .accessibilityLabel("Live Performance Pill")
-        .accessibilityValue(liveDepth.showsTelemetryPill ? "On" : "Off")
+        .accessibilityLabel("Developer HUD")
+        .accessibilityValue(developerHUDEnabled ? "On" : "Off")
     }
 
     private var compactLiveModelCard: some View {
@@ -910,24 +862,24 @@ struct ModelDownloadSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Compact Live Model")
                         .font(.body.weight(.medium))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                     Text("Used by AI Fast")
                         .font(.footnote)
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.graphite)
                 }
                 Spacer(minLength: 8)
                 if installed {
                     Image(systemName: "checkmark")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .foregroundStyle(ThemeTokens.signalAmber)
                         .accessibilityHidden(true)
                     Text("Installed")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+                        .foregroundStyle(ThemeTokens.boneWhite)
                 } else {
                     Text("Not Installed")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(ThemeTokens.secondaryInk)
+                        .foregroundStyle(ThemeTokens.graphite)
                 }
             }
             fieldLabel("HTTPS .zip URL")
@@ -945,7 +897,7 @@ struct ModelDownloadSheet: View {
                let validation = installer.compactModelURLValidationMessage {
                 Text(validation)
                     .font(.caption)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let fraction = installer.compactDownloadProgress {
@@ -958,23 +910,19 @@ struct ModelDownloadSheet: View {
                     if installer.isInstallingCompact {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(ThemeTokens.tungstenAmber)
+                            .tint(ThemeTokens.signalAmber)
                     } else {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(ThemeTokens.tungstenAmber)
+                            .foregroundStyle(ThemeTokens.signalAmber)
                             .accessibilityHidden(true)
                     }
                     Text("Download")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .foregroundStyle(ThemeTokens.boneWhite)
                 }
-                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
-                }
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
+                .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(CineGlassPressStyle())
@@ -1002,7 +950,7 @@ struct ModelDownloadSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Manual Model Install")
                 .font(.body.weight(.medium))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 8)
@@ -1051,23 +999,23 @@ struct ModelDownloadSheet: View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .foregroundStyle(ThemeTokens.signalAmber)
                 .frame(width: 28, height: 28)
-                .background(Palette.elevated, in: Circle())
+                .background(ThemeTokens.tactileKey, in: Circle())
                 .accessibilityHidden(true)
             Text(title)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
             Spacer(minLength: 8)
             if let chevron {
                 Image(systemName: chevron)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Self.controlHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 
@@ -1093,18 +1041,14 @@ struct ModelDownloadSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.to.line")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(canUseMirror ? ThemeTokens.tungstenAmber : ThemeTokens.tungstenAmber.opacity(0.4))
+                        .foregroundStyle(canUseMirror ? ThemeTokens.signalAmber : ThemeTokens.graphite)
                         .accessibilityHidden(true)
                     Text("Download from Mirror")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(canUseMirror ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.45))
+                        .foregroundStyle(canUseMirror ? ThemeTokens.boneWhite : ThemeTokens.graphite)
                 }
-                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-                .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
-                }
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
+                .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(CineGlassPressStyle())
@@ -1130,10 +1074,10 @@ struct ModelDownloadSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Active Model")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Text("\(tierTitle(tier)) · \(tierSizeLabel(tier))")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -1155,7 +1099,7 @@ struct ModelDownloadSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 60)
+        .frame(minHeight: Self.controlHeight)
     }
 
     private var fovHeadRow: some View {
@@ -1165,10 +1109,10 @@ struct ModelDownloadSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Perspective Calibration")
                     .font(.body)
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                 Text(installed ? "FOV Head · Installed" : "FOV Head · 91 MB")
                     .font(.footnote)
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
             }
             Spacer(minLength: 8)
             Button {
@@ -1188,7 +1132,7 @@ struct ModelDownloadSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 60)
+        .frame(minHeight: Self.controlHeight)
     }
 
     private func actionPillLabel(icon: String, title: String, isBusy: Bool) -> some View {
@@ -1196,23 +1140,20 @@ struct ModelDownloadSheet: View {
             if isBusy {
                 ProgressView()
                     .controlSize(.mini)
-                    .tint(ThemeTokens.tungstenAmber)
+                    .tint(ThemeTokens.signalAmber)
             } else {
                 Image(systemName: icon)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .foregroundStyle(ThemeTokens.signalAmber)
                     .accessibilityHidden(true)
             }
             Text(title)
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-        .background(Palette.elevated, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(Palette.hairline, lineWidth: 0.75)
-        }
+        .frame(minHeight: Self.controlHeight)
+        .background(ThemeTokens.tactileKey, in: Capsule())
         .contentShape(Capsule())
     }
 
@@ -1235,7 +1176,7 @@ struct ModelDownloadSheet: View {
     private var licenseFootnote: some View {
         Text("Depth models are published by Apple under the Apple Machine Learning Research Model License for non-commercial research use. CineGlass never bundles model weights.")
             .font(.caption)
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.graphite)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 4)
     }
@@ -1253,7 +1194,7 @@ struct ModelDownloadSheet: View {
     private func fieldLabel(_ text: String) -> some View {
         Text(text)
             .font(.footnote.weight(.medium))
-            .foregroundStyle(ThemeTokens.secondaryInk)
+            .foregroundStyle(ThemeTokens.graphite)
     }
 
     private func settingsTextField(
@@ -1264,19 +1205,15 @@ struct ModelDownloadSheet: View {
     ) -> some View {
         TextField(placeholder, text: text)
             .font(ThemeTokens.monoDigits(.footnote, weight: .regular))
-            .foregroundStyle(ThemeTokens.opticalWhite)
+            .foregroundStyle(ThemeTokens.boneWhite)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .keyboardType(keyboard)
             .textContentType(keyboard == .URL ? .URL : nil)
             .submitLabel(.done)
             .padding(.horizontal, 12)
-            .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-            .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Palette.hairline, lineWidth: 0.75)
-            }
+            .frame(minHeight: Self.controlHeight)
+            .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .disabled(installer.isBusy)
             .accessibilityLabel(accessibilityLabel)
     }
@@ -1285,20 +1222,16 @@ struct ModelDownloadSheet: View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(ThemeTokens.tungstenAmber)
+                .foregroundStyle(ThemeTokens.signalAmber)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-        .background(Palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Palette.hairline, lineWidth: 0.75)
-        }
+        .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
+        .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
@@ -1306,9 +1239,9 @@ struct ModelDownloadSheet: View {
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
         return GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.10))
+                Capsule().fill(ThemeTokens.tactileKey)
                 Capsule()
-                    .fill(ThemeTokens.tungstenAmber)
+                    .fill(ThemeTokens.signalAmber)
                     .frame(width: max(proxy.size.width * clamped, 4))
             }
         }
@@ -1338,17 +1271,13 @@ struct ModelDownloadSheet: View {
 }
 
 extension View {
-    /// Quiet grouped Settings card: dark surface + subtle hairline border.
+    /// Quiet grouped Settings card: matte `recessedWell` fill on `chassis`, zero outer stroke.
     func settingsCard(
-        fill: Color = ModelDownloadSheet.Palette.surface,
-        cornerRadius: CGFloat = ModelDownloadSheet.Palette.cornerRadius
+        fill: Color = ThemeTokens.recessedWell,
+        cornerRadius: CGFloat = ThemeTokens.Radius.card
     ) -> some View {
         self
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-            }
     }
 }

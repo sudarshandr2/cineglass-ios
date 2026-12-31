@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// Compact floating `A/M` (Auto / Manual) toggle placed in the bottom control deck (Slice 9D).
+/// Mechanical `A` / `M` toggle pill in the shutter dock (44 × 44 pt).
 ///
-/// * `A` — keeps the viewfinder uncluttered and hands exposure / WB / focus to continuous
-///   AE / AWB / AF in `CameraActor`; the manual overlay is hidden.
-/// * `M` — expands the compact floating `ManualExposureOverlay` above the shutter deck (without
-///   shifting the `FramingGeometry` preview frame).
+/// * `A` (Auto): quiet `boneWhite` `A`, `graphite` `M`, `tactileKey` fill with a `white 7%` hairline.
+/// * `M` (Manual): `signalAmber` `M` + 1.5 pt `signalAmber` border; expands the calm `recessedWell`
+///   manual exposure tray above the deck without moving the optical frame.
 struct AutoManualToggle: View {
     let appState: AppState
+    var size: CGFloat = ThemeTokens.Layout.minTouchTarget
 
     var body: some View {
         let isManual = appState.isManualModeEnabled
@@ -15,28 +15,21 @@ struct AutoManualToggle: View {
             appState.toggleManualMode()
         } label: {
             HStack(spacing: 2) {
-                segment("A", isActive: !isManual)
-                Text("/")
-                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.55))
-                    .accessibilityHidden(true)
-                segment("M", isActive: isManual)
+                Text("A")
+                    .foregroundStyle(isManual ? ThemeTokens.graphite : ThemeTokens.boneWhite)
+                Text("M")
+                    .foregroundStyle(isManual ? ThemeTokens.signalAmber : ThemeTokens.graphite)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .cineGlassPill(isActive: isManual, tone: .control)
-            .contentShape(Capsule())
+            .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
+            .frame(width: size, height: size)
+            .ramsTile(cornerRadius: ThemeTokens.Radius.key, isActive: isManual)
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())
-        .accessibilityLabel("Auto or Manual camera mode")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Auto or Manual exposure")
         .accessibilityValue(isManual ? "Manual" : "Auto")
-        .accessibilityHint("Toggles the floating manual ISO, shutter, EV, white balance and focus overlay.")
-    }
-
-    private func segment(_ title: String, isActive: Bool) -> some View {
-        Text(title)
-            .font(ThemeTokens.monoDigits(.footnote, weight: .heavy))
-            .foregroundStyle(isActive ? ThemeTokens.tungstenAmber : ThemeTokens.opticalWhite.opacity(0.72))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityHidden(true)
+        .accessibilityHint("Toggles the manual ISO, shutter, EV, white balance, and focus tray.")
+        .accessibilityAddTraits(isManual ? [.isSelected] : [])
     }
 }

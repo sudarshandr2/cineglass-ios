@@ -1,111 +1,83 @@
 import Foundation
 import SwiftUI
 
-/// CineGlass visual language tokens (PLAN.md §7 + Stage 8 refractive glass redesign).
+/// CineGlass canonical design tokens.
 ///
-/// Matte Obsidian canvas, Optical White typography, Tungsten Amber for active manual overrides
-/// and status accents, the signature Crimson cinema shutter, and SF Mono tabular digits for every
-/// live optical / exposure numeral.
+/// **Rams industrial design system ("Less, but better")** — matte anodized surfaces, a strict 8 pt
+/// grid, and ET66 semantic color discipline:
+/// * **Surfaces (4 matte luminance steps — hierarchy by recess & fill, NEVER white borders):**
+///   `chassis` → `recessedWell` → `tactileKey` → `opticalCanvas` (strictly behind the viewfinder
+///   frame / photo). Hairline strokes are capped at `Color.white.opacity(0.07)` and only used where
+///   two `tactileKey` surfaces need separation.
+/// * **Semantic colors (one job per hue):**
+///   - `boneWhite` — primary labels, crisp icons, shutter release.
+///   - `graphite` — secondary metadata and inactive labels.
+///   - `dimGraphite` — graduation ticks and subtle dividers (non-text only).
+///   - `signalAmber` — ONLY the active mechanical setting: selected stock/lens, focus lock reticle,
+///     active `M` state, Film mode accent, active Live Depth dot.
+///   - `instrumentRed` — ONLY destructive actions / critical errors. NEVER the still shutter.
 ///
-/// **Glass contrast budget (worst case: pure-white live camera feed).** The iOS 18 fallback draws
-/// `.ultraThinMaterial` (dark scheme ≈ 0.55 sRGB over pure white) plus a black tint: `50 %` for
-/// control pills ⇒ ≈ 0.275 sRGB (relative luminance ≈ 0.062) ⇒ Optical White ≈ 8.7:1, Tungsten
-/// Amber ≈ 4.6:1, Secondary Ink ≈ 2.9:1 (secondary ink is never used for functional labels on
-/// live glass). Floating panels use `62 %` ⇒ ≈ 0.21 sRGB ⇒ Amber ≈ 6.0:1, Optical White ≈ 10.6:1.
-/// Reduce Transparency switches to opaque `#141418` (Amber 9.2:1, Optical White 18.0:1).
+/// **Contrast budget (WCAG 2.x relative luminance on matte surfaces):** boneWhite on chassis
+/// 17.5:1, boneWhite on tactileKey 15.0:1, graphite on tactileKey 4.9:1, graphite on recessedWell
+/// 5.4:1, signalAmber on tactileKey 6.2:1, signalAmber on recessedWell 6.8:1. `dimGraphite` is
+/// reserved for non-text ticks/dividers (2.6:1) and is never used for labels.
+///
+/// Legacy token names (`obsidian`, `opticalWhite`, `tungstenAmber`, `secondaryInk`) remain only
+/// for legacy Viewfinder helpers (Film Studio, permission / unavailable states, shared icons).
+/// Gallery, Photo Mode, Settings and Debug Logs use the canonical Rams tokens exclusively.
 enum ThemeTokens {
-    // MARK: - Core palette
+    // MARK: - Rams surfaces (4 matte luminance steps)
 
-    /// Matte Obsidian (#09090B) — the darkroom canvas.
-    static let obsidian = Color(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0)
+    /// `#0A0A0B` — matte anodized camera body / chassis background.
+    static let chassis = Color(red: 10.0 / 255.0, green: 10.0 / 255.0, blue: 11.0 / 255.0)
 
-    /// Elevated Obsidian (#121216) — solid cards and sheet surfaces.
-    static let obsidianElevated = Color(red: 18.0 / 255.0, green: 18.0 / 255.0, blue: 22.0 / 255.0)
+    /// `#121214` — recessed wells: control trays, tracks, segmented wells, inactive sheets.
+    static let recessedWell = Color(red: 18.0 / 255.0, green: 18.0 / 255.0, blue: 20.0 / 255.0)
 
-    /// Optical White (#F5F5F7) — primary typography. 18.3:1 on Obsidian.
-    static let opticalWhite = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
+    /// `#1C1C1F` — pressable tactile keys, active segments, cards.
+    static let tactileKey = Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 31.0 / 255.0)
 
-    /// Secondary Ink (#A6A6AC) — captions on solid Obsidian surfaces. 8.2:1 on Obsidian.
-    static let secondaryInk = Color(red: 166.0 / 255.0, green: 166.0 / 255.0, blue: 172.0 / 255.0)
+    /// `#000000` — optical canvas strictly behind the viewfinder frame / photo.
+    static let opticalCanvas = Color.black
 
-    /// Tungsten Amber (#F5A623) — active manual overrides and status accents. 9.8:1 on Obsidian,
-    /// 9.8:1 for Obsidian text on an Amber fill.
-    static let tungstenAmber = Color(red: 245.0 / 255.0, green: 166.0 / 255.0, blue: 35.0 / 255.0)
+    // MARK: - Rams semantic colors (ET66 discipline — one job per hue)
 
-    /// Safety Coral (#FF736B) — destructive / error accents. 7.0:1 on Obsidian.
-    static let danger = Color(red: 255.0 / 255.0, green: 115.0 / 255.0, blue: 107.0 / 255.0)
+    /// `#F2F1EC` — primary labels, crisp icons, shutter release.
+    static let boneWhite = Color(red: 242.0 / 255.0, green: 241.0 / 255.0, blue: 236.0 / 255.0)
 
-    /// Confirmation Mint (#7BD88F) — success accents. 10.6:1 on Obsidian.
-    static let success = Color(red: 123.0 / 255.0, green: 216.0 / 255.0, blue: 143.0 / 255.0)
+    /// `#8A8A8E` — secondary metadata and inactive labels.
+    static let graphite = Color(red: 138.0 / 255.0, green: 138.0 / 255.0, blue: 142.0 / 255.0)
 
-    // MARK: - Crimson cinema shutter
+    /// `#555559` — graduation ticks and subtle dividers (never labels).
+    static let dimGraphite = Color(red: 85.0 / 255.0, green: 85.0 / 255.0, blue: 89.0 / 255.0)
 
-    /// Signature crimson cinema shutter accent (#EF3329).
-    static let cinemaCrimson = Color(red: 239.0 / 255.0, green: 51.0 / 255.0, blue: 41.0 / 255.0)
-    /// Top specular rim of the glossy crimson shutter core (#F0372C).
-    static let shutterCrimsonTop = Color(red: 240.0 / 255.0, green: 55.0 / 255.0, blue: 44.0 / 255.0)
-    /// Bottom shade of the glossy crimson shutter core (#C91F18).
-    static let shutterCrimsonBottom = Color(red: 201.0 / 255.0, green: 31.0 / 255.0, blue: 24.0 / 255.0)
-    /// Machined silver-white bevel of the shutter outer ring.
-    static let shutterBevelTop = Color(red: 1.0, green: 1.0, blue: 1.0)
-    static let shutterBevelBottom = Color(red: 205.0 / 255.0, green: 208.0 / 255.0, blue: 214.0 / 255.0)
+    /// `#E8821E` — ONLY the active mechanical setting (selected stock/lens, focus lock reticle,
+    /// active `M` state, Film mode accent, active Live Depth dot).
+    static let signalAmber = Color(red: 232.0 / 255.0, green: 130.0 / 255.0, blue: 30.0 / 255.0)
 
-    // MARK: - Refractive glass layer
+    /// `#D13B2E` — ONLY destructive actions and critical errors. NEVER the still photo shutter.
+    static let instrumentRed = Color(red: 209.0 / 255.0, green: 59.0 / 255.0, blue: 46.0 / 255.0)
 
-    /// 1 pt hairline stroke for solid cards (`white.opacity(0.14)`).
-    static let hairline = Color.white.opacity(0.14)
+    /// Optional hairline for separating two `tactileKey` surfaces (max `white 7%`).
+    static let tactileHairline = Color.white.opacity(0.07)
 
-    /// Active amber hairline stroke for manually overridden controls.
-    static let activeHairline = tungstenAmber.opacity(0.9)
+    // MARK: - Legacy aliases (remaining legacy Viewfinder helpers only)
 
-    /// Translucent fill for inactive chips on solid sheets.
-    static let subtleFill = obsidian.opacity(0.58)
+    /// Matte Obsidian (#09090B legacy) → `chassis`.
+    static let obsidian = chassis
 
-    /// Solid surface used when Reduce Transparency is enabled (control pills).
-    static let glassOpaque = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 24.0 / 255.0)
+    /// Optical White (#F5F5F7 legacy) → `boneWhite`.
+    static let opticalWhite = boneWhite
 
-    /// Solid elevated surface for floating panels when Reduce Transparency is enabled.
-    static let glassOpaqueElevated = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0)
+    /// Secondary Ink (#A6A6AC legacy) → `graphite`.
+    static let secondaryInk = graphite
 
-    /// Darkening tint layered over `.ultraThinMaterial` for control pills (see contrast budget).
-    static let glassTintControl = Color.black.opacity(0.50)
+    /// Tungsten Amber (#F5A623 legacy) → `signalAmber`.
+    static let tungstenAmber = signalAmber
 
-    /// Darkening tint for floating panels, popovers, and glass decks directly over the preview.
-    static let glassTintFloating = Color.black.opacity(0.62)
+    // MARK: - Scales (strict 8 pt grid: 4 / 8 / 12 / 16 / 24)
 
-    /// Stronger opaque fill under Increase Contrast.
-    static let glassTintIncreasedContrast = Color.black.opacity(0.72)
-
-    /// Top inner sheen that gives every glass capsule its refractive lip.
-    static let glassInnerSheen = LinearGradient(
-        stops: [
-            .init(color: Color.white.opacity(0.16), location: 0.0),
-            .init(color: Color.white.opacity(0.03), location: 0.42),
-            .init(color: Color.clear, location: 0.62)
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-    )
-
-    /// Directional 1 pt specular rim border: bright top-leading, recessed middle, lit bottom-trailing.
-    static let specularRim = LinearGradient(
-        stops: [
-            .init(color: Color.white.opacity(0.45), location: 0.0),
-            .init(color: Color.white.opacity(0.12), location: 0.50),
-            .init(color: Color.white.opacity(0.30), location: 1.0)
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-
-    // MARK: - Photographic scrim (frame guides only)
-
-    /// Very light dimming outside a cropped aspect frame; never used as a top/bottom curtain.
-    static let matteScrim = obsidian.opacity(0.28)
-
-    // MARK: - Scales
-
-    /// 4 pt spacing scale.
+    /// Strict 8 pt spacing scale (4 / 8 / 12 / 16 / 24; 2 pt is retained only for micro inline gaps).
     enum Spacing {
         static let xxs: CGFloat = 2
         static let xs: CGFloat = 4
@@ -120,10 +92,12 @@ enum ThemeTokens {
     enum Radius {
         static let tag: CGFloat = 5
         static let chip: CGFloat = 8
+        /// Rams tactile key / tile radius (12 pt).
+        static let key: CGFloat = 12
         static let thumbnail: CGFloat = 12
         static let tile: CGFloat = 14
         static let card: CGFloat = 16
-        static let glassCard: CGFloat = 22
+        static let drawer: CGFloat = 16
         static let sheet: CGFloat = 26
         static let deck: CGFloat = 28
     }
@@ -132,15 +106,14 @@ enum ThemeTokens {
     enum Layout {
         /// Apple HIG minimum touch target (44 × 44 pt).
         static let minTouchTarget: CGFloat = 44
-        /// Strict horizontal safe padding for floating chrome.
+        /// Strict horizontal margin (16 pt) for viewfinder chrome.
         static let screenPadding: CGFloat = 16
-        /// Circular glass action button in the bottom thumb deck.
+        /// Rounded-square last-capture thumbnail in the shutter dock.
         static let glassButton: CGFloat = 48
-        /// Precision mechanical shutter outer ring (72 pt) and glossy crimson core (54 pt).
-        static let shutterOuterDiameter: CGFloat = 72
-        static let shutterCoreDiameter: CGFloat = 54
-        /// Full hit region of the shutter button (outer ring + progress ring clearance).
-        static let shutterTouchSize: CGFloat = 80
+        /// Machined shutter: 72 pt hit target, 70 pt boneWhite ring (3 pt stroke), 46 pt matte disc.
+        static let shutterTouchSize: CGFloat = 72
+        static let shutterOuterDiameter: CGFloat = 70
+        static let shutterCoreDiameter: CGFloat = 46
         /// Optical reticle bounding box.
         static let reticleSize: CGFloat = 64
         /// Scrubber ruler geometry.

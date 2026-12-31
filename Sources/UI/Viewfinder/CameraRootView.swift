@@ -2,19 +2,21 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Root CineGlass viewfinder (Stage 9A.2 — Framed Optical Viewfinder + Real-Device Fixes).
+/// Root CineGlass viewfinder — Rams industrial design system ("Less, but better").
 ///
-/// * **Portrait:** a three-zone vertical instrument chassis on Matte Obsidian. The root
+/// * **Portrait:** three calm zones on the matte anodized chassis (`#0A0A0B`). The root
 ///   `GeometryReader` ignores the safe area so `proxy.size` is the full physical screen and
 ///   `safeArea.top / bottom` are applied exactly ONCE by `ViewfinderLayoutMetrics` (no double
-///   top dead space). Zone 1 is one sleek 46 pt primary row + one 30 pt micro-pill strip
-///   (84 pt total, 8 pt below the Dynamic Island); Zone 2 is the bordered optical viewfinder
-///   window (`RoundedRectangle(cornerRadius: 20)`, 1 pt `white.opacity(0.16)` border) clipped
-///   to the active aspect ratio and widened to 12 pt side margins with the transient toast slot
-///   16 pt inside its top edge; Zone 3 is the trimmed bottom instrument deck above the home
-///   indicator.
-/// * **Landscape:** edge-to-edge preview under the right rail + bottom bar; floating panels stay
+///   top dead space). Zone 1 is a single 44 pt top instrument bar (8 pt below the Dynamic
+///   Island, 16 pt side margins); Zone 2 is the untouchable optical viewfinder frame on
+///   `opticalCanvas` (12 pt matte recess, zero border stroke, razor-thin corner ticks only for
+///   non-native crops, transient toast slot 16 pt inside its top edge); Zone 3 is the two-row
+///   lower camera deck (LENS/FILM instrument strip + shutter dock) above the home indicator.
+/// * **Landscape:** the same single 44 pt top instrument bar, a 160 pt right thumb rail (LENS /
+///   FILM tiles + shutter dock), and a dead-center optical frame clear of the rail; drawers stay
 ///   inside the leading/trailing safe-area content region.
+/// * **Developer HUD:** engineering telemetry is hidden by default; when `DeveloperHUDSetting`
+///   is enabled a compact monospace tag sits in the optical frame's top-trailing corner.
 /// * **Camera startup:** while `isCameraStarting` the warmup view shows; on physical iPhones a
 ///   failed / stopped session always shows `CameraUnavailableView` with the real error and a
 ///   tappable **Retry Camera** button (the Simulator placeholder is compiled only for the
@@ -26,24 +28,12 @@ struct CameraRootView: View {
     @State private var installer = ModelInstallerModel.shared
     @State private var permissionGate = CameraPermissionGate()
     @State private var hasStartedCamera = false
-    @State private var darkroomLaunch = AppState.DarkroomLaunch(
-        sessionId: nil,
-        previewJPEGData: nil,
-        pendingCaptureSequence: nil,
-        snapshot: nil,
-        photosAssetIdentifier: nil
-    )
-    /// Single full-screen cover state so Gallery → Darkroom transitions never stack two covers.
-    private enum ActiveCover: String, Identifiable {
-        case gallery
-        case darkroom
-
-        var id: String { rawValue }
-    }
-
-    @State private var activeCover: ActiveCover?
+    /// Unified Gallery (Grid + integrated Photo Mode) is the only full-screen cover — the
+    /// separate Darkroom modal presentation hop is retired.
+    @State private var showsGallery = false
     @State private var isFilmStudioPresented = false
     @State private var showsModelInstaller = false
+    @State private var developerHUDEnabled = DeveloperHUDSetting.isEnabled()
     @State private var fallbackSafeInsets = ViewfinderSafeInsets.zero
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -66,7 +56,7 @@ struct CameraRootView: View {
                 )
             }
         }
-        .background(ThemeTokens.obsidian.ignoresSafeArea())
+        .background(ThemeTokens.chassis.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task {
             // Stage 9C: Camera first, then Photos Read/Write, before the live viewfinder starts.
@@ -94,50 +84,22 @@ struct CameraRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             appState.handleMemoryWarning()
         }
-        .fullScreenCover(item: $activeCover) { cover in
-            switch cover {
-            case .darkroom:
-                DarkroomEditorView(
-                    initialSessionId: darkroomLaunch.sessionId,
-                    initialPreviewJPEGData: darkroomLaunch.previewJPEGData,
-                    pendingCaptureSequence: darkroomLaunch.pendingCaptureSequence,
-                    initialLaunchSnapshot: darkroomLaunch.snapshot,
-                    initialPhotosAssetIdentifier: darkroomLaunch.photosAssetIdentifier,
-                    initialImportPhotoData: darkroomLaunch.importPhotoData,
-                    initialImportAssetIdentifier: darkroomLaunch.importAssetIdentifier,
-                    resolvePendingSession: { sequence in
-                        await appState.waitForCaptureSession(sequence: sequence)
-                    }
-                )
-            case .gallery:
-                CineGlassGalleryView(
-                    sessionStore: appState.sessionStore,
-                    onOpenSession: { sessionId in
-                        openDarkroom(sessionId: sessionId)
-                    },
-                    onEditPhoto: { data, assetIdentifier in
-                        openDarkroomImport(data: data, assetIdentifier: assetIdentifier)
-                    },
-                    onClose: {
-                        activeCover = nil
-                    }
-                )
-            }
+        .fullScreenCover(isPresented: $showsGallery) {
+            CineGlassGalleryView(
+                sessionStore: appState.sessionStore,
+                onClose: {
+                    showsGallery = false
+                }
+            )
         }
-        .onChange(of: activeCover) { oldValue, newValue in
-            // Pause the live AVCaptureSession behind the Gallery / Darkroom covers and resume it
-            // only once BOTH are dismissed.
-            if newValue == .darkroom, oldValue != .darkroom {
-                appState.suspendCameraForDarkroom()
-            }
-            if newValue == .gallery, oldValue != .gallery {
+        .onChange(of: showsGallery) { _, isPresented in
+            // Single-source camera pause gate: Grid ↔ Photo Mode transitions stay inside the
+            // Gallery cover, so the camera + Live Depth pause once on open and resume only when
+            // the Gallery itself closes.
+            if isPresented {
                 appState.suspendCameraForGallery()
-            }
-            if oldValue == .gallery, newValue != .gallery {
+            } else {
                 appState.resumeCameraFromGallery()
-            }
-            if oldValue == .darkroom, newValue != .darkroom {
-                appState.resumeCameraFromDarkroom()
             }
         }
         .fullScreenCover(isPresented: $isFilmStudioPresented) {
@@ -146,37 +108,23 @@ struct CameraRootView: View {
         .sheet(isPresented: $showsModelInstaller) {
             ModelDownloadSheet(installer: installer)
         }
-    }
-
-    /// Opens the Darkroom for an existing CineGlass session from the Gallery (pauses both covers
-    /// cleanly so the camera only resumes when both Gallery and Darkroom are dismissed).
-    private func openDarkroom(sessionId: UUID) {
-        appState.suspendCameraForDarkroom()
-        darkroomLaunch = AppState.DarkroomLaunch(
-            sessionId: sessionId,
-            previewJPEGData: nil,
-            pendingCaptureSequence: nil,
-            snapshot: nil,
-            photosAssetIdentifier: nil,
-            importPhotoData: nil,
-            importAssetIdentifier: nil
-        )
-        activeCover = .darkroom
-    }
-
-    /// Imports a non-CineGlass Photos tile from the Gallery into the Darkroom.
-    private func openDarkroomImport(data: Data, assetIdentifier: String) {
-        appState.suspendCameraForDarkroom()
-        darkroomLaunch = AppState.DarkroomLaunch(
-            sessionId: nil,
-            previewJPEGData: nil,
-            pendingCaptureSequence: nil,
-            snapshot: nil,
-            photosAssetIdentifier: nil,
-            importPhotoData: data,
-            importAssetIdentifier: assetIdentifier
-        )
-        activeCover = .darkroom
+        .onChange(of: showsModelInstaller) { _, isPresented in
+            if isPresented {
+                // Pause the live AVCaptureSession + Live Depth behind Settings (battery, heat, RAM).
+                appState.suspendCameraForSettings()
+            } else {
+                // Refresh the Developer HUD toggle after Settings closes, then resume the camera
+                // only if the app is active and no other cover is presented.
+                developerHUDEnabled = DeveloperHUDSetting.isEnabled()
+                appState.resumeCameraFromSettings()
+            }
+        }
+        .onChange(of: appState.liveDepth.mode) { _, newMode in
+            // Remember the user's last active Live Depth engine for the quick toggle.
+            if newMode != .off {
+                LiveDepthQuickPreference.save(newMode)
+            }
+        }
     }
 
     /// Starts the camera once the upfront permission gate has resolved.
@@ -198,8 +146,8 @@ struct CameraRootView: View {
                 viewfinderAspectRatio: appState.resolvedViewfinderAspectRatio
             )
             ZStack(alignment: .topLeading) {
-                // Only the matte Obsidian canvas ignores the safe area.
-                ThemeTokens.obsidian
+                // Only the matte chassis canvas ignores the safe area.
+                ThemeTokens.chassis
                     .ignoresSafeArea()
 
                 viewfinderCanvas(layout: layout, size: proxy.size)
@@ -211,14 +159,16 @@ struct CameraRootView: View {
                 ViewfinderHUD(
                     layout: layout,
                     appState: appState,
-                    isDepthModelReady: installer.isReady,
+                    installer: installer,
                     onOpenSettings: {
+                        appState.dismissPanel()
                         appState.dismissFilmStrip()
                         showsModelInstaller = true
                     },
                     onOpenGallery: {
+                        appState.dismissPanel()
                         appState.dismissFilmStrip()
-                        activeCover = .gallery
+                        showsGallery = true
                     },
                     onOpenFilmStudio: {
                         appState.dismissPanel()
@@ -257,55 +207,12 @@ struct CameraRootView: View {
         }
     }
 
-    /// Zone 2: bordered optical viewfinder window clipped cleanly to the active aspect ratio.
+    /// Zone 2: untouchable optical viewfinder frame on `opticalCanvas` — 12 pt matte recess into
+    /// the chassis, zero border stroke. Razor-thin corner ticks appear only for non-native crops.
     private func portraitViewfinder(layout: ViewfinderLayoutMetrics) -> some View {
         let frame = layout.viewfinderRect
         let cornerRadius = ViewfinderLayoutMetrics.viewfinderCornerRadius
-        return ZStack(alignment: .topLeading) {
-            previewSurface(size: frame.size)
-
-            FrameGuideOverlay(
-                containerSize: frame.size,
-                selectedGuide: appState.selectedFrameGuide,
-                lensNativeGuide: appState.activeLensNativeGuide,
-                digitalCropFactor: appState.mapping.digitalCropFactor,
-                showsRuleOfThirds: appState.showsRuleOfThirds,
-                reticle: appState.focusReticle
-            )
-
-            // Transient auto-zoom confirmation sits 16 pt INSIDE the top-centre of the clipped
-            // viewfinder window (never straddling the border or slicing the corner brackets).
-            // Status notices take priority in the same slot.
-            if appState.activePanel == nil,
-               appState.statusNoticeMessage == nil,
-               let toast = appState.autoZoomToast {
-                AutoZoomToastView(toast: toast)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 16)
-                    .frame(width: frame.width, alignment: .top)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-        }
-        .frame(width: frame.width, height: frame.height, alignment: .topLeading)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: ViewfinderLayoutMetrics.viewfinderBorderWidth)
-                .allowsHitTesting(false)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .position(x: frame.midX, y: frame.midY)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Optical viewfinder window")
-    }
-
-    /// Landscape mirrors Portrait's clean presentation: the live viewfinder renders inside a
-    /// dead-center rounded-rectangle frame container matching the active aspect ratio, clipped
-    /// with a subtle border, with the corner brackets aligned strictly to that rendered frame.
-    private func landscapeViewfinder(layout: ViewfinderLayoutMetrics, size: CGSize) -> some View {
-        let frame = Self.landscapeViewfinderFrame(layout: layout, screenSize: size)
-        let cornerRadius = ViewfinderLayoutMetrics.viewfinderCornerRadius
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         return ZStack(alignment: .topLeading) {
             previewSurface(size: frame.size)
 
@@ -316,58 +223,87 @@ struct CameraRootView: View {
                 digitalCropFactor: appState.mapping.digitalCropFactor,
                 showsRuleOfThirds: appState.showsRuleOfThirds,
                 reticle: appState.focusReticle,
-                frameRectOverride: CGRect(origin: .zero, size: frame.size)
+                isNonNativeAspect: appState.selectedAspectRatio != .native
             )
+
+            // Transient auto-zoom confirmation sits 16 pt INSIDE the top-centre of the clipped
+            // viewfinder window. Status notices take priority in the same slot.
+            if appState.activePanel == nil,
+               appState.statusNoticeMessage == nil,
+               let toast = appState.autoZoomToast {
+                AutoZoomToastView(toast: toast)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    .frame(width: frame.width, alignment: .top)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            if developerHUDEnabled {
+                DeveloperTelemetryTag(text: appState.liveDepth.telemetry.pillText)
+                    .padding(ThemeTokens.Spacing.sm)
+                    .frame(width: frame.width, height: frame.height, alignment: .topTrailing)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
         }
         .frame(width: frame.width, height: frame.height, alignment: .topLeading)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: ViewfinderLayoutMetrics.viewfinderBorderWidth)
-                .allowsHitTesting(false)
+        .background(ThemeTokens.opticalCanvas)
+        .clipShape(shape)
+        .contentShape(shape)
+        .position(x: frame.midX, y: frame.midY)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Optical viewfinder window")
+    }
+
+    /// Landscape mirrors Portrait's clean presentation: the live viewfinder renders inside a
+    /// dead-center rounded-rectangle frame container matching the active aspect ratio, recessed
+    /// into the matte chassis with zero border stroke.
+    private func landscapeViewfinder(layout: ViewfinderLayoutMetrics, size: CGSize) -> some View {
+        let frame = Self.landscapeViewfinderFrame(layout: layout, screenSize: size)
+        let cornerRadius = ViewfinderLayoutMetrics.viewfinderCornerRadius
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return ZStack(alignment: .topLeading) {
+            previewSurface(size: frame.size)
+
+            FrameGuideOverlay(
+                containerSize: frame.size,
+                selectedGuide: appState.selectedFrameGuide,
+                lensNativeGuide: appState.activeLensNativeGuide,
+                digitalCropFactor: appState.mapping.digitalCropFactor,
+                showsRuleOfThirds: appState.showsRuleOfThirds,
+                reticle: appState.focusReticle,
+                isNonNativeAspect: appState.selectedAspectRatio != .native,
+                frameRectOverride: CGRect(origin: .zero, size: frame.size)
+            )
+
+            if developerHUDEnabled {
+                DeveloperTelemetryTag(text: appState.liveDepth.telemetry.pillText)
+                    .padding(ThemeTokens.Spacing.sm)
+                    .frame(width: frame.width, height: frame.height, alignment: .topTrailing)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
         }
-        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .frame(width: frame.width, height: frame.height, alignment: .topLeading)
+        .background(ThemeTokens.opticalCanvas)
+        .clipShape(shape)
+        .contentShape(shape)
         .position(x: frame.midX, y: frame.midY)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Optical viewfinder window")
     }
 
     /// Dead-center Landscape frame rectangle: the largest active-aspect-ratio rect inside the
-    /// safe-area content region between the top bar and bottom bar, centered with balanced
-    /// left/right margins (Dynamic Island / safe-area insets respected on both sides) and clear
-    /// of the right vertical control rail so the frame border and corner brackets never sit under
-    /// the rail (e.g. 2.39:1 on 956×440).
+    /// safe-area content region between the top bar and bottom safe inset, clear of the right
+    /// thumb rail (Dynamic Island / safe-area insets respected on both sides).
     static func landscapeViewfinderFrame(layout: ViewfinderLayoutMetrics, screenSize: CGSize) -> CGRect {
-        let content = layout.contentRect
-        let top = layout.topBarRect.maxY + ViewfinderLayoutMetrics.viewfinderGap
-        let bottom = layout.landscapeBottomBarRect.minY - ViewfinderLayoutMetrics.viewfinderGap
-        let railClearance = layout.landscapeRailRect.width > 0
-            ? layout.landscapeRailRect.minX - ViewfinderLayoutMetrics.viewfinderGap
-            : content.maxX
-        let regionMinX = content.minX
-        let regionMaxX = max(min(content.maxX, railClearance), regionMinX)
-        let regionWidth = regionMaxX - regionMinX
-        let regionHeight = max(bottom - top, 0)
-        guard regionWidth > 1, regionHeight > 1 else {
+        let region = layout.landscapeViewfinderRegion
+        guard region.width > 1, region.height > 1 else {
             return CGRect(origin: .zero, size: screenSize)
         }
-        let rawRatio = CGFloat(layout.viewfinderAspectRatio)
-        let ratio = rawRatio.isFinite && rawRatio > 0.1 ? rawRatio : 3.0 / 2.0
-        let fitWidth: CGFloat
-        let fitHeight: CGFloat
-        if regionWidth / regionHeight > ratio {
-            fitHeight = regionHeight
-            fitWidth = fitHeight * ratio
-        } else {
-            fitWidth = regionWidth
-            fitHeight = fitWidth / ratio
-        }
-        return CGRect(
-            x: regionMinX + (regionWidth - fitWidth) / 2,
-            y: top + (regionHeight - fitHeight) / 2,
-            width: fitWidth,
-            height: fitHeight
-        )
+        let frame = ViewfinderLayoutMetrics.fittedLandscapeFrame(in: region, aspectRatio: layout.viewfinderAspectRatio)
+        return frame.width > 0 && frame.height > 0 ? frame : CGRect(origin: .zero, size: screenSize)
     }
 
     @ViewBuilder

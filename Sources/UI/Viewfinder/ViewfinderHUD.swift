@@ -1,34 +1,37 @@
 import SwiftUI
 
-/// Complete Stage 9A.1 floating refractive-glass HUD, shared by Portrait and Landscape layouts.
+/// Complete Rams viewfinder HUD, shared by Portrait and Landscape layouts.
 ///
 /// Every control is placed from `ViewfinderLayoutMetrics` rects in full-screen coordinates so
-/// nothing can overflow the strict 16 pt side padding or collide with the status bar / Dynamic
-/// Island. Portrait: two-row top deck (Settings · Flash · Film Stock · Aspect / Mode · Resolution
-/// · Histogram), a bordered optical viewfinder window (rendered by `CameraRootView`), and the
-/// three-row bottom instrument deck. Landscape: single top row + right vertical rail + bottom bar.
+/// nothing overflows the strict 16 pt side margins or collides with the status bar / Dynamic
+/// Island. Portrait: single 44 pt top instrument bar, untouchable optical frame (rendered by
+/// `CameraRootView`), two-row lower camera deck, and at most one open drawer/popover/manual tray.
+/// Landscape: the same top instrument bar, a right thumb rail (LENS/FILM tiles + shutter dock),
+/// and the same single-drawer discipline.
 ///
-/// Portrait auto-zoom toast is rendered inside the clipped viewfinder window by `CameraRootView`;
-/// this HUD keeps the transient status-notice toast (floating 16 pt inside the top-centre of the
-/// viewfinder window, never straddling its border or the corner brackets, with a tappable Retry
-/// Camera action when the camera is unavailable) and all floating glass panels bounded to
-/// `panelRegion`, which strictly respects leading/trailing safe-area insets (Dynamic Island clear).
+/// Tap-to-focus passes through every non-interactive overlay (`FrameGuideOverlay`, toasts, the
+/// developer telemetry tag); only the manual tray and the active drawer/popover accept touches.
+/// `CameraRootView` inserts the tap-outside scrim below this HUD only while a drawer is open.
 struct ViewfinderHUD: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
-    let isDepthModelReady: Bool
+    let installer: ModelInstallerModel
     let onOpenSettings: () -> Void
     let onOpenGallery: () -> Void
     let onOpenFilmStudio: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isDrawerPresented: Bool {
+        appState.activePanel != nil || appState.isFilmStripPresented
+    }
+
     var body: some View {
         ZStack(alignment: .topLeading) {
             ViewfinderTopBar(
                 layout: layout,
                 appState: appState,
-                isDepthModelReady: isDepthModelReady,
+                isDepthModelReady: installer.isReady,
                 onOpenSettings: onOpenSettings
             )
 
@@ -36,40 +39,36 @@ struct ViewfinderHUD: View {
                 PortraitBottomDeck(
                     layout: layout,
                     appState: appState,
+                    installer: installer,
                     onOpenGallery: onOpenGallery,
-                    onOpenFilmStudio: onOpenFilmStudio
+                    onOpenSettings: onOpenSettings
                 )
             } else {
                 LandscapeRightRail(
                     layout: layout,
                     appState: appState,
-                    onOpenFilmStudio: onOpenFilmStudio
-                )
-                LandscapeBottomBar(
-                    layout: layout,
-                    appState: appState,
-                    onOpenGallery: onOpenGallery
+                    installer: installer,
+                    onOpenGallery: onOpenGallery,
+                    onOpenSettings: onOpenSettings
                 )
             }
 
             manualOverlay
-            filmStripOverlay
+            filmDrawer
             toastStack
             panelHost
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
     }
 
-    // MARK: - Floating A/M manual exposure & focus overlay (Slice 9D)
+    // MARK: - Expandable manual exposure tray (hidden by default in A)
 
     @ViewBuilder
     private var manualOverlay: some View {
         let rect = layout.manualOverlayRect
+        let isVisible = appState.isManualModeEnabled && !isDrawerPresented && rect.height > 80
         ZStack(alignment: .topLeading) {
-            if appState.isManualModeEnabled,
-               appState.activePanel == nil,
-               !appState.isFilmStripPresented,
-               rect.height > 80 {
+            if isVisible {
                 ManualExposureOverlay(appState: appState)
                     .frame(width: rect.width, height: rect.height)
                     .transition(
@@ -81,8 +80,7 @@ struct ViewfinderHUD: View {
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .offset(x: rect.minX, y: rect.minY)
-        // Never intercept taps on the live preview when the overlay is hidden.
-        .allowsHitTesting(appState.isManualModeEnabled && appState.activePanel == nil && !appState.isFilmStripPresented)
+        .allowsHitTesting(isVisible)
         .animation(
             reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
             value: appState.isManualModeEnabled
@@ -97,27 +95,28 @@ struct ViewfinderHUD: View {
         )
     }
 
-    // MARK: - Compact horizontal film canister swipe strip
+    // MARK: - Bottom Film Strip drawer
 
     @ViewBuilder
-    private var filmStripOverlay: some View {
-        let rect = layout.filmStripRect
+    private var filmDrawer: some View {
+        let rect = layout.filmDrawerRect
+        let isVisible = appState.isFilmStripPresented && rect.height > 40
         ZStack(alignment: .topLeading) {
-            if appState.isFilmStripPresented, rect.height > 40 {
-                FilmStockStripView(appState: appState)
+            if isVisible {
+                FilmDrawer(appState: appState, onOpenFilmStudio: onOpenFilmStudio)
                     .frame(width: rect.width, height: rect.height)
                     .transition(
                         reduceMotion
                             ? .opacity
-                            : .opacity.combined(with: .offset(y: -8))
+                            : .opacity.combined(with: .offset(y: 12))
                     )
             }
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .offset(x: rect.minX, y: rect.minY)
-        .allowsHitTesting(appState.isFilmStripPresented)
+        .allowsHitTesting(isVisible)
         .animation(
-            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.28, bounce: 0.10),
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.30, bounce: 0.10),
             value: appState.isFilmStripPresented
         )
     }
@@ -133,10 +132,6 @@ struct ViewfinderHUD: View {
             if let depthNotice = appState.liveDepth.hardwareNotice {
                 StatusNoticeToastView(message: depthNotice)
                     .transition(toastTransition)
-            }
-            if appState.liveDepth.showsTelemetryPill, appState.liveDepth.mode != .off {
-                LiveDepthTelemetryPill(text: appState.liveDepth.telemetry.pillText)
-                    .transition(.opacity)
             }
             if let notice {
                 StatusNoticeToastView(message: notice, onRetry: retryAction)
@@ -179,36 +174,33 @@ struct ViewfinderHUD: View {
             .combined(with: .offset(y: -6))
     }
 
-    // MARK: - Floating glass panels
+    // MARK: - Single active drawer / popover
 
     @ViewBuilder
     private var panelHost: some View {
-        let region = layout.panelRegion
-        ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .topLeading) {
             if let panel = appState.activePanel {
-                ViewfinderPanelHost(panel: panel, appState: appState, maxHeight: region.height)
-                    .transition(panelTransition)
+                ViewfinderPanelHost(panel: panel, appState: appState, layout: layout)
+                    .transition(panelTransition(for: panel))
             }
         }
-        .frame(width: region.width, height: region.height, alignment: .bottomLeading)
-        .offset(x: region.minX, y: region.minY)
+        .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
         .allowsHitTesting(appState.activePanel != nil)
         .animation(
-            reduceMotion ? Animation.easeOut(duration: 0.18) : Animation.spring(duration: 0.30, bounce: 0.12),
+            reduceMotion ? Animation.easeOut(duration: 0.16) : Animation.spring(duration: 0.30, bounce: 0.10),
             value: appState.activePanel
         )
     }
 
-    private var panelTransition: AnyTransition {
+    private func panelTransition(for panel: ViewfinderPanel) -> AnyTransition {
         if reduceMotion {
             return .opacity
         }
-        return .asymmetric(
-            insertion: .opacity
-                .combined(with: .scale(scale: 0.95, anchor: .bottomLeading))
-                .combined(with: .offset(y: 8)),
-            removal: .opacity
-                .combined(with: .scale(scale: 0.98, anchor: .bottomLeading))
-        )
+        switch panel {
+        case .format:
+            return .opacity.combined(with: .offset(y: -6))
+        default:
+            return .opacity.combined(with: .offset(y: 12))
+        }
     }
 }

@@ -139,6 +139,9 @@ final class AppState {
     /// Stage 9C background capture queue (max concurrency 1, disk-spilled payloads).
     @ObservationIgnored private let captureJobQueue = CaptureJobQueue()
     @ObservationIgnored private var didConfigureCaptureQueue = false
+    /// True once any capture job has been pending/active; drives the `queue:done remaining=0`
+    /// resume-live-depth + purge-idle-caches transition exactly once per busy span.
+    @ObservationIgnored private var captureQueueWasActive = false
     @ObservationIgnored private var latestCaptureSequence = 0
     @ObservationIgnored private var lastCompletedCaptureSequence = 0
     @ObservationIgnored private var failedCaptureSequences: Set<Int> = []
@@ -146,10 +149,10 @@ final class AppState {
     /// Sequence whose quick preview currently populates `lastQuickPreviewJPEGData` (guards
     /// against pairing an in-flight capture with a stale preview from an earlier shot).
     @ObservationIgnored private var lastQuickPreviewSequence: Int?
-    /// `true` while the full-screen Darkroom editor is presented (camera session paused).
-    @ObservationIgnored private var isDarkroomPresented = false
     /// `true` while the full-screen Photo Grid Gallery is presented (camera session paused).
     @ObservationIgnored private var isGalleryPresented = false
+    /// `true` while the Settings sheet is presented (camera session + Live Depth paused).
+    @ObservationIgnored private var isSettingsPresented = false
     @ObservationIgnored private var shutterGeneration = 0
     @ObservationIgnored private var resolutionSwitchGeneration = 0
     /// `true` only after the user explicitly picked 24MP / 48MP through `setCaptureResolution`.
@@ -257,8 +260,17 @@ final class AppState {
         captureQueueActiveJobCount = snapshot.activeJobCount
         captureQueueProgress = snapshot.currentProgress
         if snapshot.pendingCount > 0 {
+            captureQueueWasActive = true
             beginCaptureBackgroundTaskIfNeeded()
         } else {
+            if captureQueueWasActive {
+                captureQueueWasActive = false
+                // `queue:done remaining=0`: resume live neural-depth inference (paused while the
+                // capture render owned the GPU/ANE) and release idle render caches so viewfinder
+                // RAM returns to baseline instead of holding dead 48 MP Metal textures.
+                liveDepth.resumeAfterCaptureRender()
+                releaseIdleRenderResourcesAfterQueueDrain()
+            }
             // If the queue drained while the app was backgrounded, start the Depth Pro 2 unload
             // task BEFORE releasing the background assertion (covers Process Zero / direct Apple
             // jobs that do not unload after a master render).
@@ -266,6 +278,20 @@ final class AppState {
                 unloadDepthModelForBackgroundIfNeeded()
             }
             endCaptureBackgroundTaskIfNeeded()
+        }
+    }
+
+    /// Releases idle Metal render caches (Film V2 / Spectral V3-V4 texture pools, Optical 23 PSF
+    /// atlas + distortion LUT caches) after the capture queue drains (`queue:done remaining=0`)
+    /// and logs the released texture/cache count with the process footprint.
+    private func releaseIdleRenderResourcesAfterQueueDrain() {
+        Task {
+            let released = await MasterRenderCoordinator.shared?.purgeIdleRenderCaches() ?? 0
+            AppSessionLogger.shared.log(
+                .capture,
+                "render:caches-purged released=\(released) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+                flushImmediately: true
+            )
         }
     }
 
@@ -312,38 +338,18 @@ final class AppState {
         }
     }
 
-    /// Launch metadata for the Darkroom cover: opens the most recently completed capture, or an
-    /// upright pre-framed quick preview of the in-flight capture when tapped immediately. Always
-    /// carries the exact capture look/framing snapshot so the editor never opens on defaults or a
-    /// stale earlier session while a new capture is in flight.
-    struct DarkroomLaunch: Equatable {
-        let sessionId: UUID?
-        let previewJPEGData: Data?
-        let pendingCaptureSequence: Int?
-        let snapshot: DarkroomLaunchSnapshot?
-        /// Slice 9D: Photos asset local identifier linked to the launched session (if already saved).
-        let photosAssetIdentifier: String?
-        /// Gallery → Darkroom import of a non-CineGlass photo tile.
-        var importPhotoData: Data? = nil
-        var importAssetIdentifier: String? = nil
-    }
-
-
-
-    /// Pauses the live capture stack while the full-screen Darkroom is presented: stops the
-    /// `AVCaptureSession` (camera indicator off, frame broker streams finished), telemetry and
-    /// histogram polling, leaving Depth Pro 2 + the Metal render engines free to run.
-    func suspendCameraForDarkroom() {
-        guard !isDarkroomPresented else { return }
-        isDarkroomPresented = true
-        suspendCamera(reason: "darkroom")
-    }
-
-    /// Pauses the live camera while the full-screen Photo Grid Gallery is presented.
+    /// Pauses the live camera while the unified Gallery (Grid + integrated Photo Mode) is presented.
     func suspendCameraForGallery() {
         guard !isGalleryPresented else { return }
         isGalleryPresented = true
         suspendCamera(reason: "gallery")
+    }
+
+    /// Pauses the live camera + Live Depth while the Settings sheet is presented (battery, heat & RAM).
+    func suspendCameraForSettings() {
+        guard !isSettingsPresented else { return }
+        isSettingsPresented = true
+        suspendCamera(reason: "settings")
     }
 
     private func suspendCamera(reason: String) {
@@ -365,30 +371,30 @@ final class AppState {
         }
     }
 
-    /// Resumes the capture session when the Darkroom is dismissed (unless backgrounded or Gallery
-    /// is still open).
-    func resumeCameraFromDarkroom() {
-        guard isDarkroomPresented else { return }
-        isDarkroomPresented = false
-        resumeCameraIfNeeded()
-    }
-
-    /// Resumes the capture session only when both Gallery and Darkroom are dismissed.
+    /// Resumes the capture session only when Gallery and Settings are all dismissed.
     func resumeCameraFromGallery() {
         guard isGalleryPresented else { return }
         isGalleryPresented = false
         resumeCameraIfNeeded()
     }
 
+    /// Resumes the capture session when Settings closes (unless backgrounded or another cover is open).
+    func resumeCameraFromSettings() {
+        guard isSettingsPresented else { return }
+        isSettingsPresented = false
+        resumeCameraIfNeeded()
+    }
+
     private func resumeCameraIfNeeded() {
         guard Self.shouldResumeCamera(
-            isDarkroomPresented: isDarkroomPresented,
+            isDarkroomPresented: false,
             isGalleryPresented: isGalleryPresented,
             isCameraSuspended: isCameraSuspended,
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
             isStartInFlight: isStartInFlight,
-            isAppActive: isAppActive
+            isAppActive: isAppActive,
+            isSettingsPresented: isSettingsPresented
         ) else { return }
         isCameraSuspended = false
         isStartInFlight = true
@@ -406,8 +412,9 @@ final class AppState {
         !isDarkroomPresented
     }
 
-    /// Gallery + Darkroom pause gate: camera resumes only when both covers are dismissed AND the
-    /// app is active (`scenePhase == .active`) — never while backgrounded.
+    /// Gallery + Settings pause gate (plus the legacy Darkroom gate kept for the static test
+    /// contract): camera resumes only when all covers are dismissed AND the app is active
+    /// (`scenePhase == .active`) — never while backgrounded.
     nonisolated static func shouldResumeCamera(
         isDarkroomPresented: Bool,
         isGalleryPresented: Bool,
@@ -415,10 +422,12 @@ final class AppState {
         isAppInBackground: Bool,
         hasStarted: Bool,
         isStartInFlight: Bool,
-        isAppActive: Bool = true
+        isAppActive: Bool = true,
+        isSettingsPresented: Bool = false
     ) -> Bool {
         !isDarkroomPresented
             && !isGalleryPresented
+            && !isSettingsPresented
             && isCameraSuspended
             && !isAppInBackground
             && isAppActive
@@ -426,15 +435,16 @@ final class AppState {
             && !isStartInFlight
     }
 
-    /// Pure precondition for starting a capture-session resume from background or after the
-    /// Darkroom closes. The Darkroom-presented check is a hard gate (no `camera:resumed` race).
+    /// Pure precondition for starting a capture-session resume from background. The legacy
+    /// Darkroom-presented check remains a hard gate (no `camera:resumed` race).
     nonisolated static func shouldResumeCamera(
         isDarkroomPresented: Bool,
         isCameraSuspended: Bool,
         isAppInBackground: Bool,
         hasStarted: Bool,
         isStartInFlight: Bool,
-        isAppActive: Bool = true
+        isAppActive: Bool = true,
+        isSettingsPresented: Bool = false
     ) -> Bool {
         shouldResumeCamera(
             isDarkroomPresented: isDarkroomPresented,
@@ -443,30 +453,9 @@ final class AppState {
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
             isStartInFlight: isStartInFlight,
-            isAppActive: isAppActive
+            isAppActive: isAppActive,
+            isSettingsPresented: isSettingsPresented
         )
-    }
-
-    /// Waits until the capture job for `sequence` finishes persisting its session (or fails /
-    /// times out) so the Darkroom pending quick preview can hand off to the exact capture.
-    func waitForCaptureSession(sequence: Int, timeoutSeconds: Double = 60) async -> UUID? {
-        let deadline = ContinuousClock.now + .seconds(max(timeoutSeconds, 0.1))
-        while ContinuousClock.now < deadline {
-            if Task.isCancelled { return nil }
-            if failedCaptureSequences.contains(sequence) {
-                return nil
-            }
-            if lastCompletedCaptureSequence >= sequence, completedCaptureSessions[sequence] != nil {
-                return completedCaptureSessions[sequence]
-            }
-            if lastCompletedCaptureSequence >= sequence,
-               failedCaptureSequences.contains(sequence) {
-                return nil
-            }
-            try? await Task.sleep(for: .milliseconds(150))
-        }
-        if Task.isCancelled { return nil }
-        return failedCaptureSequences.contains(sequence) ? nil : completedCaptureSessions[sequence]
     }
 
     private func recordCompletedCaptureSession(sequence: Int, sessionId: UUID) {
@@ -523,16 +512,16 @@ final class AppState {
             // If the app returned to foreground (or the cover closed) while an abort branch was
             // awaiting `camera.stop()`, restart through the gate so the camera never stays stopped
             // in foreground until another lifecycle event.
-            if isAppActive, !isAppInBackground, !isDarkroomPresented, !isGalleryPresented, isCameraSuspended {
+            if isAppActive, !isAppInBackground, !isGalleryPresented, !isSettingsPresented, isCameraSuspended {
                 resumeCameraIfNeeded()
             }
         }
         isCameraAvailable = false
         do {
             try await camera.prepareAndStart()
-            // A Gallery / Darkroom cover opened (or the app backgrounded) while startup was in
+            // A Gallery / Settings cover opened (or the app backgrounded) while startup was in
             // flight: keep the session stopped and let the normal gate resume it later.
-            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
+            if isGalleryPresented || isSettingsPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -544,7 +533,7 @@ final class AppState {
             cameraError = nil
             captureError = nil
             await camera.applyStartupUpgrades()
-            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
+            if isGalleryPresented || isSettingsPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -566,7 +555,7 @@ final class AppState {
             await refreshCameraHardwareSnapshot()
             await refreshTelemetry()
             reapplyManualExposureLimits(reason: "resume")
-            if isDarkroomPresented || isGalleryPresented || !isAppActive || isAppInBackground {
+            if isGalleryPresented || isSettingsPresented || !isAppActive || isAppInBackground {
                 isCameraAvailable = false
                 isCameraStarting = false
                 isCameraSuspended = hasStarted
@@ -643,19 +632,20 @@ final class AppState {
     }
 
     /// `scenePhase == .active`: guarded restart after a background stop. Never duplicates a
-    /// concurrent startup; waits for any in-flight background stop first. While the full-screen
-    /// Darkroom is presented the capture session stays paused (it resumes on editor dismissal).
+    /// concurrent startup; waits for any in-flight background stop first. While the unified
+    /// Gallery or Settings is presented the capture session stays paused.
     func enterForeground() {
         isAppActive = true
         isAppInBackground = false
         guard Self.shouldResumeCamera(
-            isDarkroomPresented: isDarkroomPresented,
+            isDarkroomPresented: false,
             isGalleryPresented: isGalleryPresented,
             isCameraSuspended: isCameraSuspended,
             isAppInBackground: isAppInBackground,
             hasStarted: hasStarted,
             isStartInFlight: isStartInFlight,
-            isAppActive: isAppActive
+            isAppActive: isAppActive,
+            isSettingsPresented: isSettingsPresented
         ) else { return }
         isCameraSuspended = false
         isStartInFlight = true
@@ -674,15 +664,15 @@ final class AppState {
             // If the app returned to foreground (or the cover closed) while this resume was
             // aborting, restart through the normal gate so the camera never stays stopped in
             // foreground until another lifecycle event.
-            if isAppActive, !isAppInBackground, !isDarkroomPresented, !isGalleryPresented, isCameraSuspended {
+            if isAppActive, !isAppInBackground, !isGalleryPresented, !isSettingsPresented, isCameraSuspended {
                 resumeCameraIfNeeded()
             }
         }
-        // A resume can race with the Darkroom opening (camera:paused reason=darkroom) or the app
-        // backgrounding (`lifecycle: enter background`): bail out before touching the session or
-        // publishing `camera:resumed` unless the app is active and both covers are dismissed.
+        // A resume can race with the Gallery/Settings opening or the app backgrounding
+        // (`lifecycle: enter background`): bail out before touching the session or publishing
+        // `camera:resumed` unless the app is active and every cover is dismissed.
         let canResume = { [self] in
-            !isDarkroomPresented && !isGalleryPresented && isAppActive && !isAppInBackground
+            !isGalleryPresented && !isSettingsPresented && isAppActive && !isAppInBackground
         }
         guard canResume() else {
             isCameraAvailable = false
@@ -753,8 +743,16 @@ final class AppState {
         Task { [weak self] in
             await estimator.unloadModel()
             let snapshot = await estimator.runtimeSnapshot()
-            guard let self else { return }
-            self.depthRuntime = snapshot
+            if let self {
+                self.depthRuntime = snapshot
+            }
+            let released = await MasterRenderCoordinator.shared?.purgeIdleRenderCaches() ?? 0
+            AppSessionLogger.shared.log(
+                .capture,
+                level: .warning,
+                "render:caches-purged reason=memory-warning released=\(released) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
+                flushImmediately: true
+            )
         }
     }
 
@@ -2102,6 +2100,7 @@ final class AppState {
 
     func scale(for panel: ViewfinderPanel) -> ParameterScale {
         switch panel {
+        case .format: .focal
         case .scrubber(let parameter): scale(for: parameter)
         case .exposureBias: .exposureBias
         case .manualFocus: .manualFocus
@@ -2111,6 +2110,8 @@ final class AppState {
 
     func currentStepIndex(for panel: ViewfinderPanel) -> Int {
         switch panel {
+        case .format:
+            0
         case .scrubber(let parameter):
             currentStepIndex(for: parameter)
         case .exposureBias:
@@ -2124,6 +2125,8 @@ final class AppState {
 
     func applyStep(_ stepIndex: Int, for panel: ViewfinderPanel) {
         switch panel {
+        case .format:
+            break
         case .scrubber(let parameter):
             applyStep(stepIndex, for: parameter)
         case .exposureBias:
@@ -2159,6 +2162,8 @@ final class AppState {
 
     func resetPanel(_ panel: ViewfinderPanel) {
         switch panel {
+        case .format:
+            break
         case .scrubber(let parameter):
             resetParameterToAuto(parameter)
         case .exposureBias:
@@ -2175,6 +2180,8 @@ final class AppState {
 
     func isPanelManual(_ panel: ViewfinderPanel) -> Bool {
         switch panel {
+        case .format:
+            false
         case .scrubber(let parameter):
             isParameterManual(parameter)
         case .exposureBias:
@@ -2190,26 +2197,28 @@ final class AppState {
 
     func readout(for panel: ViewfinderPanel) -> String {
         switch panel {
+        case .format:
+            return "\(effectiveCaptureResolutionLabel) · \(selectedAspectRatio.label)"
         case .scrubber(let parameter):
             switch parameter {
-            case .aperture: ParameterScale.formatAperture(controlState.aperture)
-            case .focal: ParameterScale.formatFocal(controlState.targetFocalLength35mm)
-            case .shutter: ParameterScale.formatShutter(seconds: displayedShutterSeconds)
-            case .iso: "ISO " + ParameterScale.formatISO(displayedISO)
-            case .whiteBalance: ParameterScale.formatKelvin(controlState.whiteBalanceKelvin)
-            case .filmStock: selectedFilmStockProfile?.resolvedShortCode ?? selectedFilmStock.shortName
+            case .aperture: return ParameterScale.formatAperture(controlState.aperture)
+            case .focal: return ParameterScale.formatFocal(controlState.targetFocalLength35mm)
+            case .shutter: return ParameterScale.formatShutter(seconds: displayedShutterSeconds)
+            case .iso: return "ISO " + ParameterScale.formatISO(displayedISO)
+            case .whiteBalance: return ParameterScale.formatKelvin(controlState.whiteBalanceKelvin)
+            case .filmStock: return selectedFilmStockProfile?.resolvedShortCode ?? selectedFilmStock.shortName
             }
         case .exposureBias:
-            ParameterScale.formatExposureBias(controlState.exposureBiasEV) + " EV"
+            return ParameterScale.formatExposureBias(controlState.exposureBiasEV) + " EV"
         case .manualFocus:
-            controlState.focusDistanceMeters.map { meters -> String in
+            return controlState.focusDistanceMeters.map { meters -> String in
                 if meters >= 10 {
                     return meters.formatted(.number.precision(.fractionLength(0)).grouping(.never)) + " m"
                 }
                 return meters.formatted(.number.precision(.fractionLength(1)).grouping(.never)) + " m"
             } ?? "∞"
         case .lensAperture, .optics:
-            ParameterScale.formatAperture(controlState.aperture)
+            return ParameterScale.formatAperture(controlState.aperture)
         }
     }
 
@@ -2711,6 +2720,10 @@ final class AppState {
         ActionBreadcrumb.write(
             context.mode == .nativeFilm ? "capture:render-nativefilm" : "capture:render-\(context.mode.rawValue)"
         )
+        // Pause live neural-depth inference while the capture render owns the GPU/ANE (Depth Pro 2
+        // export depth + Optical23 + Spectral V3/V4); resumed on `queue:done remaining=0`. The last
+        // depth texture stays displayed so the viewfinder never flickers.
+        liveDepth.pauseForCaptureRender()
         await progress(0.04)
         switch context.mode {
         case .processZero:
@@ -3137,14 +3150,36 @@ final class AppState {
             applyFilm: applyFilm,
             filmEngineVersion: FilmEngineVersion.current
         )
-        let result: MasterRenderResult
+        // Scope the full-resolution render result inside this block so its 48 MP Metal textures
+        // (rgba32 linear + rgba16 display ≈ 765 MB) are released before the session persist and
+        // PhotoKit save instead of lingering across the rest of the job.
+        var encodedData: Data?
+        var depthMap: MetricDepthMap?
+        var renderedPreview: Data?
         do {
-            result = try await coordinator.render(
+            let result = try await coordinator.render(
                 payload: payload,
                 request: request,
                 progress: progress,
                 breadcrumb: breadcrumb
             )
+            await jobProgress(0.80)
+            // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
+            // encoding / session persistence so peak RAM stays under the jetsam budget.
+            let estimator = DepthPro2CoreMLEstimator.shared
+            await estimator.unloadModel()
+            depthRuntime = await estimator.runtimeSnapshot()
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, filmStock: context.stock, master: result),
+                thumbnailData: result.encodedData ?? context.quickPreviewJPEGData
+            )
+            tracker.mark("save")
+            // Persist the GRADED render as the session preview (not the ungraded `.speed` companion
+            // quick preview) so reopening the Darkroom opens on the exact film look.
+            renderedPreview = Self.previewJPEGData(from: result.cgImage)
+            encodedData = result.encodedData
+            depthMap = result.depthMap
         } catch {
             // Never swallow a Metal / depth / film failure: surface it in the viewfinder banner
             // and still fall back to Film V2 so the capture produces an image.
@@ -3158,30 +3193,15 @@ final class AppState {
             await renderAndSaveFilmV2(payload: payload, context: context, progress: jobProgress, stage: tracker)
             return
         }
-        await jobProgress(0.80)
-        // Depth is now baked into the result: drop CoreML's resident model before PhotoKit
-        // encoding / session persistence so peak RAM stays under the jetsam budget.
-        let estimator = DepthPro2CoreMLEstimator.shared
-        await estimator.unloadModel()
-        depthRuntime = await estimator.runtimeSnapshot()
-        publishCaptureCompletion(
-            context: context,
-            summary: CaptureSummary(payload: payload, filmStock: context.stock, master: result),
-            thumbnailData: result.encodedData ?? context.quickPreviewJPEGData
-        )
-        tracker.mark("save")
-        // Persist the GRADED render as the session preview (not the ungraded `.speed` companion
-        // quick preview) so reopening the Darkroom opens on the exact film look.
-        let renderedPreview = Self.previewJPEGData(from: result.cgImage)
         await persistCaptureSession(
             payload: payload,
-            depthMap: result.depthMap,
+            depthMap: depthMap,
             context: context,
             renderedPreviewJPEGData: renderedPreview
         )
         await jobProgress(0.90)
         await saveCaptureToPhotos(
-            encodedData: result.encodedData,
+            encodedData: encodedData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: false,
             missingDataNotice: "Optical + film render finished, but export encoding failed.",
@@ -3279,8 +3299,8 @@ final class AppState {
 
     /// Persists the capture into the non-destructive Darkroom session store (RAW DNG / companion
     /// HEIF, cached `MetricDepthMap`, rendered preview, and active lens / film parameters) so the
-    /// viewfinder's bottom-left thumbnail opens it in `DarkroomEditorView` and the Darkroom library
-    /// (`1 OF 25`, …) immediately lists the new session.
+    /// viewfinder's bottom-left thumbnail opens the unified Gallery where the photo appears with
+    /// the integrated Photo Mode editor controls.
     ///
     /// If the first attempt fails (e.g. an over-sized / malformed preview payload), retries once
     /// with only the RAW / companion source bytes so every capture is still listed.
@@ -3422,6 +3442,10 @@ final class AppState {
                 focusPointNormalized: nil,
                 fullFrameFocalLength35mm: framing.physicalBaseFocalMm
             )
+            // Scope the render result so its full-resolution Metal textures are released before
+            // session persistence and the PhotoKit save.
+            var coordinatorImage = false
+            var coordinatorEncodedData: Data?
             do {
                 await progress(0.12)
                 let result = try await coordinator.render(
@@ -3430,32 +3454,23 @@ final class AppState {
                     breadcrumb: breadcrumb
                 )
                 if let film = result.filmRender {
+                    coordinatorImage = true
                     await progress(0.78)
                     publishCaptureCompletion(
                         context: context,
                         summary: CaptureSummary(payload: payload, filmStock: stock, render: film),
                         thumbnailData: film.encodedData ?? context.quickPreviewJPEGData
                     )
-                    tracker.mark("save")
-                    await persistCaptureSession(payload: payload, depthMap: nil, context: context)
-                    await progress(0.90)
-                    await saveCaptureToPhotos(
-                        encodedData: film.encodedData,
-                        rawDNGData: payload.rawDNGData,
-                        rawIsPrimary: false,
-                        missingDataNotice: "Film V2 rendered, but export encoding failed.",
-                        payload: payload,
-                        context: context
+                    coordinatorEncodedData = film.encodedData
+                } else {
+                    captureError = "Film V2 render returned no image."
+                    AppSessionLogger.shared.log(
+                        .capture,
+                        level: .error,
+                        "capture:film-v2 coordinator returned no image",
+                        flushImmediately: true
                     )
-                    return
                 }
-                captureError = "Film V2 render returned no image."
-                AppSessionLogger.shared.log(
-                    .capture,
-                    level: .error,
-                    "capture:film-v2 coordinator returned no image",
-                    flushImmediately: true
-                )
             } catch {
                 captureError = "Film V2 render failed · \(error.localizedDescription)"
                 AppSessionLogger.shared.log(
@@ -3465,16 +3480,37 @@ final class AppState {
                     flushImmediately: true
                 )
             }
+            if coordinatorImage {
+                tracker.mark("save")
+                await persistCaptureSession(payload: payload, depthMap: nil, context: context)
+                await progress(0.90)
+                await saveCaptureToPhotos(
+                    encodedData: coordinatorEncodedData,
+                    rawDNGData: payload.rawDNGData,
+                    rawIsPrimary: false,
+                    missingDataNotice: "Film V2 rendered, but export encoding failed.",
+                    payload: payload,
+                    context: context
+                )
+                return
+            }
         }
-        let render: FilmRenderOutput
+        var filmEncodedData: Data?
         do {
             await progress(0.12)
-            render = try await pipeline.render(
+            let render = try await pipeline.render(
                 payload: payload,
                 stock: stock,
                 overrides: overrides,
                 onPhase: breadcrumb
             )
+            await progress(0.78)
+            publishCaptureCompletion(
+                context: context,
+                summary: CaptureSummary(payload: payload, filmStock: stock, render: render),
+                thumbnailData: render.encodedData ?? context.quickPreviewJPEGData
+            )
+            filmEncodedData = render.encodedData
         } catch {
             captureError = "Film V2 render failed · \(error.localizedDescription)"
             AppSessionLogger.shared.log(
@@ -3501,18 +3537,11 @@ final class AppState {
             )
             return
         }
-
-        await progress(0.78)
-        publishCaptureCompletion(
-            context: context,
-            summary: CaptureSummary(payload: payload, filmStock: stock, render: render),
-            thumbnailData: render.encodedData ?? context.quickPreviewJPEGData
-        )
         tracker.mark("save")
         await persistCaptureSession(payload: payload, depthMap: nil, context: context)
         await progress(0.90)
         await saveCaptureToPhotos(
-            encodedData: render.encodedData,
+            encodedData: filmEncodedData,
             rawDNGData: payload.rawDNGData,
             rawIsPrimary: false,
             missingDataNotice: "Film V2 rendered, but export encoding failed.",

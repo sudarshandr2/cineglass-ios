@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Tactile horizontal precision ruler scrubber for `ManualScrubberPopover`.
+/// Tactile horizontal precision ruler scrubber for the Lens & Aperture drawer and the Rams manual
+/// exposure tray.
 ///
 /// Tick marks scroll 1:1 under a fixed Tungsten Amber index line while the finger is down. Short
 /// scales (aperture, shutter, ISO, film stock) spread across the full ruler width; long scales
@@ -36,7 +37,7 @@ struct PrecisionRulerScrubber: View {
         VStack(spacing: 6) {
             ZStack(alignment: .topLeading) {
                 RulerTicksShape(marks: tickMarks(originX: originX, spacing: spacing, usableWidth: usableWidth))
-                    .stroke(ThemeTokens.opticalWhite.opacity(0.62), lineWidth: 1)
+                    .stroke(ThemeTokens.dimGraphite, lineWidth: 1.25)
                     .frame(
                         width: max(stripWidth, 1),
                         height: ThemeTokens.Layout.rulerTickHeight,
@@ -51,10 +52,9 @@ struct PrecisionRulerScrubber: View {
                     }
 
                 Capsule()
-                    .fill(ThemeTokens.tungstenAmber)
-                    .frame(width: 2.5, height: rulerHeight)
-                    .offset(x: usableWidth / 2 - 1.25)
-                    .shadow(color: ThemeTokens.tungstenAmber.opacity(0.45), radius: 3)
+                    .fill(ThemeTokens.signalAmber)
+                    .frame(width: 2, height: rulerHeight)
+                    .offset(x: usableWidth / 2 - 1)
             }
             .frame(width: usableWidth, height: rulerHeight)
             .coordinateSpace(.named("scrubberRuler"))
@@ -66,7 +66,7 @@ struct PrecisionRulerScrubber: View {
                 Text(scale.lastLabel)
             }
             .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
+            .foregroundStyle(ThemeTokens.graphite)
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .accessibilityHidden(true)

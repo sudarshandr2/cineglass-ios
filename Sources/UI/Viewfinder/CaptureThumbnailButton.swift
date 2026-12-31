@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Rounded-square Last Capture thumbnail (48 × 48 pt default) with a crisp refractive glass
-/// border. Shows a downsampled thumbnail of the last captured HEIF or the aperture glyph when
-/// there is no capture yet. Opens the Photo Grid Gallery.
+/// Full-bleed rounded-square last-photo thumbnail (48 × 48 pt default) with a subtle 1 px
+/// `white 10%` inner rim — no bulky pill chrome, no glass. Shows a downsampled thumbnail of the
+/// last capture or a photo-stack glyph when there is no capture yet. Opens the Photo Grid Gallery.
 struct CaptureThumbnailButton: View {
     let thumbnailData: Data?
     /// Lightweight identity of the last capture (timestamp) so `.task(id:)` never compares
@@ -13,7 +13,7 @@ struct CaptureThumbnailButton: View {
     /// Stage 9C background capture queue: unfinished capture jobs (0 = idle) shown as a subtle
     /// pending-count badge on the thumbnail.
     var pendingCount: Int = 0
-    /// Current background job progress in `0...1` drawn as a thin Tungsten Amber ring.
+    /// Current background job progress in `0...1` drawn as a thin `signalAmber` ring.
     var progress: Double = 0
     var diameter: CGFloat = ThemeTokens.Layout.glassButton
     let action: () -> Void
@@ -34,41 +34,45 @@ struct CaptureThumbnailButton: View {
                         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 } else {
                     // Empty placeholder uses a photo-stack glyph — never the aperture glyph, which
-                    // belongs to the Lens & Aperture control (right rail in Landscape).
+                    // belongs to the Live Depth control.
                     Image(systemName: "photo.on.rectangle")
-                        .font(.system(size: diameter * 0.38, weight: .medium))
-                        .foregroundStyle(ThemeTokens.opticalWhite)
+                        .font(.system(size: diameter * 0.36, weight: .medium))
+                        .foregroundStyle(ThemeTokens.boneWhite)
                         .frame(width: diameter, height: diameter)
                 }
             }
             .frame(width: diameter, height: diameter)
+            .background(
+                ThemeTokens.tactileKey,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
             .overlay {
                 if pendingCount > 0 {
-                    // Subtle progress ring + count badge (Stage 9C background capture queue).
-                    Circle()
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .trim(from: 0, to: max(0.04, min(progress, 1)))
-                        .stroke(ThemeTokens.tungstenAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                        .stroke(ThemeTokens.signalAmber, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .padding(-2)
                         .animation(reduceMotion ? nil : Animation.easeOut(duration: 0.2), value: progress)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     Text("\(pendingCount)")
                         .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                        .foregroundStyle(ThemeTokens.obsidian)
+                        .foregroundStyle(ThemeTokens.chassis)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(ThemeTokens.tungstenAmber, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(ThemeTokens.obsidian.opacity(0.65), lineWidth: 1)
-                        }
+                        .background(ThemeTokens.signalAmber, in: Capsule())
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .offset(x: 4, y: -4)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
-            .cineGlassSurface(outline: .rounded(cornerRadius: cornerRadius), tone: .control)
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         .buttonStyle(CineGlassPressStyle())

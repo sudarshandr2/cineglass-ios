@@ -806,4 +806,85 @@ struct DarkroomSessionTests {
         let firstEvent = await iterator.next()
         #expect(firstEvent == .notInstalled)
     }
+
+    // MARK: - 6. Gallery Photo Mode baseline / reset / dismissal teardown
+
+    @Test("Gallery Photo Mode baseline tracks edits, Reset restores baseline and dismissal teardown drops buffers")
+    @MainActor
+    func galleryPhotoModeBaselineResetAndDismissal() async throws {
+        let root = try makeTempDirectory("gallery-baseline")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DarkroomSessionStore(rootDirectory: root.appendingPathComponent("sessions"), maxSessions: 10)
+        let presets = PresetStore(rootDirectory: root.appendingPathComponent("presets"))
+        let state = DarkroomState(sessionStore: store, presetStore: presets, coordinator: nil)
+        let depth = MetricDepthMap(
+            width: 4,
+            height: 4,
+            inverseDepth: [Float](repeating: 0.25, count: 16),
+            focalLengthPx: 544.0,
+            source: .depthPro2Tiled
+        )
+        let payload = CapturedFramePayload(
+            rawDNGData: makeDNGBytes(count: 128),
+            heifData: makeHEICBytes(count: 128),
+            depthMapData: nil,
+            metadata: makeMetadata(),
+            pixelWidth: 3000,
+            pixelHeight: 2000
+        )
+        let record = try await store.saveCaptureSession(
+            payload: payload,
+            depthMap: depth,
+            previewJPEGData: nil,
+            lensId: "hc_50_f35",
+            aperture: 3.5,
+            filmStockId: "vision3_500t_2383"
+        )
+
+        await state.start(initialSessionId: record.id)
+        #expect(state.activeSessionId == record.id)
+        #expect(!state.hasModifiedEdits, "a freshly opened photo matches its opening baseline")
+
+        // Any edit marks the photo modified (Save pill highlight + Reset visibility).
+        state.setAperture(5.6)
+        state.selectFilmStock(id: "archival_faded_print")
+        state.negativeExposureIsManual = true
+        state.negativeExposureEV = 1.0
+        #expect(state.hasModifiedEdits)
+
+        // Reset restores lens, aperture, film stock and Film Lab to the opening baseline.
+        state.resetEdits()
+        #expect(!state.hasModifiedEdits)
+        #expect(state.selectedLensId == "hc_50_f35")
+        #expect(abs(state.aperture - 3.5) < 0.0001)
+        #expect(state.selectedFilmStockId == "vision3_500t_2383")
+        #expect(!state.negativeExposureIsManual)
+        #expect(abs(state.negativeExposureEV) < 0.0001)
+
+        // Reset also clears a discarded tap-to-focus distance from export EXIF / depth band.
+        state.tapToFocus(normalizedX: 0.5, normalizedY: 0.5)
+        #expect(state.focusPoint == FocusPointRecord(x: 0.5, y: 0.5))
+        #expect(state.focusDistanceMeters == 4.0)
+        #expect(state.hasModifiedEdits)
+        state.resetEdits()
+        #expect(state.focusPoint == nil)
+        #expect(state.focusDistanceMeters == nil)
+        #expect(state.resolvedFocusDistanceMeters == nil)
+        #expect(!state.hasModifiedEdits)
+
+        // Photo Mode → Grid teardown drops session buffers, flags and edit baseline.
+        state.resetForDismissal()
+        #expect(state.activeSessionId == nil)
+        #expect(!state.hasActiveSession)
+        #expect(state.depthMap == nil)
+        #expect(state.baseDepthMap == nil)
+        #expect(state.renderedImage == nil)
+        #expect(state.sourcePreviewImage == nil)
+        #expect(state.depthMapPreviewImage == nil)
+        #expect(!state.hasModifiedEdits)
+        #expect(!state.isExporting)
+        #expect(state.exportProgress == nil)
+        #expect(!state.isDepthMapViewEnabled)
+        #expect(!state.isCompareEnabled)
+    }
 }

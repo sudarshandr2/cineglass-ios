@@ -14,7 +14,7 @@ struct DepthRuntimeCard: View {
             HStack(alignment: .center, spacing: 8) {
                 Text("Engine")
                     .font(.body.weight(.medium))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 statusBadge
@@ -22,7 +22,7 @@ struct DepthRuntimeCard: View {
 
             Text(installer.runtimePlanSummary)
                 .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.graphite)
                 .contentTransition(.numericText())
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
@@ -53,15 +53,12 @@ struct DepthRuntimeCard: View {
     private var statusBadge: some View {
         Text(statusTitle)
             .font(ThemeTokens.monoDigits(.caption2, weight: .semibold))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.78))
+            .foregroundStyle(ThemeTokens.boneWhite)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(ModelDownloadSheet.Palette.elevated, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-            }
+            .background(ThemeTokens.tactileKey, in: Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Engine status")
             .accessibilityValue(statusTitle)
@@ -91,12 +88,12 @@ struct DepthRuntimeCard: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
-                .foregroundStyle(ThemeTokens.secondaryInk)
+                .foregroundStyle(ThemeTokens.graphite)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(value)
                 .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
                 .lineLimit(1)
                 .minimumScaleFactor(0.68)
                 .contentTransition(.numericText())
@@ -104,11 +101,7 @@ struct DepthRuntimeCard: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ModelDownloadSheet.Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-        }
+        .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(value)
@@ -119,16 +112,12 @@ struct DepthRuntimeCard: View {
     private func resultBanner(text: String, isError: Bool) -> some View {
         Text(text)
             .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
-            .foregroundStyle(isError ? ThemeTokens.danger : ThemeTokens.opticalWhite.opacity(0.86))
+            .foregroundStyle(isError ? ThemeTokens.instrumentRed : ThemeTokens.boneWhite)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(ModelDownloadSheet.Palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-            }
+            .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(isError ? "Speed test failed" : "Speed test result")
             .accessibilityValue(text)
@@ -144,24 +133,21 @@ struct DepthRuntimeCard: View {
                 if installer.isRunningSelfTest {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(ThemeTokens.tungstenAmber)
+                        .tint(ThemeTokens.signalAmber)
                 } else {
                     Image(systemName: "speedometer")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ThemeTokens.tungstenAmber)
+                        .foregroundStyle(ThemeTokens.signalAmber)
                         .accessibilityHidden(true)
                 }
                 Text("Speed Test")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
             .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-            .background(ModelDownloadSheet.Palette.elevated, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-            }
+            .background(ThemeTokens.tactileKey, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
@@ -179,19 +165,16 @@ struct DepthRuntimeCard: View {
             HStack(spacing: 6) {
                 Image(systemName: "memorychip")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(ThemeTokens.secondaryInk)
+                    .foregroundStyle(ThemeTokens.graphite)
                     .accessibilityHidden(true)
                 Text("Unload")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(canUnload ? ThemeTokens.opticalWhite : ThemeTokens.opticalWhite.opacity(0.45))
+                    .foregroundStyle(canUnload ? ThemeTokens.boneWhite : ThemeTokens.graphite)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
             .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
-            .background(ModelDownloadSheet.Palette.elevated, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(ModelDownloadSheet.Palette.hairline, lineWidth: 0.75)
-            }
+            .background(ThemeTokens.tactileKey, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())

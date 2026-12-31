@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Compact inline notice / error / success banner used by the Darkroom editor and Model Installer.
-/// Text is set in Optical White or the accent tint over a solid Elevated Obsidian fill so it stays
-/// legible over any photo (≥ 7:1 contrast).
+/// Compact inline notice / error / success banner shared by Settings and Debug Logs.
+/// Text is set in `boneWhite` over a matte `recessedWell` fill (zero glass chrome, zero loud
+/// outer outline); `signalAmber` marks neutral/success notices and `instrumentRed` is reserved
+/// for errors.
 struct DarkroomBannerView: View {
     enum Kind: Equatable {
         case info
@@ -20,43 +21,39 @@ struct DarkroomBannerView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(accent)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.footnote)
-                .foregroundStyle(ThemeTokens.opticalWhite)
+                .foregroundStyle(ThemeTokens.boneWhite)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.86))
-                        .frame(width: 44, height: 44)
+                        .foregroundStyle(ThemeTokens.graphite)
+                        .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(CineGlassPressStyle())
                 .accessibilityLabel("Dismiss message")
-                .padding(.vertical, -10)
-                .padding(.trailing, -10)
+                .padding(.vertical, -12)
+                .padding(.trailing, -12)
             }
         }
         .padding(.horizontal, ThemeTokens.Spacing.md)
-        .padding(.vertical, onDismiss == nil ? ThemeTokens.Spacing.sm : 6)
+        .padding(.vertical, onDismiss == nil ? ThemeTokens.Spacing.sm : 10)
         .background(
-            ThemeTokens.obsidianElevated.opacity(0.92),
-            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
+            ThemeTokens.recessedWell,
+            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous)
         )
-        .overlay {
-            RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
-                .strokeBorder(accent.opacity(0.60), lineWidth: 1)
-        }
         .accessibilityElement(children: .combine)
     }
 
     private var accent: Color {
         switch kind {
-        case .info: ThemeTokens.tungstenAmber
-        case .success: ThemeTokens.success
-        case .error: ThemeTokens.danger
+        case .info, .success: ThemeTokens.signalAmber
+        case .error: ThemeTokens.instrumentRed
         }
     }
 

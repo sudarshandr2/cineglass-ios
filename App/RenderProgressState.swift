@@ -1,6 +1,6 @@
 import Foundation
 
-/// Live Full Cinema Export progress surfaced by `RenderProgressHUD`.
+/// Live Full Cinema Export progress surfaced by the Gallery Photo Mode utility strip and toast.
 ///
 /// Optical stages stream `OpticalStageProgress` (1…23) from `MasterRenderCoordinator`; the film,
 /// encoding, and Photos-save phases follow as compact phase states.

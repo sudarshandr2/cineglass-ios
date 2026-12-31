@@ -1,34 +1,23 @@
 import SwiftUI
 
-/// Compact floating refractive-glass micro-pill that renders the live 64-bin luminance waveform
-/// as a crisp horizontal sparkline. Collapses at accessibility text sizes (layout returns a
-/// zero-width frame). Slim 30 pt strip with a matte hairline border.
+/// Compact live 64-bin luminance waveform sparkline seated inside the Manual tray header.
+/// Matte `chassis` recess (no border, no glass), `boneWhite` waveform. VoiceOver reports the peak
+/// brightness bin.
 struct LiveHistogramPill: View {
     let bins: [Float]
     var isCompact: Bool = false
 
     var body: some View {
         LiveHistogramWaveform(bins: bins)
-            .fill(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.72), Color.white.opacity(0.20)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+            .fill(ThemeTokens.boneWhite.opacity(0.78))
             .overlay {
                 LiveHistogramWaveform(bins: bins)
-                    .stroke(Color.white.opacity(0.78), lineWidth: 0.6)
+                    .stroke(ThemeTokens.boneWhite.opacity(0.9), lineWidth: 0.5)
             }
-            .padding(.horizontal, isCompact ? 5 : 6)
-            .padding(.vertical, 6)
+            .padding(.horizontal, isCompact ? 4 : 6)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .cineGlassPill(isActive: false, tone: .control, hasShadow: false)
-            .overlay {
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            }
+            .background(ThemeTokens.chassis, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Live luminance histogram")
             .accessibilityValue(accessibilityValue)

@@ -1,47 +1,34 @@
 import Foundation
 
-/// Identifies every framed element of the floating refractive-glass viewfinder chrome.
+/// Identifies every framed element of the Rams viewfinder chrome (shared by Portrait and
+/// Landscape layouts, used by `ViewfinderLayoutMetrics.elementFrames` and layout bounds tests).
 enum ViewfinderElementID: String, Sendable, CaseIterable {
-    // Top deck (Portrait Row A + Row B · Landscape single row)
+    // Top instrument bar (single 44 pt bar shared by Portrait and Landscape)
     case topBar
-    case settingsButton
-    case flashButton
-    case histogramPill
-    case filmStockPill
-    case aspectPill
-    /// Slice 9D consolidated Format + Resolution picker pill.
+    case modeSwitch
+    /// Center optical format button (resolution + aspect popover trigger).
     case formatPickerPill
+    case flashButton
+    case settingsButton
 
-    // Portrait Zone 2 framed optical window
+    // Optical viewfinder window
     case viewfinderWindow
 
-    // Portrait bottom deck
+    // Portrait lower camera deck
     case portraitDeck
-    case focalCapsule
-    case cinemaGlassPill
-    /// Slice 9D floating `A/M` manual overlay toggle (replaced the RAW toggle badge).
+    case lensTile
+    case filmTile
     case manualModeButton
-    case telemetryCapsule
-    case focusModeButton
+    case depthButton
     case thumbnailButton
-    case opticsButton
     case shutterButton
-    case gridButton
-    case reelButton
 
-    // Landscape right rail
+    // Landscape right thumb rail
     case landscapeRail
-    case railReelButton
-    case railISOPill
-    case railWBPill
-    case railShutterButton
-    case railLensButton
-
-    // Landscape bottom bar
-    case landscapeBottomBar
+    case landscapeLensTile
+    case landscapeFilmTile
+    case landscapeShutterButton
     case landscapeThumbnailButton
     case landscapeManualModeButton
-    case landscapeTelemetryCapsule
-    case landscapeFocalCapsule
-    case landscapeFocusModeButton
+    case landscapeDepthButton
 }

@@ -1,97 +1,54 @@
 import SwiftUI
 
-/// Landscape right vertical thumb-zone rail: golden Film Reel, circular `ISO` pill, circular `WB`
-/// pill, the crimson cinema shutter, and the Lens / Aperture camera button. Positioned between the
-/// top bar and the bottom bar inside the safe area with Dynamic Island leading clearance preserved.
+/// Landscape right thumb rail: LENS and FILM matte instrument tiles at the top, the 72 pt machined
+/// shutter in the lower-middle thumb zone, and a bottom row with the 48 pt last-photo thumbnail,
+/// 44 pt `A/M` toggle, and 44 pt Live Depth toggle. Strictly positioned inside the trailing safe
+/// area by `ViewfinderLayoutMetrics` (Dynamic Island and home indicator clear).
 struct LandscapeRightRail: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
-    let onOpenFilmStudio: () -> Void
+    let installer: ModelInstallerModel
+    let onOpenGallery: () -> Void
+    let onOpenSettings: () -> Void
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            filmReelButton
-                .viewfinderPlacement(layout.railReelButton)
+            LensTileButton(appState: appState)
+                .viewfinderPlacement(layout.landscapeLensTile)
 
-            RailCircularPill(
-                label: "ISO",
-                value: isoValue,
-                isPresented: appState.activePanel == .scrubber(.iso),
-                isManual: appState.controlState.isExposureManual,
-                accessibilityTitle: "ISO",
-                accessibilityValue: isoValue,
-                resetActionName: "Reset ISO to Auto",
-                onTap: { appState.togglePanel(.scrubber(.iso)) },
-                onReset: { appState.resetParameterToAuto(.iso) }
-            )
-            .viewfinderPlacement(layout.railISOPill)
+            FilmTileButton(appState: appState)
+                .viewfinderPlacement(layout.landscapeFilmTile)
 
-            RailCircularPill(
-                label: "WB",
-                value: whiteBalanceValue,
-                isPresented: appState.activePanel == .scrubber(.whiteBalance),
-                isManual: appState.controlState.whiteBalanceMode == .manual,
-                accessibilityTitle: "White balance",
-                accessibilityValue: ParameterScale.formatKelvin(appState.controlState.whiteBalanceKelvin),
-                resetActionName: "Reset white balance to Auto",
-                onTap: { appState.togglePanel(.scrubber(.whiteBalance)) },
-                onReset: { appState.resetParameterToAuto(.whiteBalance) }
-            )
-            .viewfinderPlacement(layout.railWBPill)
-
-            CinemaShutterButton(
+            MachinedShutterButton(
+                isFilmMode: appState.cameraMode == .film,
                 isCapturing: appState.isCapturing,
                 onPressDown: { appState.shutterPressFeedback() },
                 action: { appState.capture() }
             )
-            .viewfinderPlacement(layout.railShutterButton)
+            .viewfinderPlacement(layout.landscapeShutterButton)
 
-            lensButton
-                .viewfinderPlacement(layout.railLensButton)
+            CaptureThumbnailButton(
+                thumbnailData: appState.lastThumbnailData,
+                thumbnailToken: appState.lastCapture?.timestamp,
+                summaryText: appState.lastCapture?.summaryText,
+                pendingCount: appState.captureQueuePendingCount,
+                progress: appState.captureQueueProgress,
+                diameter: layout.landscapeThumbnailButton.width,
+                action: onOpenGallery
+            )
+            .viewfinderPlacement(layout.landscapeThumbnailButton)
+
+            AutoManualToggle(appState: appState, size: layout.landscapeManualModeButton.width)
+                .viewfinderPlacement(layout.landscapeManualModeButton)
+
+            LiveDepthToggleButton(
+                appState: appState,
+                installer: installer,
+                size: layout.landscapeDepthButton.width,
+                onOpenSettings: onOpenSettings
+            )
+            .viewfinderPlacement(layout.landscapeDepthButton)
         }
         .frame(width: layout.screenSize.width, height: layout.screenSize.height, alignment: .topLeading)
-    }
-
-    // MARK: - Readouts
-
-    private var isoValue: String {
-        ParameterScale.formatISO(appState.displayedISO)
-    }
-
-    /// Compact Kelvin for the 44 pt circle (`5.6K`, `9.0K`); full value stays in VoiceOver + ruler.
-    private var whiteBalanceValue: String {
-        let kelvin = appState.controlState.whiteBalanceKelvin
-        let short = (kelvin / 1000).formatted(.number.precision(.fractionLength(1)).grouping(.never))
-        return "\(short)K"
-    }
-
-    private var filmReelButton: some View {
-        return GlassCircleButton(
-            label: "Film Studio",
-            value: "\(appState.selectedFilmStockDisplayName)\(appState.filmLab.isCustomized ? ", custom timing" : "")",
-            hint: "Opens the full-screen Film Studio film catalog and film lab.",
-            diameter: layout.railReelButton.width,
-            isActive: appState.filmLab.isCustomized,
-            action: onOpenFilmStudio
-        ) {
-            FilmReelIcon(size: layout.railReelButton.width * 0.58)
-        }
-    }
-
-    private var lensButton: some View {
-        let isActive = appState.activePanel == .lensAperture
-            || appState.controlState.isApertureManual
-            || appState.controlState.isFocalLengthManual
-        return GlassCircleButton(
-            label: "Lens and aperture",
-            value: "\(ParameterScale.formatAperture(appState.controlState.aperture)), \(appState.selectedLens?.engravingLabel ?? "No lens")",
-            hint: "Opens the lens roster, virtual aperture, and manual focal override.",
-            diameter: layout.railLensButton.width,
-            isActive: isActive,
-            action: { appState.togglePanel(.lensAperture) }
-        ) {
-            Image(systemName: "camera.aperture")
-                .font(.system(size: layout.railLensButton.width * 0.40, weight: .semibold))
-        }
     }
 }

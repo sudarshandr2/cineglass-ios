@@ -40,6 +40,7 @@ struct DebugLogsSheet: View {
     @State private var exportText = ""
     @State private var copyFeedback: String?
     @State private var showsClearConfirmation = false
+    @State private var incompleteBreadcrumb: String?
     @State private var feedbackTask: Task<Void, Never>?
 
     private static let bottomAnchorID = "debug-logs-bottom-anchor"
@@ -47,9 +48,19 @@ struct DebugLogsSheet: View {
 
     var body: some View {
         ZStack {
-            ThemeTokens.obsidian.ignoresSafeArea()
+            ThemeTokens.chassis.ignoresSafeArea()
             VStack(alignment: .leading, spacing: 12) {
                 header
+                if let incompleteBreadcrumb {
+                    DarkroomBannerView(
+                        kind: .error,
+                        message: "Previous session stopped during \(incompleteBreadcrumb)."
+                    ) {
+                        ActionBreadcrumb.clear()
+                        self.incompleteBreadcrumb = nil
+                    }
+                    .accessibilityLabel("Previous session stopped during \(incompleteBreadcrumb)")
+                }
                 scopePicker
                 filterChips
                 logViewer
@@ -64,6 +75,7 @@ struct DebugLogsSheet: View {
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .task {
+            incompleteBreadcrumb = ActionBreadcrumb.incomplete()
             reload()
         }
         .onChange(of: scope) { _, _ in
@@ -102,41 +114,58 @@ struct DebugLogsSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("DIAGNOSTICS")
                     .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                    .foregroundStyle(ThemeTokens.tungstenAmber)
+                    .foregroundStyle(ThemeTokens.signalAmber)
                 Text("Debug Logs")
                     .font(.title2.weight(.bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
+                    .foregroundStyle(ThemeTokens.boneWhite)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             Spacer(minLength: 4)
-            Button {
-                dismiss()
-            } label: {
+            RamsIconButton(
+                label: "Close debug logs",
+                action: { dismiss() }
+            ) {
                 Image(systemName: "xmark")
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(ThemeTokens.opticalWhite)
-                    .frame(width: ThemeTokens.Layout.minTouchTarget, height: ThemeTokens.Layout.minTouchTarget)
-                    .cineGlassPill(tone: .canvas)
-                    .contentShape(Circle())
+                    .font(.system(size: 15, weight: .semibold))
             }
-            .buttonStyle(CineGlassPressStyle())
-            .accessibilityLabel("Close debug logs")
         }
     }
 
     // MARK: - Scope picker
 
     private var scopePicker: some View {
-        Picker("Log scope", selection: $scope) {
+        HStack(spacing: ThemeTokens.Spacing.xs) {
             ForEach(LogScope.allCases) { option in
-                Text(option.rawValue).tag(option)
+                scopeButton(option)
             }
         }
-        .pickerStyle(.segmented)
-        .controlSize(.large)
-        .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
-        .tint(ThemeTokens.tungstenAmber)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Log scope")
+    }
+
+    private func scopeButton(_ option: LogScope) -> some View {
+        let isSelected = option == scope
+        return Button {
+            guard !isSelected else { return }
+            scope = option
+        } label: {
+            Text(option.rawValue)
+                .font(ThemeTokens.monoDigits(.caption, weight: .bold))
+                .foregroundStyle(isSelected ? ThemeTokens.chassis : ThemeTokens.boneWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .background(
+                    isSelected ? ThemeTokens.signalAmber : ThemeTokens.tactileKey,
+                    in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.chip, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("\(option.rawValue) logs")
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     // MARK: - Filter chips
@@ -162,18 +191,12 @@ struct DebugLogsSheet: View {
         } label: {
             Text(option.rawValue)
                 .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                .foregroundStyle(isSelected ? ThemeTokens.obsidian : ThemeTokens.opticalWhite)
+                .foregroundStyle(isSelected ? ThemeTokens.chassis : ThemeTokens.boneWhite)
                 .padding(.horizontal, 14)
                 .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
                 .background(
-                    Capsule().fill(isSelected ? ThemeTokens.tungstenAmber : ThemeTokens.glassOpaque)
+                    Capsule().fill(isSelected ? ThemeTokens.signalAmber : ThemeTokens.tactileKey)
                 )
-                .overlay {
-                    Capsule().strokeBorder(
-                        isSelected ? ThemeTokens.tungstenAmber : Color.white.opacity(0.16),
-                        lineWidth: 1
-                    )
-                }
                 .contentShape(Capsule())
         }
         .buttonStyle(CineGlassPressStyle())
@@ -192,7 +215,7 @@ struct DebugLogsSheet: View {
                     } else {
                         Text(displayedText)
                             .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.92))
+                            .foregroundStyle(ThemeTokens.boneWhite)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityLabel("Debug log output")
@@ -205,13 +228,9 @@ struct DebugLogsSheet: View {
             }
             .scrollIndicators(.visible)
             .background(
-                ThemeTokens.obsidianElevated.opacity(0.92),
-                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                ThemeTokens.recessedWell,
+                in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
             )
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-            }
             .onAppear {
                 scrollToBottom(proxy, animated: false)
             }
@@ -225,7 +244,7 @@ struct DebugLogsSheet: View {
     private var emptyState: some View {
         Text(emptyStateMessage)
             .font(ThemeTokens.monoDigits(.footnote, weight: .medium))
-            .foregroundStyle(ThemeTokens.opticalWhite.opacity(0.74))
+            .foregroundStyle(ThemeTokens.graphite)
             .frame(maxWidth: .infinity, minHeight: 180, alignment: .center)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 12)
@@ -270,15 +289,12 @@ struct DebugLogsSheet: View {
             if let copyFeedback {
                 Text(copyFeedback)
                     .font(ThemeTokens.monoDigits(.caption, weight: .bold))
-                    .foregroundStyle(ThemeTokens.success)
+                    .foregroundStyle(ThemeTokens.signalAmber)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
-                        Capsule().fill(ThemeTokens.obsidianElevated.opacity(0.96))
+                        Capsule().fill(ThemeTokens.tactileKey)
                     )
-                    .overlay {
-                        Capsule().strokeBorder(ThemeTokens.success.opacity(0.5), lineWidth: 1)
-                    }
                     .transition(.opacity)
                     .accessibilityLabel(copyFeedback)
             }
@@ -292,10 +308,10 @@ struct DebugLogsSheet: View {
         .padding(.top, 10)
         .padding(.bottom, 10)
         .background {
-            ThemeTokens.obsidian.opacity(0.96)
+            ThemeTokens.chassis
                 .overlay(alignment: .top) {
                     Rectangle()
-                        .fill(Color.white.opacity(0.12))
+                        .fill(ThemeTokens.tactileHairline)
                         .frame(height: 1)
                 }
                 .ignoresSafeArea(edges: .bottom)
@@ -306,7 +322,7 @@ struct DebugLogsSheet: View {
         Button {
             copyAll()
         } label: {
-            actionLabel(title: "Copy All", systemImage: "doc.on.doc", tint: ThemeTokens.tungstenAmber)
+            actionLabel(title: "Copy All", systemImage: "doc.on.doc", tint: ThemeTokens.signalAmber)
         }
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel("Copy all debug logs")
@@ -318,7 +334,7 @@ struct DebugLogsSheet: View {
             item: LogSharePayload(text: exportText),
             preview: SharePreview("CineGlass Debug Logs", image: Image(systemName: "doc.text"))
         ) {
-            actionLabel(title: "Share .txt", systemImage: "square.and.arrow.up", tint: ThemeTokens.opticalWhite)
+            actionLabel(title: "Share .txt", systemImage: "square.and.arrow.up", tint: ThemeTokens.boneWhite)
         }
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel("Share debug logs as text file")
@@ -329,7 +345,7 @@ struct DebugLogsSheet: View {
         Button {
             showsClearConfirmation = true
         } label: {
-            actionLabel(title: "Clear", systemImage: "trash", tint: ThemeTokens.danger)
+            actionLabel(title: "Clear", systemImage: "trash", tint: ThemeTokens.instrumentRed)
         }
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel("Clear stored session logs")
@@ -345,13 +361,9 @@ struct DebugLogsSheet: View {
                 .minimumScaleFactor(0.7)
         }
         .foregroundStyle(tint)
-        .frame(maxWidth: .infinity, minHeight: 52)
-        .background(ThemeTokens.obsidianElevated.opacity(0.96), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tint.opacity(0.42), lineWidth: 1)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+        .background(ThemeTokens.tactileKey, in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
     }
 
     // MARK: - Data & actions

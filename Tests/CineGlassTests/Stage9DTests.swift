@@ -2955,6 +2955,160 @@ struct Stage9DTests {
         ))
     }
 
+    @Test("Settings cover pauses the camera and never resumes while presented, backgrounded or behind another cover")
+    func settingsCameraPauseResumeGuard() {
+        // Settings presented: camera + live depth stay paused.
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: true,
+            isSettingsPresented: true
+        ))
+        // Settings dismissed while active: resumes cleanly.
+        #expect(AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: true,
+            isSettingsPresented: false
+        ))
+        // Settings dismissed while backgrounded / inactive: never leaks a stray camera:resumed.
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: true,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: false,
+            isSettingsPresented: false
+        ))
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: false,
+            isSettingsPresented: false
+        ))
+        // Settings open alongside Gallery or Darkroom: stays paused.
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: true,
+            isGalleryPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: true,
+            isSettingsPresented: true
+        ))
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isGalleryPresented: true,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isAppActive: true,
+            isSettingsPresented: true
+        ))
+        // Legacy 5-argument overload honours the Settings gate too.
+        #expect(!AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isSettingsPresented: true
+        ))
+        #expect(AppState.shouldResumeCamera(
+            isDarkroomPresented: false,
+            isCameraSuspended: true,
+            isAppInBackground: false,
+            hasStarted: true,
+            isStartInFlight: false,
+            isSettingsPresented: false
+        ))
+    }
+
+    @Test("Gallery thumbnails request pixel-scaled targets and upgrade degraded previews to final")
+    func galleryThumbnailPixelScaleAndUpgradeRules() {
+        // 3-column grid on a 440 pt wide iPhone 17 Pro Max: grid content = 440 − 2×2 = 436 pt,
+        // cell = (436 − 2×2) / 3 = 144 pt → 144 × 3 = 432 px physical target.
+        let cell = GalleryThumbnailSpec.cellSidePoints(containerWidth: 436)
+        #expect(abs(cell - (436.0 - 4.0) / 3.0) < 0.001)
+        let target = GalleryThumbnailSpec.targetPixelSize(cellSidePoints: cell, displayScale: 3)
+        #expect(target.width == target.height)
+        #expect(target.width >= 300 && target.height >= 300)
+        #expect(target.width >= cell * 3, "thumbnail target must be in physical pixels, not points")
+        #expect(target.width == 432)
+
+        // 375 pt compact width: grid content = 371 pt, cell = (371 − 4) / 3 = 122.33 pt → 367 px.
+        let compactCell = GalleryThumbnailSpec.cellSidePoints(containerWidth: 371)
+        let compactTarget = GalleryThumbnailSpec.targetPixelSize(cellSidePoints: compactCell, displayScale: 3)
+        #expect(compactTarget.width == 367)
+
+        // Never below the 300 px floor (2× small cells or invalid display scale).
+        let floorTarget = GalleryThumbnailSpec.targetPixelSize(cellSidePoints: 100, displayScale: 2)
+        #expect(floorTarget.width == 300 && floorTarget.height == 300)
+        let invalidScale = GalleryThumbnailSpec.targetPixelSize(cellSidePoints: 145, displayScale: 0)
+        #expect(invalidScale.width >= 300)
+
+        // Degraded preview shows immediately, then the non-degraded final image MUST upgrade it.
+        var state = GalleryThumbnailSpec.RequestState()
+        state.reset(assetIdentifier: "A")
+        let degraded = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "A", hasImage: true, isDegraded: true, isCancelled: false, hasError: false
+        )
+        let final = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "A", hasImage: true, isDegraded: false, isCancelled: false, hasError: false
+        )
+        #expect(state.decision(for: degraded) == .applyPreview)
+        #expect(!state.hasFinalImage)
+        #expect(state.decision(for: final) == .applyFinal)
+        #expect(state.hasFinalImage)
+        // Late degraded / duplicate final callbacks never regress the crisp image.
+        #expect(state.decision(for: degraded) == .ignore)
+        #expect(state.decision(for: final) == .ignore)
+
+        // Late callbacks for a stale localIdentifier are dropped, including after cell reuse.
+        var reused = GalleryThumbnailSpec.RequestState()
+        reused.reset(assetIdentifier: "old")
+        let stale = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "old", hasImage: true, isDegraded: false, isCancelled: false, hasError: false
+        )
+        reused.reset(assetIdentifier: "new")
+        #expect(reused.decision(for: stale) == .ignore)
+        #expect(!reused.hasFinalImage)
+
+        // Cancellation / terminal error finishes; degraded nil keeps waiting.
+        var cancelState = GalleryThumbnailSpec.RequestState()
+        cancelState.reset(assetIdentifier: "A")
+        let cancelled = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "A", hasImage: false, isDegraded: false, isCancelled: true, hasError: false
+        )
+        #expect(cancelState.decision(for: cancelled) == .finish)
+        var waitState = GalleryThumbnailSpec.RequestState()
+        waitState.reset(assetIdentifier: "A")
+        let degradedNil = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "A", hasImage: false, isDegraded: true, isCancelled: false, hasError: false
+        )
+        let failed = GalleryThumbnailSpec.Callback(
+            assetIdentifier: "A", hasImage: false, isDegraded: false, isCancelled: false, hasError: true
+        )
+        #expect(waitState.decision(for: degradedNil) == .ignore)
+        #expect(waitState.decision(for: failed) == .finish)
+    }
+
     // MARK: - 11. Stage 10C: device-proven hotfix regressions
 
     @Test("Depth map derivation stays constant across 6+ preview/refocus/lens-switch renders (no recursive crop)")
