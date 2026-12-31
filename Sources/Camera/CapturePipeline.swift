@@ -68,6 +68,14 @@ struct CaptureOutputContext: Sendable, Equatable {
     /// Exact `device.activeFormat.supportedMaxPhotoDimensions` members.
     let activeFormatMaxPhotoDimensions: [PhotoDimensions]
     let videoZoomFactor: Double
+    /// Live flash capability of the active capture device (queried on the session queue right
+    /// before settings construction, after `commitConfiguration()` / lens switch).
+    let deviceHasFlash: Bool
+    let deviceFlashAvailable: Bool
+    /// Raw values of `AVCaptureDevice.ExposureMode` / `TorchMode` (kept as Int so this value is
+    /// trivially `Sendable` across the session-queue closure).
+    let deviceExposureModeRawValue: Int
+    let deviceTorchModeRawValue: Int
 }
 
 /// Owns `AVCapturePhotoOutput` and bridges per-capture delegate callbacks into Swift concurrency.
@@ -402,9 +410,28 @@ final class CapturePipeline {
             }
         }
 
-        // Depth delivery: NEVER on a RAW capture; processed captures use native AVDepthData when
-        // the lens + output pipeline are actually ready for it.
-        let wantsDepth = rawPixelFormat == 0
+        // Flash: resolve against the LIVE device flash capability + photoOutput.supportedFlashModes
+        // (queried after the active format / lens switch commit). RAW (Bayer / ProRAW), 48MP and
+        // processed captures all honor the requested hardware strobe when the device supports it;
+        // manual `.custom` exposure falls back cleanly to `.off` (logged with reason).
+        let exposureMode = AVCaptureDevice.ExposureMode(rawValue: context.deviceExposureModeRawValue)
+            ?? .continuousAutoExposure
+        let torchMode = AVCaptureDevice.TorchMode(rawValue: context.deviceTorchModeRawValue) ?? .off
+        let flashDecision = CaptureFlashResolver.resolve(
+            requested: request.flashMode,
+            supported: photoOutput.supportedFlashModes,
+            hasFlash: context.deviceHasFlash,
+            isAvailable: context.deviceFlashAvailable,
+            exposureMode: exposureMode,
+            torchMode: torchMode
+        )
+        let flashActive = flashDecision.applied != .off
+
+        // Depth delivery: NEVER on a RAW capture or when hardware flash is active (AVFoundation
+        // rejects/ignores depth delivery combined with strobe flash); processed non-flash captures
+        // use native AVDepthData when the lens + output pipeline are actually ready for it.
+        let wantsDepth = !flashActive
+            && rawPixelFormat == 0
             && caps.isDepthReady
             && request.lensSupportsDepthData
         if wantsDepth {
@@ -413,14 +440,9 @@ final class CapturePipeline {
             settings.isDepthDataFiltered = true
         }
 
-        // Flash: only when the requested mode is supported; RAW and depth captures force `.off`.
-        let requestedFlash = Self.avFlashMode(for: request.flashMode)
-        let desiredFlash: AVCaptureDevice.FlashMode = (rawPixelFormat == 0 && !wantsDepth)
-            ? requestedFlash
-            : .off
-        let resolvedFlash = photoOutput.supportedFlashModes.contains(desiredFlash) ? desiredFlash : .off
-        if photoOutput.supportedFlashModes.contains(resolvedFlash) {
-            settings.flashMode = resolvedFlash
+        let appliedFlash = CaptureFlashResolver.avFlashMode(for: flashDecision.applied)
+        if photoOutput.supportedFlashModes.contains(appliedFlash) {
+            settings.flashMode = appliedFlash
         }
 
         updateVideoRotationAngle(videoRotationAngle)
@@ -502,14 +524,6 @@ final class CapturePipeline {
         let requestedIndex = order.firstIndex(of: requested) ?? 1
         let maximumIndex = order.firstIndex(of: maximum) ?? (order.count - 1)
         return order[min(requestedIndex, maximumIndex)]
-    }
-
-    private static func avFlashMode(for mode: CameraFlashMode) -> AVCaptureDevice.FlashMode {
-        switch mode {
-        case .off: .off
-        case .auto: .auto
-        case .on: .on
-        }
     }
 
     /// Starts a capture and retains its one-shot delegate until `CameraActor` releases it.

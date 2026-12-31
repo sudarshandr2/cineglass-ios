@@ -2646,6 +2646,7 @@ final class AppState {
         let shutterGen = shutterGeneration
         let tapTime = ContinuousClock.now
         let proOpticsSnapshot = proOpticsSettings
+        let flashSnapshot = flashMode
         let mode = captureMode
         let activeCameraMode = cameraMode
         let resolution = effectiveCaptureResolution
@@ -2704,7 +2705,8 @@ final class AppState {
                 let payload = try await camera.capturePhoto(
                     state: controlState,
                     mode: mode,
-                    resolution: resolution
+                    resolution: resolution,
+                    flashMode: flashSnapshot
                 )
                 cameraError = nil
                 AppSessionLogger.shared.log(

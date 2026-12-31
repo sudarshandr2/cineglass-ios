@@ -165,14 +165,21 @@ struct ViewfinderTopBar: View {
 
     private var flashButton: some View {
         let mode = appState.flashMode
+        let manualExposureConflict = mode != .off && appState.controlState.isExposureManual
+        let value = manualExposureConflict
+            ? "\(mode.accessibilityLabel), unavailable in Manual exposure"
+            : mode.accessibilityLabel
+        let hint = manualExposureConflict
+            ? "Cycles flash off, auto, and on. Hardware flash is unavailable while Manual exposure is active."
+            : "Cycles flash off, auto, and on."
         return RamsIconButton(
             label: "Flash",
-            value: mode.accessibilityLabel,
-            hint: "Cycles flash off, auto, and on.",
+            value: value,
+            hint: hint,
             size: layout.flashButton.width,
-            isActive: false,
+            isActive: mode.isActive,
             isDimmed: mode == .off,
-            showsActiveBorder: false,
+            showsActiveBorder: true,
             action: { appState.cycleFlashMode() }
         ) {
             Image(systemName: flashSymbol(for: mode))

@@ -270,7 +270,11 @@ actor CameraActor {
                 isSessionRunning: session.isRunning,
                 isVideoConnectionActive: connection.isActive,
                 activeFormatMaxPhotoDimensions: supported,
-                videoZoomFactor: Double(target.videoZoomFactor)
+                videoZoomFactor: Double(target.videoZoomFactor),
+                deviceHasFlash: target.hasFlash,
+                deviceFlashAvailable: target.isFlashAvailable,
+                deviceExposureModeRawValue: target.exposureMode.rawValue,
+                deviceTorchModeRawValue: target.torchMode.rawValue
             )
             let request = CapturePipelineRequest(
                 mode: mode,
@@ -350,9 +354,12 @@ actor CameraActor {
         videoRotationAngle = pipeline.updateVideoRotationAngle(angle)
     }
 
-    /// Stores the hardware flash preference (`off` / `auto` / `on`) for the next capture.
-    func setFlashMode(_ mode: CameraFlashMode) {
+    /// Stores the hardware flash preference (`off` / `auto` / `on`) for the next capture and
+    /// re-warms the prepared photo settings with the new flash mode.
+    func setFlashMode(_ mode: CameraFlashMode) async {
+        guard flashMode != mode else { return }
         flashMode = mode
+        await warmPreparedPhotoSettings()
     }
 
     // MARK: - Live View Depth Experiment Lab Approach 3 (AVCaptureDepthDataOutput)
@@ -1139,13 +1146,16 @@ actor CameraActor {
     func capturePhoto(
         state: CameraControlState,
         mode: CaptureProcessingMode,
-        resolution: CaptureProcessingMode.Resolution? = nil
+        resolution: CaptureProcessingMode.Resolution? = nil,
+        flashMode: CameraFlashMode? = nil
     ) async throws -> CapturedFramePayload {
         guard let device, let descriptor = activePhysicalLens(), isConfigured, isRunning else {
             throw CameraError.cameraUnavailable
         }
         controlState = state
         captureMode = mode
+        let requestedFlash = flashMode ?? self.flashMode
+        self.flashMode = requestedFlash
         isCaptureInFlight = true
         defer { isCaptureInFlight = false }
         // Early shutter tap before the first Metal drawable presented: run the deferred photo
@@ -1231,7 +1241,7 @@ actor CameraActor {
         let request = CapturePipelineRequest(
             mode: mode,
             resolution: resolvedResolution,
-            flashMode: flashMode,
+            flashMode: requestedFlash,
             lensSupportsDepthData: activeDescriptor.capabilities.supportsDepthData
         )
         return try await captureValidated(
@@ -1287,6 +1297,34 @@ actor CameraActor {
                                   liveDevice.uniqueID == target.uniqueID else {
                                 throw CameraError.captureFailed("The active lens changed before capture; tap the shutter again.")
                             }
+                            // Hardware flash: an active torch suppresses the strobe. Force torch off
+                            // before resolving/validating flash for this capture.
+                            let requestedFlash = requestBox.value.flashMode
+                            if requestedFlash != .off,
+                               liveDevice.hasTorch,
+                               liveDevice.torchMode != .off,
+                               liveDevice.isTorchModeSupported(.off) {
+                                _ = try? ManualExposureController.withLockedConfiguration(on: liveDevice) {
+                                    liveDevice.torchMode = .off
+                                }
+                            }
+                            // Resolve flash against the live device/output. Disable responsive capture
+                            // when a strobe will fire so iOS cannot buffer/suppress the flash capture.
+                            let preliminaryFlash = CaptureFlashResolver.resolve(
+                                requested: requestedFlash,
+                                supported: pipeline.photoOutput.supportedFlashModes,
+                                hasFlash: liveDevice.hasFlash,
+                                isAvailable: liveDevice.isFlashAvailable,
+                                exposureMode: liveDevice.exposureMode,
+                                torchMode: liveDevice.torchMode
+                            )
+                            if preliminaryFlash.applied != .off,
+                               pipeline.photoOutput.isResponsiveCaptureEnabled {
+                                session.beginConfiguration()
+                                pipeline.setResponsiveCaptureEnabled(false)
+                                session.commitConfiguration()
+                                _ = pipeline.refreshCapabilities()
+                            }
                             let supported = Self.photoDimensions(from: liveDevice.activeFormat.supportedMaxPhotoDimensions)
                             let desired = Self.targetPhotoDimensions(
                                 for: requestBox.value.resolution,
@@ -1310,7 +1348,11 @@ actor CameraActor {
                                 isSessionRunning: session.isRunning,
                                 isVideoConnectionActive: connection.isActive,
                                 activeFormatMaxPhotoDimensions: supported,
-                                videoZoomFactor: Double(liveDevice.videoZoomFactor)
+                                videoZoomFactor: Double(liveDevice.videoZoomFactor),
+                                deviceHasFlash: liveDevice.hasFlash,
+                                deviceFlashAvailable: liveDevice.isFlashAvailable,
+                                deviceExposureModeRawValue: liveDevice.exposureMode.rawValue,
+                                deviceTorchModeRawValue: liveDevice.torchMode.rawValue
                             )
                             let settings = try pipeline.makeSettings(
                                 for: requestBox.value,
@@ -1340,6 +1382,23 @@ actor CameraActor {
                                     )
                                 }
                             }
+                            let flashDecision = CaptureFlashResolver.resolve(
+                                requested: requestBox.value.flashMode,
+                                supported: pipeline.photoOutput.supportedFlashModes,
+                                hasFlash: liveDevice.hasFlash,
+                                isAvailable: liveDevice.isFlashAvailable,
+                                exposureMode: liveDevice.exposureMode,
+                                torchMode: liveDevice.torchMode
+                            )
+                            let supportedFlashList = flashDecision.supported
+                                .map(\.rawValue)
+                                .joined(separator: ",")
+                            let flashReason = flashDecision.fallbackReason.map { " reason=\($0)" } ?? ""
+                            AppSessionLogger.shared.log(
+                                .capture,
+                                "capture:flash requested=\(flashDecision.requested.rawValue) applied=\(flashDecision.applied.rawValue) supported=[\(supportedFlashList)] hasFlash=\(flashDecision.hasFlash) available=\(flashDecision.isAvailable) exposureMode=\(Self.exposureModeLabel(liveDevice.exposureMode)) torch=\(Self.torchModeLabel(liveDevice.torchMode)) mode=\(requestBox.value.mode.rawValue) mp=\(requestBox.value.resolution?.label ?? "default")\(flashReason)",
+                                flushImmediately: true
+                            )
                             captureIDBox.set(settings.uniqueID)
                             pipeline.startCapture(
                                 settings: settings,
@@ -1885,7 +1944,9 @@ actor CameraActor {
                 && nextFormatSupportsDepth
                 && (!depthAttached || willDetachDepth)
             let isHighResolution = target == .mp24 || target == .mp48
-            let wantsResponsive = !isHighResolution
+            // Strobe flash captures keep responsive capture off so iOS never buffers/suppresses the
+            // flash frame; non-flash 12MP keeps the fast responsive path.
+            let wantsResponsive = !isHighResolution && flash == .off
             let responsiveNeedsChange = pipeline.photoOutput.isResponsiveCaptureSupported
                 && pipeline.photoOutput.isResponsiveCaptureEnabled != wantsResponsive
             let resultingSupported = Self.photoDimensions(
@@ -1956,7 +2017,11 @@ actor CameraActor {
                     isSessionRunning: session.isRunning,
                     isVideoConnectionActive: connection.isActive,
                     activeFormatMaxPhotoDimensions: finalSupported,
-                    videoZoomFactor: Double(liveDevice.videoZoomFactor)
+                    videoZoomFactor: Double(liveDevice.videoZoomFactor),
+                    deviceHasFlash: liveDevice.hasFlash,
+                    deviceFlashAvailable: liveDevice.isFlashAvailable,
+                    deviceExposureModeRawValue: liveDevice.exposureMode.rawValue,
+                    deviceTorchModeRawValue: liveDevice.torchMode.rawValue
                 )
                 let request = CapturePipelineRequest(
                     mode: mode,
@@ -2326,6 +2391,25 @@ actor CameraActor {
                 on: device,
                 biasEV: controlState.exposureBiasEV
             )
+        }
+    }
+
+    private nonisolated static func exposureModeLabel(_ mode: AVCaptureDevice.ExposureMode) -> String {
+        switch mode {
+        case .locked: "locked"
+        case .autoExpose: "autoExpose"
+        case .continuousAutoExposure: "continuousAutoExposure"
+        case .custom: "custom"
+        @unknown default: "unknown"
+        }
+    }
+
+    private nonisolated static func torchModeLabel(_ mode: AVCaptureDevice.TorchMode) -> String {
+        switch mode {
+        case .off: "off"
+        case .on: "on"
+        case .auto: "auto"
+        @unknown default: "unknown"
         }
     }
 
