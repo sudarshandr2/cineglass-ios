@@ -1,0 +1,63 @@
+{
+  "id": "cooke_ana_50_t23",
+  "displayName": "Cooke Anamorphic/i 50mm T2.3",
+  "engravingLabel": "Cooke Anamorphic/i 50mm T2.3",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 50,
+  "physicalMinAperture": 2.3,
+  "equivalentFocalLength35mm": 50,
+  "equivalentMinAperture": 2.3,
+  "maxAperture": 22,
+  "defaultAperture": 2.3,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 9,
+  "anamorphicSqueeze": 1.8,
+  "catsEyeStrength": 0.12,
+  "tangentialSwirl": 0.0,
+  "anamorphicStreakStrength": 0.35,
+  "anamorphicStreakTint": [1.0, 0.78, 0.48],
+  "opticalPSF": {
+    "locaShiftDiopters": 0.22,
+    "lateralCACornerPx": 1.6,
+    "frontBaffleClip": 0.35,
+    "rearBaffleClip": 0.25,
+    "sphericalAberration": 0.18,
+    "comaStrength": 0.20,
+    "astigmatismRatio": 1.12
+  },
+  "psfShape": {
+    "front": {
+      "shiftGain": 0.45, "clipAngleDeg": 0.0, "fieldPower": 1.4, "irisElongation": 0.04,
+      "baffleScale": 1.08, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 9,
+      "sphericalGain": 0.12, "comaGain": 0.08, "comaStartField": 0.32, "comaEndField": 1.0,
+      "glowStrength": 0.24, "glowStartField": 0.40, "glowPeakField": 0.88, "glowEndField": 1.05,
+      "rimBias": 0.02, "edgeSoftness": 0.072,
+      "locaGain": 1.0, "locaScaleRGB": [0.50, 0.0, 0.85]
+    },
+    "rear": {
+      "shiftGain": 0.35, "clipAngleDeg": 180.0, "fieldPower": 1.5, "irisElongation": 0.03,
+      "baffleScale": 1.08, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 9,
+      "sphericalGain": 0.08, "comaGain": 0.10, "comaStartField": 0.30, "comaEndField": 1.0,
+      "glowStrength": 0.26, "glowStartField": 0.36, "glowPeakField": 0.86, "glowEndField": 1.06,
+      "rimBias": 0.03, "edgeSoftness": 0.072,
+      "locaGain": 0.95, "locaScaleRGB": [-0.08, 0.50, 0.32]
+    }
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.56,
+    "mechanicalVignetteK1": 0.24,
+    "mechanicalVignetteK2": 0.16,
+    "glassTintRGB": [1.03, 1.0, 0.94],
+    "veilingGlareStrength": 0.12,
+    "veilingGlareStreak": 0.04,
+    "distortionK1": -0.020,
+    "distortionK2": 0.008
+  },
+  "characterOverrides": {
+    "character": 58,
+    "anamorphicOval": 1.8,
+    "fringing": 24,
+    "vignette": 40,
+    "flare": 34
+  }
+}

@@ -307,7 +307,7 @@ struct HardwareFocalMatcherTests {
     func realLensTargetsOnFixture() throws {
         let lenses = Self.iphone17ProMax
         let catalog = LensProfileLoader.loadAllCatalog(from: .main)
-        #expect(catalog.count == 26)
+        #expect(catalog.count == 30)
         let byID = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
         // Legacy lenses.
         let q28 = try #require(byID["leica_q_28_f17"])

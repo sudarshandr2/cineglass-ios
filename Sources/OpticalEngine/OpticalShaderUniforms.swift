@@ -26,7 +26,7 @@ struct PSFBakerUniforms: Sendable, Equatable {
     var cell: SIMD4<Float>
     /// x=locaShiftDiopters, y=lateralCACornerPx, z=sphericalAberration, w=comaStrength
     var lens: SIMD4<Float>
-    /// x=astigmatismRatio, y=reserved, z=reserved, w=reserved
+    /// x=astigmatismRatio, y=anamorphicSqueeze (1 = spherical), z=catsEyeStrength, w=tangentialSwirl
     var lens2: SIMD4<Float>
     /// x=shiftGain, y=clipAngleDeg, z=fieldPower, w=irisElongation
     var shapeA: SIMD4<Float>
@@ -87,7 +87,12 @@ struct PSFBakerUniforms: Sendable, Equatable {
                 Float(lens.opticalPSF.sphericalAberration),
                 Float(lens.opticalPSF.comaStrength)
             ),
-            lens2: SIMD4<Float>(Float(lens.opticalPSF.astigmatismRatio), 0, 0, 0),
+            lens2: SIMD4<Float>(
+                Float(lens.opticalPSF.astigmatismRatio),
+                lens.resolvedAnamorphicSqueeze,
+                lens.resolvedCatsEyeStrength,
+                lens.resolvedTangentialSwirl
+            ),
             shapeA: SIMD4<Float>(
                 Float(s.shiftGain),
                 Float(s.clipAngleDeg),
@@ -503,7 +508,7 @@ struct GatherUniforms: Sendable, Equatable {
     var jitter: SIMD4<Float>
     /// x=tileSize, y=layerMode(0 bg, 1 fg), z=atlasSign, w=layerCocMagnitude
     var selector: SIMD4<Float>
-    /// x=outsideValue, y=bgThreshold, z=reserved, w=reserved
+    /// x=outsideValue, y=bgThreshold, z=anamorphicSqueeze (1 = spherical), w=reserved
     var outside: SIMD4<Float>
 
     init(
@@ -842,6 +847,48 @@ struct LensFinishingUniforms: Sendable, Equatable {
                 Float(max(smallHeight, 0)),
                 Float(max(width, 0)),
                 Float(max(height, 0))
+            )
+        )
+    }
+}
+
+/// Mirrors `struct AnamorphicStreakUniforms` (48 bytes) in `OpticalCommon.h`.
+struct AnamorphicStreakUniforms: Sendable, Equatable {
+    /// x=fullWidth, y=fullHeight, z=compactWidth, w=compactHeight
+    var image: SIMD4<UInt32>
+    /// x=threshold (1.5 linear luma), y=strength, z=decayLambdaCompactPx, w=reserved
+    var params: SIMD4<Float>
+    /// rgb=anamorphicStreakTint, w=reserved
+    var tint: SIMD4<Float>
+
+    static let byteSize = 48
+
+    static func make(
+        fullWidth: Int,
+        fullHeight: Int,
+        compactWidth: Int,
+        compactHeight: Int,
+        threshold: Float = 1.5,
+        strength: Float,
+        decayLambda: Float,
+        tint: SIMD3<Float>
+    ) -> AnamorphicStreakUniforms {
+        let safeStrength = strength.isFinite ? min(max(strength, 0), 1) : 0
+        let safeLambda = decayLambda.isFinite ? max(decayLambda, 1) : 1
+        let safeThreshold = threshold.isFinite ? max(threshold, 0) : 1.5
+        return AnamorphicStreakUniforms(
+            image: SIMD4<UInt32>(
+                UInt32(clamping: max(fullWidth, 1)),
+                UInt32(clamping: max(fullHeight, 1)),
+                UInt32(clamping: max(compactWidth, 1)),
+                UInt32(clamping: max(compactHeight, 1))
+            ),
+            params: SIMD4<Float>(safeThreshold, safeStrength, safeLambda, 0),
+            tint: SIMD4<Float>(
+                tint.x.isFinite ? max(tint.x, 0) : 0.35,
+                tint.y.isFinite ? max(tint.y, 0) : 0.72,
+                tint.z.isFinite ? max(tint.z, 0) : 1.0,
+                0
             )
         )
     }

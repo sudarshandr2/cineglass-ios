@@ -17,7 +17,7 @@ import UniformTypeIdentifiers
 @Observable
 final class AppState {
     let lenses: [LensProfile]
-    /// Complete 26-lens catalog (6 legacy + 20 Surface & Stop patent lenses) for the focal wheel
+    /// Complete 30-lens catalog (6 legacy + 20 Surface & Stop patent + 4 Stage 11B cinema lenses) for the focal wheel
     /// and Lens & Aperture sheet.
     let lensCatalog: [LensProfile]
     /// Four real Stage 3 Film V2 profiles (`Resources/FilmStocks/*.json`) in deterministic roster order.
@@ -1570,7 +1570,7 @@ final class AppState {
         selectedFilmStockProfile?.displayName ?? CameraNoneSelection.displayName
     }
 
-    /// Lenses ordered by ascending 35mm-equivalent focal length (widest lens first, all 26).
+    /// Lenses ordered by ascending 35mm-equivalent focal length (widest lens first, all 30).
     var focalOrderedLenses: [LensProfile] {
         lensCatalog.sorted { lhs, rhs in
             if lhs.equivalentFocalLength35mm != rhs.equivalentFocalLength35mm {

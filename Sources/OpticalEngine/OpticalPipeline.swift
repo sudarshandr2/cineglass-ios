@@ -116,6 +116,8 @@ enum OpticalKernelName {
     static let glareBlurH = "glareBlurH"
     static let glareBlurV = "glareBlurV"
     static let glareComposite = "glareCompositeKernel"
+    static let anamorphicStreakExtract = "anamorphicStreakExtractKernel"
+    static let anamorphicStreakComposite = "anamorphicStreakCompositeKernel"
     static let distortionWarp = "distortionWarpKernel"
     static let opticalSrgbExport = "opticalSrgbExportKernel"
 
@@ -136,7 +138,8 @@ enum OpticalKernelName {
         mapDefringeMorph, mapDefringeMeanPartials, mapDefringeMeanFinalize,
         mapDefringeGaussianH, mapDefringeGaussianV, mapDefringeSolve, mapDefringePremul,
         opticalCopy, opticalResample, opticalCropResample, opticalClear, lensVignetteTint, glareDownsample,
-        glareBlurH, glareBlurV, glareComposite, distortionWarp, opticalSrgbExport
+        glareBlurH, glareBlurV, glareComposite, anamorphicStreakExtract, anamorphicStreakComposite,
+        distortionWarp, opticalSrgbExport
     ]
 }
 
@@ -1803,7 +1806,8 @@ actor OpticalPipeline {
             persistentOutput: bgCount == 0,
             // The dilated tile bounds belong to the full-resolution working frame; the reduced
             // bokeh field relies on the per-pixel CoC early-out instead.
-            useTileBounds: !usesBokehField
+            useTileBounds: !usesBokehField,
+            lens: request.lens
         )
 
         emit(progress, 16, "Richardson-Lucy Specular Refinement & Bokeh Splat")
@@ -1839,7 +1843,8 @@ actor OpticalPipeline {
                 // consumed by every foreground layer + Stages 21-23. It must NEVER be made
                 // aliasable at the end of Stage group A (previously it was, so the heap
                 // reused its storage for Stage 17/19 intermediates and corrupted the frame).
-                persistentOutput: true
+                persistentOutput: true,
+                lens: request.lens
             )
         } else {
             bgWithSpec = bgGather
@@ -1981,7 +1986,8 @@ actor OpticalPipeline {
                 arena: arena,
                 transient: &transient,
                 shared: false,
-                buffers: buffers
+                buffers: buffers,
+                lens: request.lens
             )
             emit(progress, 20, "Splatting Foreground Bokeh L\(layer)")
             let layerWithSpec: MTLTexture
@@ -2011,7 +2017,8 @@ actor OpticalPipeline {
                     arena: arena,
                     transient: &transient,
                     shared: false,
-                    buffers: buffers
+                    buffers: buffers,
+                    lens: request.lens
                 )
             } else {
                 layerWithSpec = layerGather
@@ -4222,15 +4229,17 @@ private extension OpticalPipeline {
         shared: Bool,
         buffers: OpticalBufferCache,
         persistentOutput: Bool,
-        useTileBounds: Bool = true
+        useTileBounds: Bool = true,
+        lens: LensProfile? = nil
     ) async throws -> MTLTexture {
-        let uniforms = GatherUniforms.make(
+        let squeeze = max(lens?.resolvedAnamorphicSqueeze ?? 1.0, 1.0)
+        var uniforms = GatherUniforms.make(
             width: width,
             height: height,
             tileSize: tileSize,
             samples: samples,
             qualityTier: qualityIndex,
-            radialRotationEnable: true,
+            radialRotationEnable: squeeze <= 1.0001,
             mipLevelCount: sourceMips.count,
             jitterEnable: true,
             maxCoCPx: maxCoCPx,
@@ -4241,6 +4250,7 @@ private extension OpticalPipeline {
             outsideValue: 0,
             bgThreshold: 0.5
         )
+        uniforms.outside.z = squeeze
         let weightTable = try await makeWeightTable(atlas: atlas, uniforms: uniforms, buffers: buffers)
         let output = try makeWorkingTexture(
             width: width,
@@ -4280,15 +4290,17 @@ private extension OpticalPipeline {
         arena: OpticalTextureArena?,
         transient: inout [MTLTexture],
         shared: Bool,
-        buffers: OpticalBufferCache
+        buffers: OpticalBufferCache,
+        lens: LensProfile? = nil
     ) async throws -> MTLTexture {
-        let uniforms = GatherUniforms.make(
+        let squeeze = max(lens?.resolvedAnamorphicSqueeze ?? 1.0, 1.0)
+        var uniforms = GatherUniforms.make(
             width: width,
             height: height,
             tileSize: tileSize,
             samples: samples,
             qualityTier: qualityIndex,
-            radialRotationEnable: true,
+            radialRotationEnable: squeeze <= 1.0001,
             mipLevelCount: sourceMips.count,
             jitterEnable: true,
             maxCoCPx: maxCoCPx,
@@ -4300,6 +4312,7 @@ private extension OpticalPipeline {
             outsideValue: 0,
             bgThreshold: 0.5
         )
+        uniforms.outside.z = squeeze
         let weightTable = try await makeWeightTable(atlas: atlas, uniforms: uniforms, buffers: buffers)
         let output = try makeWorkingTexture(
             width: width,
@@ -4479,7 +4492,8 @@ private extension OpticalPipeline {
         transient: inout [MTLTexture],
         shared: Bool,
         buffers: OpticalBufferCache,
-        persistentOutput: Bool = false
+        persistentOutput: Bool = false,
+        lens: LensProfile? = nil
     ) async throws -> MTLTexture {
         if count <= 0 {
             return canvas
@@ -4543,6 +4557,10 @@ private extension OpticalPipeline {
             atlasRows: 8,
             tileEntryCapacity: capacity
         )
+        var splatUniforms = uniforms
+        if let lens, lens.resolvedAnamorphicSqueeze > 1.0001 {
+            splatUniforms.atlas.w = 1
+        }
         let tileHead = try buffers.filled(length: tileCount * MemoryLayout<UInt32>.stride, byte: 0xFF)
         let entryCounter = try buffers.zeroed(length: MemoryLayout<UInt32>.stride)
         let entries = try buffers.make(length: capacity * MemoryLayout<SplatTileEntry>.stride)
@@ -4573,7 +4591,7 @@ private extension OpticalPipeline {
                 encoder.setTexture(atlas, index: 0)
                 encoder.setBuffer(effectivePoints, offset: pointStart * pointStride, index: 0)
                 encoder.setBuffer(norm, offset: pointStart * normStride, index: 1)
-                bindUniform(uniforms, to: encoder, index: 2)
+                bindUniform(splatUniforms, to: encoder, index: 2)
             }
             try await commitAndWait(commandBuffer, label: "bokehSplatNorm \(pointStart)..<\(pointStart + batchCount)")
             pointStart += batchCount
@@ -4584,7 +4602,7 @@ private extension OpticalPipeline {
             encoder.setBuffer(tileHead, offset: 0, index: 1)
             encoder.setBuffer(entries, offset: 0, index: 2)
             encoder.setBuffer(entryCounter, offset: 0, index: 3)
-            bindUniform(uniforms, to: encoder, index: 4)
+            bindUniform(splatUniforms, to: encoder, index: 4)
         }
         try await commitAndWait(linkBuffer, label: "bokehSplatLink")
 
@@ -4594,7 +4612,7 @@ private extension OpticalPipeline {
         var rowStart = 0
         while rowStart < height {
             let rowCount = min(rowsPerBand, height - rowStart)
-            var bandUniforms = uniforms
+            var bandUniforms = splatUniforms
             bandUniforms.extra.y = Float(rowStart)
             bandUniforms.extra.z = Float(rowCount)
             let commandBuffer = try makeCommandBuffer()
@@ -4803,12 +4821,19 @@ private extension OpticalPipeline {
         let glareStrength = Float(lens.finishing.veilingGlareStrength)
         let doesGlare = applyGlare && glareStrength > 0
         let doesDistortion = applyDistortion
+        let streakStrength = lens.resolvedAnamorphicStreakStrength
+        let doesStreak = applyGlare && streakStrength > 0.001
         let lastStage = doesDistortion ? 23 : (doesGlare ? 22 : 21)
+        func releaseConsumed(_ texture: MTLTexture) {
+            guard let arena, !shared else { return }
+            arena.makeAliasable([texture])
+            transient.removeAll { $0 === texture }
+        }
 
         // --- Stage 21: cos^4 + aperture-coupled mechanical vignetting + tint ----
         emit(progress, 21, "Applying Mechanical Vignetting & Glass Tint")
         let stage21Output: MTLTexture
-        if lastStage == 21, let finalDestination {
+        if lastStage == 21, !doesStreak, let finalDestination {
             stage21Output = finalDestination
         } else {
             stage21Output = try makeWorkingTexture(
@@ -4818,7 +4843,7 @@ private extension OpticalPipeline {
                 arena: arena,
                 transient: &transient,
                 shared: shared,
-                persistent: lastStage == 21
+                persistent: lastStage == 21 && !doesStreak
             )
         }
         let vignetteUniforms = LensFinishingUniforms.make(
@@ -4862,7 +4887,7 @@ private extension OpticalPipeline {
                 downsampleFactor: Float(ds)
             )
             let stage22Output: MTLTexture
-            if lastStage == 22, let finalDestination {
+            if lastStage == 22, !doesStreak, let finalDestination {
                 stage22Output = finalDestination
             } else {
                 stage22Output = try makeWorkingTexture(
@@ -4872,7 +4897,7 @@ private extension OpticalPipeline {
                     arena: arena,
                     transient: &transient,
                     shared: shared,
-                    persistent: lastStage == 22 && finalDestination == nil && !shared
+                    persistent: lastStage == 22 && !doesStreak && finalDestination == nil && !shared
                 )
             }
             let commandBuffer = try makeCommandBuffer()
@@ -4936,7 +4961,11 @@ private extension OpticalPipeline {
                 encoder.setTexture(stage22Output, index: 4)
             }
             try await commitAndWait(commandBuffer)
+            let consumed = finished
             finished = stage22Output
+            if consumed !== finalDestination {
+                releaseConsumed(consumed)
+            }
         }
 
         // --- Stage 23: Brown-Conrady LUT warp (Catmull-Rom bicubic) ---------------
@@ -4946,7 +4975,7 @@ private extension OpticalPipeline {
             let k2 = Float(lens.finishing.distortionK2)
             let lut = try await lutGenerator.lut(width: width, height: height, k1: k1, k2: k2)
             let stage23Output: MTLTexture
-            if let finalDestination {
+            if let finalDestination, !doesStreak {
                 stage23Output = finalDestination
             } else {
                 stage23Output = try makeWorkingTexture(
@@ -4974,7 +5003,90 @@ private extension OpticalPipeline {
                 encoder.setTexture(stage23Output, index: 2)
             }
             try await commitAndWait(warpBuffer)
+            let consumed = finished
             finished = stage23Output
+            if consumed !== finalDestination {
+                releaseConsumed(consumed)
+            }
+        }
+
+        // --- Stage 11B: HDR-gated anamorphic horizontal streak (compact grid only) ---
+        if doesStreak {
+            let longEdge = max(width, height)
+            let compactScale = longEdge > 512 ? 512.0 / Double(longEdge) : 1.0
+            let compactW = max(Int((Double(width) * compactScale).rounded()), 1)
+            let compactH = max(Int((Double(height) * compactScale).rounded()), 1)
+            let lambda = max(Double(compactW) * 0.05, 6.0)
+            let radius = min(max(compactW - 1, 1), max(Int((4.0 * lambda).rounded(.up)), 8))
+            let weights = (0...(2 * radius)).map { Float(exp(-abs(Double($0 - radius)) / lambda)) }
+            let weightBuffer = try buffers.floatBuffer(weights)
+            let blurUniform = BlurUniforms.make(width: compactW, height: compactH, radius: radius)
+            let streakUniform = AnamorphicStreakUniforms.make(
+                fullWidth: width,
+                fullHeight: height,
+                compactWidth: compactW,
+                compactHeight: compactH,
+                threshold: 1.5,
+                strength: streakStrength,
+                decayLambda: Float(lambda),
+                tint: lens.resolvedAnamorphicStreakTint
+            )
+            let extracted = try makeWorkingTexture(
+                width: compactW,
+                height: compactH,
+                pixelFormat: .rgba16Float,
+                arena: arena,
+                transient: &transient,
+                shared: shared
+            )
+            let blurred = try makeWorkingTexture(
+                width: compactW,
+                height: compactH,
+                pixelFormat: .rgba16Float,
+                arena: arena,
+                transient: &transient,
+                shared: shared
+            )
+            let streakOutput: MTLTexture
+            if let finalDestination {
+                streakOutput = finalDestination
+            } else {
+                streakOutput = try makeWorkingTexture(
+                    width: width,
+                    height: height,
+                    pixelFormat: .rgba16Float,
+                    arena: arena,
+                    transient: &transient,
+                    shared: shared,
+                    persistent: true
+                )
+            }
+            let streakBuffer = try makeCommandBuffer()
+            try encode2D(streakBuffer, kernel: OpticalKernelName.anamorphicStreakExtract, width: compactW, height: compactH) { encoder in
+                encoder.setTexture(finished, index: 0)
+                bindUniform(streakUniform, to: encoder, index: 0)
+                encoder.setTexture(extracted, index: 1)
+            }
+            try encode2D(streakBuffer, kernel: OpticalKernelName.glareBlurH, width: compactW, height: compactH) { encoder in
+                encoder.setTexture(extracted, index: 0)
+                encoder.setBuffer(weightBuffer, offset: 0, index: 0)
+                bindUniform(blurUniform, to: encoder, index: 1)
+                encoder.setTexture(blurred, index: 2)
+            }
+            try encode2D(streakBuffer, kernel: OpticalKernelName.anamorphicStreakComposite, width: width, height: height) { encoder in
+                encoder.setTexture(finished, index: 0)
+                encoder.setTexture(blurred, index: 1)
+                bindUniform(streakUniform, to: encoder, index: 0)
+                encoder.setTexture(streakOutput, index: 2)
+            }
+            try await commitAndWait(streakBuffer, label: "anamorphicStreak")
+            let consumed = finished
+            finished = streakOutput
+            if consumed !== finalDestination {
+                releaseConsumed(consumed)
+            }
+            releaseConsumed(extracted)
+            releaseConsumed(blurred)
         }
         return finished
     }
@@ -5425,6 +5537,10 @@ extension OpticalPipeline {
             bgThreshold: 0.5
         )
         gatherUniforms.selector.x = 0
+        gatherUniforms.outside.z = lens.resolvedAnamorphicSqueeze
+        if lens.resolvedAnamorphicSqueeze > 1.0001 {
+            gatherUniforms.options.y = 0
+        }
         let weightTable = try await makeWeightTable(atlas: atlasPair.rearAtlas, uniforms: gatherUniforms, buffers: buffers)
         let gatherOutput = try makeWorkingTexture(
             width: width,
@@ -5463,7 +5579,8 @@ extension OpticalPipeline {
                 arena: nil,
                 transient: &transient,
                 shared: true,
-                buffers: buffers
+                buffers: buffers,
+                lens: lens
             )
         } else {
             splatted = gatherOutput
@@ -5682,7 +5799,8 @@ extension OpticalPipeline {
             arena: nil,
             transient: &transient,
             shared: true,
-            buffers: buffers
+            buffers: buffers,
+            lens: lens
         )
         let composite = try makeWorkingTexture(
             width: width,

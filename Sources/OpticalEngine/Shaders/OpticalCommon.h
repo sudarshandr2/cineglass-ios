@@ -17,7 +17,7 @@ struct PSFBakerUniforms {
     uint4 dimensions;    // x=cellSize, y=cols, z=rows, w=pupilSamplesN
     float4 cell;         // x=apertureFactor, y=signNum(-1 front,+1 rear), z=clipStrength, w=fieldOverride(-1=atlas)
     float4 lens;         // x=locaShiftDiopters, y=lateralCACornerPx, z=sphericalAberration, w=comaStrength
-    float4 lens2;        // x=astigmatismRatio, y=reserved, z=reserved, w=reserved
+    float4 lens2;        // x=astigmatismRatio, y=anamorphicSqueeze, z=catsEyeStrength, w=tangentialSwirl
     float4 shapeA;       // x=shiftGain, y=clipAngleDeg, z=fieldPower, w=irisElongation
     float4 shapeB;       // x=baffleScale, y=baffleAspect, z=baffleRoundness, w=baffleFacets
     float4 shapeC;       // x=crescentCarve, y=crescentOffset, z=crescentOffsetV, w=crescentRadius
@@ -127,7 +127,7 @@ struct GatherUniforms {
     float4 coc;      // x=maxCoCPx(diameter), y=minCoCPx, z=radiusCapFactor, w=occlusionRejectStrength
     float4 jitter;   // x=jitterAmplitude, y=seed, z=occlusionCocRatio, w=reserved
     float4 selector; // x=tileSize, y=layerMode(0 bg,1 fg), z=atlasSign, w=layerCocMagnitude
-    float4 outside;  // x=outsideValue, y=bgThreshold, z=reserved, w=reserved
+    float4 outside;  // x=outsideValue, y=bgThreshold, z=anamorphicSqueeze (1=spherical), w=reserved
 };
 
 // Stages 16 & 20 — Richardson-Lucy deconvolution + bokeh splat (96 bytes).
@@ -136,7 +136,7 @@ struct RLDeconvUniforms {
     uint4 patchParams; // x=patchRadius, y=kernelSize, z=tileSize, w=flags(bit0 skipRL, bit1 additive canvas)
     float4 kernelParams; // x=nativeSigmaPx, y=eps, z=energyScale, w=maxRadiusPx
     float4 frame;  // x=frameWidth, y=frameHeight, z=reserved, w=reserved
-    uint4 atlas;   // x=atlasCell, y=atlasCols, z=atlasRows, w=reserved
+    uint4 atlas;   // x=atlasCell, y=atlasCols, z=atlasRows, w=flags (bit0 sensor-aligned anamorphic basis)
     float4 extra;  // x=tileEntryCapacity, y=reserved, z=reserved, w=reserved
 };
 
@@ -163,6 +163,13 @@ struct LensFinishingUniforms {
     float4 glare;      // x=angularGlareSigma(small px), y=streak, z=glareGain, w=downsampleFactor
     float4 distortion; // x=k1, y=k2, z=cropScale, w=reserved
     float4 extra;      // x=smallWidth, y=smallHeight, z=dstWidth, w=dstHeight
+};
+
+// Stage 11B — compact anamorphic HDR streak pass uniforms (48 bytes).
+struct AnamorphicStreakUniforms {
+    uint4 image;   // x=fullWidth, y=fullHeight, z=compactWidth, w=compactHeight
+    float4 params; // x=threshold(1.5), y=strength, z=decayLambdaCompactPx, w=reserved
+    float4 tint;   // rgb=anamorphicStreakTint, w=reserved
 };
 
 // Pre-Stage 6 — RGB-guided depth upsampler uniforms (64 bytes).

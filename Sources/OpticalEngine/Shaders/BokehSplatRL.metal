@@ -310,7 +310,16 @@ struct BokehBasis {
     float ty;
 };
 
-static inline BokehBasis bokehRadialBasis(float x0, float y0, int w, int h) {
+static inline BokehBasis bokehRadialBasis(float x0, float y0, int w, int h, bool sensorAligned) {
+    if (sensorAligned) {
+        // Anamorphic lenses keep vertical bokeh ovals sensor-aligned across the whole frame.
+        BokehBasis aligned;
+        aligned.ex = 1.0f;
+        aligned.ey = 0.0f;
+        aligned.tx = 0.0f;
+        aligned.ty = 1.0f;
+        return aligned;
+    }
     float rx = x0 - 0.5f * float(w - 1);
     float ry = y0 - 0.5f * float(h - 1);
     float rho = sqrt(rx * rx + ry * ry);
@@ -368,7 +377,7 @@ kernel void bokehSplatNormKernel(
     float sumB = 0.0f;
     if (rad >= 1.2f) {
         BokehBox box = bokehBBox(x0, y0, rad, w, h);
-        BokehBasis basis = bokehRadialBasis(x0, y0, w, h);
+        BokehBasis basis = bokehRadialBasis(x0, y0, w, h, (u.atlas.w & 1u) != 0u);
         float field = bokehFieldForPoint(x0, y0, u);
         for (int py = box.ya + int(tid.y); py < box.yb; py += 16) {
             for (int px = box.xa + int(tid.x); px < box.xb; px += 16) {
@@ -545,7 +554,7 @@ kernel void bokehSplatAccumulateKernel(
         if (int(px) < box.xa || int(px) >= box.xb || int(gy) < box.ya || int(gy) >= box.yb) {
             continue;
         }
-        BokehBasis basis = bokehRadialBasis(x0, y0, w, h);
+        BokehBasis basis = bokehRadialBasis(x0, y0, w, h, (u.atlas.w & 1u) != 0u);
         // Stage 9A.2: isotropic pixel-space splat radius. Both `u` and `v` divide
         // pixel offsets (dx, dy) by the same pixel radius, so the bokeh ball stays
         // circular on any texture aspect ratio.

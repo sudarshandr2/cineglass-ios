@@ -107,6 +107,11 @@ struct PSFCellContext {
     float3 shiftV;
     float lateralR;
     float lateralB;
+    float squeeze;
+    float invSqueeze;
+    float catsEye;
+    float swirl;
+    float stopDown;
 };
 
 inline PSFCellContext psfMakeCellContext(constant PSFBakerUniforms& u, uint cellIndex) {
@@ -138,7 +143,22 @@ inline PSFCellContext psfMakeCellContext(constant PSFBakerUniforms& u, uint cell
     ctx.dv = mag * sin(angle);
     ctx.du = mag * cos(angle);
 
+    float squeezeRaw = u.lens2.y;
+    ctx.squeeze = (squeezeRaw > 1.0001f) ? min(squeezeRaw, 2.0f) : 1.0f;
+    ctx.invSqueeze = 1.0f / ctx.squeeze;
+    ctx.catsEye = clamp(u.lens2.z, 0.0f, 1.0f);
+    ctx.swirl = clamp(u.lens2.w, 0.0f, 1.0f);
+    // Physical stop-down coupling: apertureFactor = openStop / currentStop (1 at open, 0.25 at
+    // f/8 on an f/2 lens); squared so cat's-eye and swirl clean up smoothly by f/5.6-f/8.
+    ctx.stopDown = clamp(a * a, 0.0f, 1.0f);
+
     float aspect = 1.0f + irisElongation * h + signNum * 0.55f * (astigmatism - 1.0f) * h;
+    if (ctx.swirl > 0.0f) {
+        // Concentric tangential swirl: quadratic field ramp starting outside the central sweet spot.
+        float sweetSpot = psfSmoothstep(0.16f, 0.55f, hSafe);
+        float swirlRamp = ctx.swirl * sweetSpot * hSafe * hSafe * ctx.stopDown;
+        aspect += swirlRamp * 1.15f;
+    }
     aspect = clamp(aspect, 0.5f, 2.0f);
     ctx.rx = a * sqrt(aspect);
     ctx.ry = a / sqrt(aspect);
@@ -255,6 +275,23 @@ inline PSFSampleResult psfEvaluateSample(
         wBaffle *= 1.0f - ctx.carve * ctx.carveGate * inside;
     }
 
+    // Stage 11B physical two-circle cat's-eye mechanical vignetting: intersect the iris disc
+    // with an off-axis shifted barrel pupil. Offset scales with normalized field radius h and
+    // fades smoothly with stopDownFactor (a^2); center (h=0) stays an unclipped disc.
+    if (ctx.catsEye > 0.0f && ctx.stopDown > 0.0f) {
+        float fieldGate = psfSmoothstep(0.12f, 0.90f, ctx.h) * ctx.h;
+        float offset = ctx.catsEye * ctx.stopDown * fieldGate * 0.85f * ctx.a;
+        if (offset > 1e-5f) {
+            float catU = pu - offset;
+            float dCat = sqrt(pv * pv + catU * catU);
+            float catRadius = ctx.a * 1.04f;
+            wBaffle *= psfSoftIndicator(catRadius - dCat, ctx.softness);
+            if (wBaffle <= 0.0f) {
+                return out;
+            }
+        }
+    }
+
     // Pupil apodization (rim bias + linear brightness gradients).
     float rhoN = sqrt(pv * pv + pu * pu) * ctx.invA;
     float apod = 1.0f
@@ -293,8 +330,15 @@ inline PSFSampleResult psfEvaluateSample(
     cvB = cvB * mSph + comaV;
     cuB = cuB * mSph + comaU + ctx.lateralB;
 
-    out.coordsV = float3(cvR, cvG, cvB);
-    out.coordsU = float3(cuR, cuG, cuB);
+    if (ctx.squeeze > 1.0001f) {
+        // Anamorphic horizontal squeeze: compress the horizontal PSF coordinate so out-of-focus
+        // bokeh stands as a tall vertical oval (height / width ≈ squeeze); energy normalizes to 1.
+        out.coordsV = float3(cvR, cvG, cvB);
+        out.coordsU = float3(cuR * ctx.invSqueeze, cuG * ctx.invSqueeze, cuB * ctx.invSqueeze);
+    } else {
+        out.coordsV = float3(cvR, cvG, cvB);
+        out.coordsU = float3(cuR, cuG, cuB);
+    }
     return out;
 }
 

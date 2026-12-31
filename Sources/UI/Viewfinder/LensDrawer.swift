@@ -94,16 +94,18 @@ struct LensDrawer: View {
         let isSelected = lens.id == appState.selectedLens?.id
         let focal = ParameterScale.formatFocal(lens.equivalentFocalLength35mm)
         let aperture = ParameterScale.formatAperture(lens.defaultAperture)
+        let primary = LensBarrelStyle.cinemaCardPrimaryLabel(for: lens) ?? "\(focal) · \(aperture)"
+        let subtitle = LensBarrelStyle.cinemaCardSubtitle(for: lens) ?? lens.displayName
         return Button {
             appState.selectLens(lens)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(focal) · \(aperture)")
+                Text(primary)
                     .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
                     .foregroundStyle(isSelected ? ThemeTokens.signalAmber : ThemeTokens.boneWhite)
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
-                Text(lens.displayName)
+                Text(subtitle)
                     .font(.system(.caption2, design: .default, weight: .medium))
                     .foregroundStyle(ThemeTokens.graphite)
                     .lineLimit(1)
@@ -117,7 +119,7 @@ struct LensDrawer: View {
         .buttonStyle(CineGlassPressStyle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(lens.displayName)
-        .accessibilityValue("\(focal), \(aperture)\(isSelected ? ", selected" : "")")
+        .accessibilityValue("\(primary), \(subtitle)\(isSelected ? ", selected" : "")")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 

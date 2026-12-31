@@ -77,13 +77,13 @@ struct CatalogIconStyleTests {
         }
     }
 
-    // MARK: - 2. Lens barrels (26 lenses)
+    // MARK: - 2. Lens barrels (30 lenses: 26 spherical + Stage 11B Cinema Lens Pack V2)
 
-    @Test("All 26 bundled lenses map to valid barrel styles with disambiguated short titles")
-    func lensBarrelStylesCoverAll26Lenses() throws {
+    @Test("All 30 bundled lenses map to valid barrel styles with disambiguated short titles")
+    func lensBarrelStylesCoverAll30Lenses() throws {
         let lenses = LensProfileLoader.loadAllCatalog(from: .main)
-        #expect(lenses.count == 26)
-        #expect(LensBarrelStyle.entriesByLensID.count == 26)
+        #expect(lenses.count == 30)
+        #expect(LensBarrelStyle.entriesByLensID.count == 30)
         #expect(Set(LensBarrelStyle.entriesByLensID.keys) == Set(lenses.map(\.id)))
 
         var allTitles = Set<String>()
@@ -127,7 +127,7 @@ struct CatalogIconStyleTests {
         #expect((titlesByRoundedFocal[50]?.count ?? 0) >= 2)
         #expect((titlesByRoundedFocal[85]?.count ?? 0) >= 2)
 
-        #expect(LensBarrelStyle.validShortNames.count == 26)
+        #expect(LensBarrelStyle.validShortNames.count == 30)
         #expect(LensBarrelStyle.style(for: nil) == LensBarrelStyle.defaultStyle)
 
         // Distinct barrel-class styling exists across the catalog.

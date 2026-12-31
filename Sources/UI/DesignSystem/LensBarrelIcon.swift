@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Deterministic vector styling for a precision rangefinder / cinema lens barrel (Stage 9B-Fix-1C).
 ///
-/// Maps all 26 bundled `Resources/LensProfiles/` lenses to distinct barrel classes (ultra-wide
+/// Maps all 30 bundled `Resources/LensProfiles/` lenses to distinct barrel classes (ultra-wide
 /// compact hood, silver/black rangefinder, fast f/0.95–f/1.8 large glass, cinema geared rings,
 /// anamorphic oval blue glint, telephoto long barrel, vintage brass/silver ring) and a
 /// disambiguated short title (`Q 28 · 28mm · f/1.7` vs `Summilux 28 · 27mm · f/1.7`) so duplicate
@@ -73,7 +73,7 @@ struct LensBarrelStyle: Equatable, Sendable {
         hasAnamorphicGlint: false
     )
 
-    // MARK: - Deterministic 26-lens table
+    // MARK: - Deterministic 30-lens table
 
     private static func entry(
         _ shortName: String,
@@ -99,7 +99,7 @@ struct LensBarrelStyle: Equatable, Sendable {
         )
     }
 
-    /// Explicit mapping for every bundled lens id (legacy 6 + Surface & Stop patent 20).
+    /// Explicit mapping for every bundled lens id (legacy 6 + patent 20 + Stage 11B cinema 4).
     static let entriesByLensID: [String: Entry] = [
         // Legacy 6 calibrated profiles
         "leica_q_28_f17": entry("Q 28", .rangefinder, "#1C1D20", "#C8CCD2", "#EF3329"),
@@ -109,6 +109,7 @@ struct LensBarrelStyle: Equatable, Sendable {
         "batis_85_f18": entry("Batis 85", .fastLargeGlass, "#16181B", "#4A4E55", "#5AA9FF"),
         "hc_150_f32": entry("HC 150", .telephoto, "#1A1B1E", "#33363C", "#F5A623"),
         // Surface & Stop patent lenses (12mm -> 200mm)
+        // (20 entries follow; Stage 11B cinema pack entries are appended at the end)
         "laowa_12_f28_zerod": entry("Laowa 12", .ultraWideCompactHood, "#141518", "#2E3138", "#E8C547"),
         "zeiss_biogon_21_f45": entry("Biogon 21", .vintageBrass, "#1B1C1F", "#C9A55C", "#5AA9FF", brass: true),
         "leica_summilux_28_f17_patent": entry("Summilux 28", .rangefinder, "#1D1E21", "#C8CCD2", "#EF3329"),
@@ -128,8 +129,32 @@ struct LensBarrelStyle: Equatable, Sendable {
         "cooke_100_f15": entry("Cooke 75", .cinemaGeared, "#101113", "#3A3D43", "#E0B23C", geared: true),
         "canon_rf_100_f28l_macro": entry("RF 100L Macro", .telephoto, "#121315", "#B01E24", "#E03A3E"),
         "canon_rf_135_f18l": entry("RF 135L", .telephoto, "#111214", "#B01E24", "#E03A3E"),
-        "vivitar_s1_200_f3": entry("Vivitar 200", .telephoto, "#151618", "#8C8F96", "#F5A623")
+        "vivitar_s1_200_f3": entry("Vivitar 200", .telephoto, "#151618", "#8C8F96", "#F5A623"),
+        // Stage 11B Cinema Lens Pack V2 (2 anamorphic + 2 tangential swirl)
+        "panavision_c_40_t2": entry("C-Series 40", .anamorphic, "#141518", "#2E3138", "#5AA9FF", geared: true, anamorphic: true),
+        "cooke_ana_50_t23": entry("Anamorphic/i 50", .anamorphic, "#101113", "#3A3D43", "#E0B23C", geared: true, anamorphic: true),
+        "helios_44_2_58_f2": entry("Helios 44-2", .vintageBrass, "#1B1C1F", "#C9A55C", "#F5A623", brass: true),
+        "petzval_85_f17": entry("Petzval 85", .vintageBrass, "#16171A", "#B08D4F", "#5AA9FF", brass: true)
     ]
+
+    /// Stage 11B concise Rams lens-card primary label for the cinema pack (`40mm`, `50mm`,
+    /// `58mm`, `85mm`); `nil` for existing lenses (which keep `focal · aperture`).
+    static func cinemaCardPrimaryLabel(for lens: LensProfile) -> String? {
+        guard cinemaCardSubtitle(for: lens) != nil else { return nil }
+        return ParameterScale.formatFocal(lens.equivalentFocalLength35mm)
+    }
+
+    /// Stage 11B concise Rams lens-card subtitle (`T2.0 · 2× ANA`, `T2.3 · 1.8× ANA`,
+    /// `f/2 · SWIRL`, `f/1.7 · PETZVAL`); `nil` for existing lenses.
+    static func cinemaCardSubtitle(for lens: LensProfile) -> String? {
+        switch lens.id {
+        case "panavision_c_40_t2": "T2.0 · 2× ANA"
+        case "cooke_ana_50_t23": "T2.3 · 1.8× ANA"
+        case "helios_44_2_58_f2": "f/2 · SWIRL"
+        case "petzval_85_f17": "f/1.7 · PETZVAL"
+        default: nil
+        }
+    }
 
     /// Explicit entry for a bundled lens id (nil for unknown ids).
     static func entry(forID id: String) -> Entry? {

@@ -305,6 +305,77 @@ kernel void glareCompositeKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Stage 11B: HDR-gated anamorphic horizontal streak (compact grid, no full-res intermediate)
+// ---------------------------------------------------------------------------
+
+kernel void anamorphicStreakExtractKernel(
+    texture2d<float, access::read> source [[texture(0)]],
+    constant AnamorphicStreakUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint fullW = u.image.x;
+    uint fullH = u.image.y;
+    uint compactW = u.image.z;
+    uint compactH = u.image.w;
+    if (gid.x >= compactW || gid.y >= compactH) {
+        return;
+    }
+    float x0f = float(gid.x) * float(fullW) / float(max(compactW, 1u));
+    float x1f = float(gid.x + 1u) * float(fullW) / float(max(compactW, 1u));
+    float y0f = float(gid.y) * float(fullH) / float(max(compactH, 1u));
+    float y1f = float(gid.y + 1u) * float(fullH) / float(max(compactH, 1u));
+    float threshold = max(u.params.x, 0.0f);
+    int x0 = clamp(int(floor(x0f)), 0, int(fullW) - 1);
+    int x1 = clamp(int(ceil(x1f)), x0 + 1, int(fullW));
+    int y0 = clamp(int(floor(y0f)), 0, int(fullH) - 1);
+    int y1 = clamp(int(ceil(y1f)), y0 + 1, int(fullH));
+    float accum = 0.0f;
+    int count = 0;
+    // True footprint average (compact grid <= 512 long edge keeps footprints <= ~16x16 even at
+    // 48 MP) so small 1-3 px HDR glints never fall between sparse samples.
+    for (int py = y0; py < y1; ++py) {
+        for (int px = x0; px < x1; ++px) {
+            float3 rgb = max(source.read(uint2(uint(px), uint(py))).rgb, float3(0.0f));
+            float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+            accum += max(luma - threshold, 0.0f);
+            count += 1;
+        }
+    }
+    float excess = count > 0 ? accum / float(count) : 0.0f;
+    float3 tint = max(u.tint.rgb, float3(0.0f));
+    dst.write(float4(max(tint * excess, float3(0.0f)), 1.0f), gid);
+}
+
+kernel void anamorphicStreakCompositeKernel(
+    texture2d<float, access::read> base [[texture(0)]],
+    texture2d<float, access::read> streak [[texture(1)]],
+    constant AnamorphicStreakUniforms& u [[buffer(0)]],
+    texture2d<float, access::write> dst [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = u.image.x;
+    uint height = u.image.y;
+    if (gid.x >= width || gid.y >= height) {
+        return;
+    }
+    float3 linear = max(base.read(gid).rgb, float3(0.0f));
+    float strength = clamp(u.params.y, 0.0f, 1.0f);
+    if (strength > 0.001f) {
+        float compactW = max(float(u.image.z), 1.0f);
+        float compactH = max(float(u.image.w), 1.0f);
+        float sx = (float(gid.x) + 0.5f) * compactW / float(max(width, 1u)) - 0.5f;
+        float sy = (float(gid.y) + 0.5f) * compactH / float(max(height, 1u)) - 0.5f;
+        float3 glow = finishBilinearRead(streak, float2(sx, sy)).rgb;
+        linear += strength * max(glow, float3(0.0f));
+    }
+    if (!isfinite(linear.x) || !isfinite(linear.y) || !isfinite(linear.z)) {
+        linear = max(base.read(gid).rgb, float3(0.0f));
+    }
+    dst.write(float4(max(linear, float3(0.0f)), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
 // Stage 23: Brown-Conrady LUT warp with Catmull-Rom bicubic resampling
 // ---------------------------------------------------------------------------
 

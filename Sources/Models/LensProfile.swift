@@ -234,6 +234,54 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
     /// Stage 9B lens character controls (`character`, `anamorphicOval`, `fringing`, `vignette`,
     /// `flare`); optional so legacy profiles decode unchanged.
     var characterOverrides: LensCharacterOverrides? = nil
+    /// Stage 11B cinema lens pack: horizontal pupil squeeze (`1.0` spherical, `1.8` Cooke,
+    /// `2.0` Panavision C-Series). Out-of-focus bokeh ovals stand vertically (`height / width ≈
+    /// anamorphicSqueeze`) while the in-focus plane stays undistorted. Neutral default `1.0`.
+    var anamorphicSqueeze: Float = 1.0
+    /// Stage 11B physical two-circle off-axis mechanical vignetting (`0...1`); scales smoothly
+    /// with field radius and fades as the aperture stops down from the open stop. Neutral `0.0`.
+    var catsEyeStrength: Float = 0.0
+    /// Stage 11B concentric tangential swirl (`0...1`): quadratic radial ramp outside the central
+    /// sweet spot stretches off-axis bokeh tangentially around the optical center. Neutral `0.0`.
+    var tangentialSwirl: Float = 0.0
+    /// Stage 11B HDR-gated horizontal anamorphic streak strength (`0...1`); strictly `0.0` for
+    /// spherical lenses (zero cost / zero change). Neutral `0.0`.
+    var anamorphicStreakStrength: Float = 0.0
+    /// Stage 11B anamorphic streak tint (linear RGB); neutral default cool-cyan `(0.35, 0.72, 1.0)`.
+    var anamorphicStreakTint: SIMD3<Float> = SIMD3<Float>(0.35, 0.72, 1.0)
+
+    /// Clamped Stage 11B anamorphic squeeze (`1...2`); falls back to legacy `anamorphicOval`.
+    var resolvedAnamorphicSqueeze: Float {
+        let base = anamorphicSqueeze.isFinite ? anamorphicSqueeze : 1.0
+        let legacy = Float(characterOverrides?.resolvedAnamorphicOval ?? 1.0)
+        return min(max(max(base, legacy), 1.0), 2.0)
+    }
+
+    /// Clamped Stage 11B two-circle cat's-eye strength (`0...1`).
+    var resolvedCatsEyeStrength: Float {
+        catsEyeStrength.isFinite ? min(max(catsEyeStrength, 0.0), 1.0) : 0.0
+    }
+
+    /// Clamped Stage 11B tangential swirl strength (`0...1`).
+    var resolvedTangentialSwirl: Float {
+        tangentialSwirl.isFinite ? min(max(tangentialSwirl, 0.0), 1.0) : 0.0
+    }
+
+    /// Clamped Stage 11B anamorphic streak strength (`0...1`).
+    var resolvedAnamorphicStreakStrength: Float {
+        guard resolvedAnamorphicSqueeze > 1.0001 else { return 0.0 }
+        return anamorphicStreakStrength.isFinite ? min(max(anamorphicStreakStrength, 0.0), 1.0) : 0.0
+    }
+
+    /// Sanitized Stage 11B anamorphic streak tint.
+    var resolvedAnamorphicStreakTint: SIMD3<Float> {
+        let fallback = SIMD3<Float>(0.35, 0.72, 1.0)
+        return SIMD3<Float>(
+            anamorphicStreakTint.x.isFinite ? min(max(anamorphicStreakTint.x, 0.0), 2.0) : fallback.x,
+            anamorphicStreakTint.y.isFinite ? min(max(anamorphicStreakTint.y, 0.0), 2.0) : fallback.y,
+            anamorphicStreakTint.z.isFinite ? min(max(anamorphicStreakTint.z, 0.0), 2.0) : fallback.z
+        )
+    }
 
     /// Compact barrel marking for the lens dial: the engraving without its `mm` focal token
     /// and aperture suffix, e.g. `"HC 80"`, `"Q 28"`, `"Q3 43"`, `"Batis 85"`.
@@ -261,6 +309,50 @@ struct LensProfile: Sendable, Codable, Identifiable, Hashable {
         }
     }
 
+}
+
+extension LensProfile {
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, engravingLabel, format
+        case physicalFocalLengthMM, physicalMinAperture, equivalentFocalLength35mm
+        case equivalentMinAperture, maxAperture, defaultAperture, aspectRatioGuide, bladeCount
+        case opticalPSF, psfShape, finishing, prescription, characterOverrides
+        case anamorphicSqueeze, catsEyeStrength, tangentialSwirl
+        case anamorphicStreakStrength, anamorphicStreakTint
+    }
+
+    /// Backward-compatible decoding: all Stage 11B cinema-lens fields default to strictly neutral
+    /// values when absent so every pre-existing spherical lens profile decodes byte-identically.
+    /// Declared in an extension so Swift keeps the synthesized memberwise initializer intact.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        engravingLabel = try container.decode(String.self, forKey: .engravingLabel)
+        format = try container.decode(LensFormat.self, forKey: .format)
+        physicalFocalLengthMM = try container.decode(Double.self, forKey: .physicalFocalLengthMM)
+        physicalMinAperture = try container.decode(Double.self, forKey: .physicalMinAperture)
+        equivalentFocalLength35mm = try container.decode(Double.self, forKey: .equivalentFocalLength35mm)
+        equivalentMinAperture = try container.decode(Double.self, forKey: .equivalentMinAperture)
+        maxAperture = try container.decode(Double.self, forKey: .maxAperture)
+        defaultAperture = try container.decode(Double.self, forKey: .defaultAperture)
+        aspectRatioGuide = try container.decode(String.self, forKey: .aspectRatioGuide)
+        bladeCount = try container.decode(Int.self, forKey: .bladeCount)
+        opticalPSF = try container.decode(OpticalPSF.self, forKey: .opticalPSF)
+        psfShape = try container.decodeIfPresent(PSFShapeParameters.self, forKey: .psfShape)
+        finishing = try container.decode(Finishing.self, forKey: .finishing)
+        prescription = try container.decodeIfPresent(OpticalPrescription.self, forKey: .prescription)
+        characterOverrides = try container.decodeIfPresent(LensCharacterOverrides.self, forKey: .characterOverrides)
+        anamorphicSqueeze = try container.decodeIfPresent(Float.self, forKey: .anamorphicSqueeze) ?? 1.0
+        catsEyeStrength = try container.decodeIfPresent(Float.self, forKey: .catsEyeStrength) ?? 0.0
+        tangentialSwirl = try container.decodeIfPresent(Float.self, forKey: .tangentialSwirl) ?? 0.0
+        anamorphicStreakStrength = try container.decodeIfPresent(Float.self, forKey: .anamorphicStreakStrength) ?? 0.0
+        if let tint = try container.decodeIfPresent([Double].self, forKey: .anamorphicStreakTint), tint.count >= 3 {
+            anamorphicStreakTint = SIMD3<Float>(Float(tint[0]), Float(tint[1]), Float(tint[2]))
+        } else {
+            anamorphicStreakTint = SIMD3<Float>(0.35, 0.72, 1.0)
+        }
+    }
 }
 
 /// Loads the bundled calibrated lens profiles from `Bundle.main`.
@@ -301,6 +393,15 @@ enum LensProfileLoader {
         "vivitar_s1_200_f3"
     ]
 
+    /// Stage 11B Cinema Lens Pack V2: 2 anamorphic + 2 tangential swirl lenses in
+    /// `Resources/LensProfiles/cinema/` (analytic dual-sign chromatic PSF path, no prescription).
+    static let cinemaPackProfileFileNames: [String] = [
+        "panavision_c_40_t2",
+        "cooke_ana_50_t23",
+        "helios_44_2_58_f2",
+        "petzval_85_f17"
+    ]
+
     /// Loads, decodes, and deterministically sorts every bundled lens profile.
     ///
     /// `project.yml` copies `Resources/LensProfiles/*.json` into the app bundle root, so the
@@ -319,12 +420,21 @@ enum LensProfileLoader {
         ))
     }
 
+    /// Loads the 4 Stage 11B Cinema Lens Pack V2 profiles (2 anamorphic + 2 swirl).
+    static func loadCinemaPackProfiles(from bundle: Bundle = .main) -> [LensProfile] {
+        sorted(decodeProfiles(
+            named: cinemaPackProfileFileNames,
+            subdirectories: ["LensProfiles/cinema", "cinema", "LensProfiles", nil],
+            from: bundle
+        ))
+    }
+
     /// Full path of a bundled lens profile JSON for a given file name (catalog-aware).
     static func profileURL(named fileName: String, from bundle: Bundle = .main) -> URL? {
         let isLegacy = profileFileNames.contains(fileName)
         let subdirectories: [String?] = isLegacy
             ? ["LensProfiles", nil]
-            : ["LensProfiles/patent", "patent", "LensProfiles", nil]
+            : ["LensProfiles/patent", "patent", "LensProfiles/cinema", "cinema", "LensProfiles", nil]
         for subdirectory in subdirectories {
             if let url = bundle.url(forResource: fileName, withExtension: "json", subdirectory: subdirectory) {
                 return url
@@ -333,9 +443,9 @@ enum LensProfileLoader {
         return nil
     }
 
-    /// Complete 26-lens catalog: the 6 calibrated legacy lenses + the 20 patent lenses.
+    /// Complete 30-lens catalog: 6 calibrated legacy + 20 patent + 4 Stage 11B cinema pack lenses.
     static func loadAllCatalog(from bundle: Bundle = .main) -> [LensProfile] {
-        sorted(loadAll(from: bundle) + loadPatentProfiles(from: bundle))
+        sorted(loadAll(from: bundle) + loadPatentProfiles(from: bundle) + loadCinemaPackProfiles(from: bundle))
     }
 
     private static func decodeProfiles(

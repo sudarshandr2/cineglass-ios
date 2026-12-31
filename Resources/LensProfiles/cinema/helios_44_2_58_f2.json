@@ -1,0 +1,63 @@
+{
+  "id": "helios_44_2_58_f2",
+  "displayName": "Helios 44-2 58mm f/2.0",
+  "engravingLabel": "Helios 44-2 58mm f/2.0",
+  "format": "fullFrame",
+  "physicalFocalLengthMM": 58,
+  "physicalMinAperture": 2.0,
+  "equivalentFocalLength35mm": 58,
+  "equivalentMinAperture": 2.0,
+  "maxAperture": 16,
+  "defaultAperture": 2.0,
+  "aspectRatioGuide": "3:2",
+  "bladeCount": 8,
+  "anamorphicSqueeze": 1.0,
+  "catsEyeStrength": 0.85,
+  "tangentialSwirl": 0.78,
+  "anamorphicStreakStrength": 0.0,
+  "anamorphicStreakTint": [0.35, 0.72, 1.0],
+  "opticalPSF": {
+    "locaShiftDiopters": 0.55,
+    "lateralCACornerPx": 3.2,
+    "frontBaffleClip": 0.82,
+    "rearBaffleClip": 0.45,
+    "sphericalAberration": 0.55,
+    "comaStrength": 0.85,
+    "astigmatismRatio": 1.35
+  },
+  "psfShape": {
+    "front": {
+      "shiftGain": 0.62, "clipAngleDeg": 0.0, "fieldPower": 1.35, "irisElongation": 0.08,
+      "baffleScale": 1.08, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 8,
+      "sphericalGain": 0.42, "comaGain": 0.34, "comaStartField": 0.25, "comaEndField": 0.95,
+      "glowStrength": 0.26, "glowStartField": 0.35, "glowPeakField": 0.82, "glowEndField": 1.04,
+      "rimBias": 0.10, "edgeSoftness": 0.034,
+      "locaGain": 1.15, "locaScaleRGB": [0.72, 0.0, 0.95]
+    },
+    "rear": {
+      "shiftGain": 0.48, "clipAngleDeg": 180.0, "fieldPower": 1.5, "irisElongation": 0.06,
+      "baffleScale": 1.08, "baffleAspect": 1.0, "baffleRoundness": 2.0, "baffleFacets": 8,
+      "sphericalGain": 0.28, "comaGain": 0.30, "comaStartField": 0.28, "comaEndField": 1.0,
+      "glowStrength": 0.30, "glowStartField": 0.32, "glowPeakField": 0.85, "glowEndField": 1.06,
+      "rimBias": 0.12, "edgeSoftness": 0.034,
+      "locaGain": 1.05, "locaScaleRGB": [-0.20, 0.50, 0.40]
+    }
+  },
+  "finishing": {
+    "vignetteCos4Weight": 0.58,
+    "mechanicalVignetteK1": 0.34,
+    "mechanicalVignetteK2": 0.24,
+    "glassTintRGB": [1.01, 1.0, 0.96],
+    "veilingGlareStrength": 0.22,
+    "veilingGlareStreak": 0.05,
+    "distortionK1": 0.014,
+    "distortionK2": -0.006
+  },
+  "characterOverrides": {
+    "character": 76,
+    "anamorphicOval": 1.0,
+    "fringing": 46,
+    "vignette": 52,
+    "flare": 44
+  }
+}

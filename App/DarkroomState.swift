@@ -79,7 +79,7 @@ final class DarkroomState {
     // MARK: - Dependencies
 
     let lenses: [LensProfile]
-    /// Complete 26-lens catalog (6 calibrated legacy + 20 Surface & Stop patent lenses).
+    /// Complete 30-lens catalog (6 calibrated legacy + 20 Surface & Stop patent + 4 Stage 11B cinema lenses).
     let lensCatalog: [LensProfile]
     /// Legacy 4-stock Film V2 roster (kept intact for Stage 4 parity + existing tests).
     let filmStocks: [FilmStockProfile]

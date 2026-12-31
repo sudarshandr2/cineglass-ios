@@ -98,7 +98,7 @@ struct PatentRayTraceOpticalTests {
 
     // MARK: - 1. Catalog of 20 patent lenses
 
-    @Test("All 20 Surface & Stop patent lens JSONs decode; legacy 6 + patent 20 = 26-lens catalog")
+    @Test("All 20 Surface & Stop patent lens JSONs decode; legacy 6 + patent 20 + cinema 4 = 30-lens catalog")
     func patentCatalogDecodes() throws {
         let legacy = LensProfileLoader.loadAll(from: .main)
         #expect(legacy.count == 6)
@@ -108,8 +108,10 @@ struct PatentRayTraceOpticalTests {
         #expect(Set(patent.map(\.id)) == Set(Self.patentIDs))
         #expect(LensProfileLoader.patentProfileFileNames == Self.patentIDs)
         let catalog = LensProfileLoader.loadAllCatalog(from: .main)
-        #expect(catalog.count == 26)
-        #expect(Set(catalog.map(\.id)) == Set(Self.patentIDs + LensProfileLoader.profileFileNames))
+        #expect(catalog.count == 30)
+        #expect(Set(catalog.map(\.id)) == Set(
+            Self.patentIDs + LensProfileLoader.profileFileNames + LensProfileLoader.cinemaPackProfileFileNames
+        ))
         // Deterministic sorting by 35mm-equivalent focal length.
         let sorted = LensProfileLoader.sorted(Array(catalog.reversed()))
         #expect(sorted.map(\.id) == catalog.map(\.id))

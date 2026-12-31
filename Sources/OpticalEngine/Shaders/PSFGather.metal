@@ -294,7 +294,16 @@ kernel void psfWeightRawKernel(
     // circular disc with the lens atlas so bright points render as clean, bright, uniform
     // circular bokeh discs instead of center-heavy Gaussian blobs, while the atlas keeps the
     // lens' field/coma and lateral-chromatic rim character.
-    float r = sqrt(v * v + uCoord * uCoord);
+    // Stage 11B: anamorphic lenses use an elliptical (tall vertical) flat-top disc mask so the
+    // gather blur matches the squeezed PSF atlas while conserving energy via per-column norm.
+    float squeeze = max(u.outside.z, 1.0f);
+    float r;
+    if (squeeze > 1.0001f) {
+        float us = uCoord * squeeze;
+        r = sqrt(v * v + us * us);
+    } else {
+        r = sqrt(v * v + uCoord * uCoord);
+    }
     float disc = 1.0f - psfSmoothstep(0.86f, 1.0f, r);
     weights[gid] = float4(max(w, float3(0.0f)), disc);
 }
