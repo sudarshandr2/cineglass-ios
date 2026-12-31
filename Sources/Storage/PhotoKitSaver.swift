@@ -1616,7 +1616,11 @@ actor PhotoKitSaver {
             return nil
         }
         let headroom = max(gainMap.maxLinearGain, maxGain, 1.0)
-        return hdr.cropped(to: baseExtent).settingContentHeadroom(headroom)
+        let cropped = hdr.cropped(to: baseExtent)
+        if #available(iOS 26.0, *) {
+            return cropped.settingContentHeadroom(headroom)
+        }
+        return cropped
     }
 
     /// Writes an SDR + HDR CIImage pair as JPEG/HEIF with an ISO 21496-1 gain map.
