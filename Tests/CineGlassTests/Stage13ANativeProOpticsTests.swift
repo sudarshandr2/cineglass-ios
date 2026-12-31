@@ -31,7 +31,7 @@ struct Stage13ANativeProOpticsTests {
     }
 
     private static func firstStock() throws -> FilmStockProfile {
-        guard let stock = FilmStockProfile.loadAll(from: .main).first else {
+        guard let stock = FilmStockLoader.loadAll(from: .main).first else {
             throw CocoaError(.fileNoSuchFile)
         }
         return stock
