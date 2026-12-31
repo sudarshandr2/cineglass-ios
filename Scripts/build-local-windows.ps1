@@ -7,8 +7,10 @@
     (metal.exe / metallib.exe) into build\metal\default.metallib, syncs the repo
     into a persistent WSL2 ext4 directory, builds a local .ipa and signs it with
     zsign using your own .p12 certificate + .mobileprovision profile, copies it to
-    build\local-ipa\CineGlass-local.ipa and (unless -SkipDeploy) installs it
-    wirelessly with pymobiledevice3.
+    build\local-ipa\CineGlass-local.ipa, publishes/refreshes the native iOS Safari
+    OTA package under build\ota\ over Tailscale HTTPS and prints the live
+    https://<tailscale-fqdn>/ URL (unless -SkipOTA), then (unless -SkipDeploy)
+    installs it wirelessly with pymobiledevice3.
 
     Certificate signing is REQUIRED: when no certificate/profile is found the
     script aborts instead of silently falling back to `xtool --sign` (free
@@ -52,6 +54,11 @@
 .PARAMETER SkipDeploy
     Build (and sign) the .ipa only; skip the pymobiledevice3 wireless install.
 
+.PARAMETER SkipOTA
+    Skip publishing/refreshing the native iOS Safari OTA package under build\ota\
+    over Tailscale HTTPS. OTA publishing is enabled by default and never changes
+    signing behavior.
+
 .PARAMETER Clean
     Wipe the WSL build cache (~/cineglass-local-build/.build) before building.
 
@@ -78,6 +85,8 @@ param(
     [switch]$AllowFreeTeamFallback,
 
     [switch]$SkipDeploy,
+
+    [switch]$SkipOTA,
 
     [switch]$Clean
 )
@@ -864,6 +873,37 @@ Write-Host ("    Size:    {0:N0} bytes ({1:N2} MB)" -f $ipaInfo.Length, ($ipaInf
 Write-Host ("    SHA-256: {0}" -f $ipaHash)
 
 # ---------------------------------------------------------------------------
+# 5b. Publish native iOS Safari OTA over Tailscale HTTPS (unless -SkipOTA)
+# ---------------------------------------------------------------------------
+
+$otaScript = Join-Path $PSScriptRoot 'publish-ota-windows.ps1'
+$otaInstallLine = $null
+if ($SkipOTA) {
+    Write-Host ""
+    Write-Host "==> Skipping OTA publish (-SkipOTA)."
+}
+elseif (-not (Test-Path -LiteralPath $otaScript -PathType Leaf)) {
+    Write-Warning "OTA publisher script not found at $otaScript; skipping OTA publish."
+}
+else {
+    Write-Host ""
+    Write-Host "==> Publishing native iOS Safari OTA over Tailscale HTTPS"
+    try {
+        $otaLines = @(& $otaScript -IpaPath $localIpaPath *>&1 | ForEach-Object { "$_" })
+        foreach ($line in $otaLines) {
+            Write-Host $line
+        }
+        $otaMatch = @($otaLines | Where-Object { $_ -match '^OTA Install \(iPhone Safari\):\s*\S+' } | Select-Object -Last 1)
+        if ($otaMatch.Count -gt 0) {
+            $otaInstallLine = $otaMatch[0]
+        }
+    }
+    catch {
+        Write-Warning "OTA publish failed (signed IPA build is still valid): $($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------------------
 # 6. Wireless deploy via pymobiledevice3 (unless -SkipDeploy)
 # ---------------------------------------------------------------------------
 
@@ -895,5 +935,12 @@ else {
 }
 
 Write-Host ""
-Write-Host "Done. Manual wireless install command:"
+Write-Host "Done."
+if ($otaInstallLine) {
+    Write-Host ("  {0}" -f $otaInstallLine)
+}
+elseif (-not $SkipOTA) {
+    Write-Host "  OTA URL unavailable (see OTA warnings above). Enable Tailscale / HTTPS Certificates once at https://login.tailscale.com/admin/dns, then re-run scripts\publish-ota-windows.ps1."
+}
+Write-Host "Manual USB / USB-over-Wi-Fi fallback:"
 Write-Host ("  pymobiledevice3 apps install --mobdev2 `"{0}`"" -f $relativeIpa)
