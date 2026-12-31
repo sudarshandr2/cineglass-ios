@@ -14,6 +14,8 @@ struct GalleryThumbnailTile: View {
     let asset: PHAsset
     let isCineGlassSession: Bool
     let showsEditableDot: Bool
+    var isSelecting: Bool = false
+    var isSelected: Bool = false
     let onTap: () -> Void
 
     @Environment(\.displayScale) private var displayScale
@@ -49,13 +51,24 @@ struct GalleryThumbnailTile: View {
                                     .frame(width: proxy.size.width, height: proxy.size.height)
                                     .clipped()
                             }
-                            if showsEditableDot {
+                            if showsEditableDot, !isSelecting {
                                 editableDot
                                     .padding(6)
+                            }
+                            if isSelecting {
+                                selectionChrome
+                                    .frame(width: proxy.size.width, height: proxy.size.height)
                             }
                         }
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
+                        .overlay {
+                            if isSelecting, isSelected {
+                                Rectangle()
+                                    .strokeBorder(ThemeTokens.signalAmber, lineWidth: 2)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .onAppear {
                             requestThumbnail(targetSize: targetSize)
                         }
@@ -72,7 +85,34 @@ struct GalleryThumbnailTile: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint("Opens the photo viewer.")
+        .accessibilityValue(isSelecting ? (isSelected ? "Selected" : "Not selected") : "")
+        .accessibilityHint(isSelecting ? "Toggles selection." : "Opens the photo viewer.")
+        .accessibilityAddTraits(isSelecting && isSelected ? [.isSelected] : [])
+    }
+
+    /// Compact `signalAmber` check badge in the top-trailing corner; thumbnails stay unobstructed.
+    private var selectionChrome: some View {
+        VStack {
+            HStack {
+                Spacer(minLength: 0)
+                ZStack {
+                    Circle()
+                        .fill(isSelected ? ThemeTokens.signalAmber : ThemeTokens.chassis.opacity(0.72))
+                        .frame(width: 22, height: 22)
+                    Circle()
+                        .strokeBorder(ThemeTokens.boneWhite.opacity(isSelected ? 0 : 0.55), lineWidth: 1)
+                        .frame(width: 22, height: 22)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(ThemeTokens.chassis)
+                    }
+                }
+                .padding(6)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityHidden(true)
     }
 
     /// Single restrained `signalAmber` corner dot with a 1.5 pt `chassis` rim (crisp over highlights).

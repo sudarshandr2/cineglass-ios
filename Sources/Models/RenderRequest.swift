@@ -132,6 +132,9 @@ struct RenderRequest: Sendable, Equatable {
     /// Film engine selection for the film stage (`Standard V2` default, opt-in `Spectral V3` / `V4`).
     /// Only consulted when `applyFilm == true`; `Film: None` still bypasses both engines.
     let filmEngineVersion: FilmEngineVersion
+    /// Stage 12B batch export: keep the Depth Pro 2 model resident between serial items;
+    /// `BatchRenderCoordinator` owns the single unload teardown at batch completion/cancellation.
+    let retainDepthModelAfterGuided: Bool
 
     /// Resolved `0...1` guided depth upsampler strength for this request.
     var resolvedGuidedDepthUpsampleStrength: Double {
@@ -169,7 +172,8 @@ struct RenderRequest: Sendable, Equatable {
         guidedDepthUpsampleStrength: Double? = nil,
         applyOptical: Bool = true,
         applyFilm: Bool = true,
-        filmEngineVersion: FilmEngineVersion = .v2
+        filmEngineVersion: FilmEngineVersion = .v2,
+        retainDepthModelAfterGuided: Bool = false
     ) {
         self.mode = mode
         self.stock = stock
@@ -197,6 +201,7 @@ struct RenderRequest: Sendable, Equatable {
         self.applyOptical = applyOptical
         self.applyFilm = applyFilm
         self.filmEngineVersion = filmEngineVersion
+        self.retainDepthModelAfterGuided = retainDepthModelAfterGuided
     }
 
     /// True when neither optical nor film effect is active (clean neutral pass-through).

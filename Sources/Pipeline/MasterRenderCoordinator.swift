@@ -725,7 +725,8 @@ final class MasterRenderCoordinator: Sendable {
             guidedDepthUpsampleStrength: request.guidedDepthUpsampleStrength,
             applyOptical: request.applyOptical,
             applyFilm: request.applyFilm,
-            filmEngineVersion: request.filmEngineVersion
+            filmEngineVersion: request.filmEngineVersion,
+            retainDepthModelAfterGuided: request.retainDepthModelAfterGuided
         )
     }
 
@@ -1041,7 +1042,7 @@ final class MasterRenderCoordinator: Sendable {
             depthRGBLinear: nil,
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
             captureRefinedDepth: request.qualityTier == .interactivePreview,
-            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided
         )
         if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
             breadcrumb?("guided")
@@ -1285,7 +1286,7 @@ final class MasterRenderCoordinator: Sendable {
             depthRGBLinear: nil,
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
             captureRefinedDepth: request.qualityTier == .interactivePreview,
-            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided
         )
     }
 

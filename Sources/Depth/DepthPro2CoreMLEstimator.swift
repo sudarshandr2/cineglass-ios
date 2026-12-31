@@ -272,6 +272,18 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
         }
     }
 
+    /// Stage 12B batch preload: loads the same `.ultraExport` resolution function used by full
+    /// batch exports once so the first item reuses it instead of clearing/reloading from the
+    /// interactive `.standard` function.
+    func prepareBatchDepthModel() async -> Bool {
+        guard resolveInstalledTarget() != nil else { return false }
+        do {
+            return try await loadModelIfNeeded(qualityMode: .ultraExport) != nil
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - Runtime telemetry stream & unload
 
     /// Latest runtime snapshot (load state, timings, source, resolution, memory estimate).

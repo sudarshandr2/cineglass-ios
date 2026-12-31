@@ -30,6 +30,11 @@ struct PresetsPanel: View {
 
     @State private var recipeName = ""
     @State private var isSaving = false
+    @State private var showsDescribeLook = false
+    @State private var describePrompt = ""
+    @State private var describeError: String?
+    @State private var isDirecting = false
+    @State private var describeTask: Task<Void, Never>?
 
     private let cardWidth: CGFloat = 148
     private let cardHeight: CGFloat = 82
@@ -37,7 +42,138 @@ struct PresetsPanel: View {
     var body: some View {
         VStack(spacing: ThemeTokens.Spacing.sm) {
             saveRow
+            describeLookRow
             presetCards
+        }
+        .sheet(isPresented: $showsDescribeLook, onDismiss: {
+            describeTask?.cancel()
+            describeTask = nil
+            isDirecting = false
+        }) {
+            describeLookSheet
+                .presentationDetents([.medium, .large])
+                .presentationBackground(ThemeTokens.chassis)
+        }
+        .onDisappear {
+            describeTask?.cancel()
+            describeTask = nil
+        }
+    }
+
+    // MARK: - Describe a Look (Stage 12B)
+
+    private var describeLookRow: some View {
+        Button {
+            describeError = nil
+            showsDescribeLook = true
+        } label: {
+            HStack(spacing: ThemeTokens.Spacing.sm) {
+                Image(systemName: "text.bubble")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.signalAmber)
+                    .accessibilityHidden(true)
+                Text("DESCRIBE LOOK")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("rainy neon night…")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .medium))
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .padding(.horizontal, ThemeTokens.Spacing.md)
+            .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+            .ramsTile(cornerRadius: ThemeTokens.Radius.key, fill: ThemeTokens.tactileKey)
+            .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("Describe a look")
+        .accessibilityHint("Describe a scene in words to set film, lens, and tone.")
+    }
+
+    private var describeLookSheet: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ThemeTokens.Spacing.md) {
+                HStack {
+                    Text("DESCRIBE A LOOK")
+                        .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
+                        .foregroundStyle(ThemeTokens.signalAmber)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 8)
+                    Button("Cancel") {
+                        describeTask?.cancel()
+                        describeTask = nil
+                        isDirecting = false
+                        showsDescribeLook = false
+                    }
+                    .font(.system(.footnote, weight: .semibold))
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                    .frame(minWidth: 64, minHeight: ThemeTokens.Layout.minTouchTarget)
+                    .buttonStyle(CineGlassPressStyle())
+                }
+                TextField("rainy neon night, green shadows, heavy halation", text: $describePrompt)
+                    .font(.system(.footnote, weight: .regular))
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit { applyDescribeLook() }
+                    .padding(.horizontal, ThemeTokens.Spacing.md)
+                    .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+                    .background(
+                        ThemeTokens.tactileKey,
+                        in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous)
+                    )
+                    .accessibilityLabel("Look description")
+                Text("Try “bright editorial pastel portrait” or “high contrast gritty B&W street”.")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let describeError {
+                    Text(describeError)
+                        .font(.footnote)
+                        .foregroundStyle(ThemeTokens.instrumentRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(action: applyDescribeLook) {
+                    Text(isDirecting ? "DIRECTING…" : "APPLY LOOK")
+                        .font(ThemeTokens.monoDigits(.footnote, weight: .bold))
+                        .foregroundStyle(describePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ThemeTokens.graphite : ThemeTokens.chassis)
+                        .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                        .background(
+                            describePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ThemeTokens.tactileKey : ThemeTokens.signalAmber,
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(CineGlassPressStyle())
+                .disabled(isDirecting || describePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Apply described look")
+            }
+            .padding(ThemeTokens.Spacing.lg)
+            .frame(maxWidth: 420, alignment: .topLeading)
+        }
+        .background(ThemeTokens.recessedWell, in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous))
+        .preferredColorScheme(.dark)
+    }
+
+    private func applyDescribeLook() {
+        let prompt = describePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !isDirecting else { return }
+        isDirecting = true
+        describeError = nil
+        describeTask?.cancel()
+        describeTask = Task { @MainActor in
+            let look = await LookDirectorEngine.direct(prompt: prompt)
+            guard !Task.isCancelled else { return }
+            isDirecting = false
+            guard let look else {
+                describeError = "Couldn't interpret that look. Try different words."
+                return
+            }
+            darkroom.applyDirectedLook(look)
+            showsDescribeLook = false
         }
     }
 
@@ -64,11 +200,29 @@ struct PresetsPanel: View {
                 )
                 .accessibilityLabel("New recipe name")
 
+            Button {
+                darkroom.copyLookToClipboard()
+            } label: {
+                Text("COPY LOOK")
+                    .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .padding(.horizontal, ThemeTokens.Spacing.sm)
+                    .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
+                    .ramsTile(cornerRadius: ThemeTokens.Radius.key, fill: ThemeTokens.tactileKey)
+                    .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+            }
+            .buttonStyle(CineGlassPressStyle())
+            .accessibilityLabel("Copy current look")
+            .accessibilityHint("Copies film, lens, aspect, and tone for Batch Edit.")
+
             Button(action: save) {
                 Text(isSaving ? "SAVING" : "SAVE LOOK")
                     .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
                     .foregroundStyle(canSave && !isSaving ? ThemeTokens.chassis : ThemeTokens.graphite)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .padding(.horizontal, ThemeTokens.Spacing.md)
                     .frame(minHeight: ThemeTokens.Layout.minTouchTarget)
                     .background(

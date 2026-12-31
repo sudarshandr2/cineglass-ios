@@ -111,6 +111,18 @@ final class GalleryPhotoLibrary {
         )
     }
 
+    /// Downsampled thumbnail used by the Smart Pick scorer (≤ 512 px keeps batch RAM < 30 MB).
+    func requestThumbnail(for asset: PHAsset, maxPixel: Int) async -> UIImage? {
+        let side = CGFloat(max(min(maxPixel, SmartCullEngine.maximumScoreDimension), 64))
+        return await requestImage(
+            for: asset,
+            targetSize: CGSize(width: side, height: side),
+            contentMode: .aspectFit,
+            quality: .highQualityFormat,
+            networkAccess: true
+        )
+    }
+
     func requestImageData(for asset: PHAsset) async -> Data? {
         await withCheckedContinuation { continuation in
             let box = GalleryContinuationBox<Data?>(continuation)
@@ -145,10 +157,16 @@ final class GalleryPhotoLibrary {
     }
 
     func delete(_ asset: PHAsset) async -> Bool {
-        await withCheckedContinuation { continuation in
+        await delete([asset])
+    }
+
+    /// Single batched `PHPhotoLibrary.performChanges` deletion (one system confirmation prompt).
+    func delete(_ assets: [PHAsset]) async -> Bool {
+        guard !assets.isEmpty else { return true }
+        return await withCheckedContinuation { continuation in
             let box = GalleryContinuationBox<Bool>(continuation)
             PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+                PHAssetChangeRequest.deleteAssets(assets as NSArray)
             } completionHandler: { success, _ in
                 box.resume(success)
             }

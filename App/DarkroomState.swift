@@ -1219,6 +1219,64 @@ final class DarkroomState {
         haptics.play(.lensDetent)
     }
 
+    // MARK: - Stage 12B Copy Look / Describe Look
+
+    /// Current edit look snapshot stored by `Copy Look` (in-memory clipboard).
+    func copiedLookSnapshot() -> CopiedLook {
+        let lab = effectiveLabSettings
+        return CopiedLook(
+            filmStockId: selectedFilmStockId,
+            filmSettings: CopiedLookFilmSettings(lab),
+            lensProfileId: selectedLensId,
+            aperture: aperture,
+            aspect: selectedAspectRatio,
+            toneSettings: CopiedLookToneSettings(lab)
+        )
+    }
+
+    /// Copies the current look into the in-memory clipboard (next to Save Look in Looks tab).
+    func copyLookToClipboard() {
+        CopiedLookClipboard.shared.copy(copiedLookSnapshot())
+        showNotice("Look copied.")
+        haptics.play(.manualTick)
+    }
+
+    /// Applies a directed look (Describe Look) to the live Darkroom edit fields; participates in
+    /// EditBaseline / Reset / Save / Copy Look like any manual edit.
+    func applyDirectedLook(_ look: DirectedLook) {
+        let catalog = LookDirectorCatalog(
+            stockIDs: filmCatalog.isEmpty ? filmStocks.map(\.id) : filmCatalog.map(\.id),
+            lensIDs: lensCatalog.isEmpty ? lenses.map(\.id) : lensCatalog.map(\.id),
+            defaultStockID: filmCatalog.first?.id ?? filmStocks.first?.id ?? selectedFilmStockId,
+            defaultLensID: selectedLensId
+        )
+        let sanitized = look.sanitized(against: catalog)
+        if CameraNoneSelection.isNone(sanitized.filmStockId)
+            || filmCatalog.contains(where: { $0.id == sanitized.filmStockId })
+            || filmStocks.contains(where: { $0.id == sanitized.filmStockId }) {
+            selectedFilmStockId = sanitized.filmStockId
+        }
+        if let lensId = sanitized.lensProfileId,
+           (lensCatalog.contains(where: { $0.id == lensId }) || lenses.contains(where: { $0.id == lensId })) {
+            selectedLensId = lensId
+            if let aperture = sanitized.aperture {
+                let range = CameraControlState.apertureRange(for: selectedLens)
+                self.aperture = min(max(aperture, range.lowerBound), range.upperBound)
+            }
+        }
+        var lab = FilmLabSettings()
+        lab.negativeExposureEV = sanitized.negativeExposureEV
+        lab.printerLights = sanitized.printerLights
+        lab.printContrast = sanitized.printContrast
+        lab.halationScale = sanitized.halationScale
+        lab.grainScale = sanitized.grainScale
+        lab.grainEnabled = sanitized.grainEnabled
+        applyLabSettings(lab)
+        refreshDerivedDepthView()
+        showNotice(sanitized.rationale.isEmpty ? "Applied directed look." : sanitized.rationale)
+        haptics.play(.lensDetent)
+    }
+
     /// Saves the current lens / aperture / stock / Film Lab / pipeline look as a named recipe
     /// (updates in place when the name already exists).
     @discardableResult
