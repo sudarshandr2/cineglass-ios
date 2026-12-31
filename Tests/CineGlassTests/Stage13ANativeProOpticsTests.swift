@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import Metal
 import Testing
+import UniformTypeIdentifiers
 @testable import CineGlass
 
 /// Stage 13A Native Pro Optics verification suite:
@@ -519,6 +520,173 @@ struct Stage13ANativeProOpticsTests {
             #expect((description[kCGImagePropertyPixelFormat] as? NSNumber)?.uint32Value == kCVPixelFormatType_OneComponent8)
         } else {
             Issue.record("missing gain map data description")
+        }
+    }
+
+    @Test("DIAG HDR gain map aux encode variants")
+    func hdrGainMapAuxDiagnostics() throws {
+        func log(_ line: String) {
+            print("DIAG \(line)")
+            try? FileHandle.standardError.write(contentsOf: Data(("DIAG \(line)\n").utf8))
+        }
+        let width = 64
+        let height = 64
+        let displayRGB = [Float](repeating: 0.5, count: width * height * 3)
+        let image = try PhotoKitSaver.makeSRGBImage(fromRGB: displayRGB, width: width, height: height)
+        let metadata = makeMetadata()
+        let tag = FilmExifTag(
+            lensId: "hc_80_f28",
+            filmStockId: "vision3_500t_2383",
+            printStock: "2383",
+            printerLightsRGB: [25, 25, 25],
+            pipeline: "Optical23+FilmV2"
+        )
+        let baseProps = try PhotoKitSaver.metadataProperties(metadata: metadata, filmTag: tag)
+        var pixels = Data(count: 16 * 16)
+        for i in 0..<pixels.count { pixels[i] = UInt8((i * 7) % 256) }
+        let bitmap = HDRGainMapBitmap(
+            width: 16,
+            height: 16,
+            bytesPerRow: 16,
+            pixels: pixels,
+            headroomStops: 2.5,
+            maxLinearGain: Float(pow(2.0, 2.5))
+        )
+        let currentMeta = HDRGainMapExporter.makeGainMapMetadata(headroomStops: 2.5, maxLinearGain: Float(pow(2.0, 2.5)))
+        log("currentMetaNil=\(currentMeta == nil)")
+        if let currentMeta {
+            let tags = CGImageMetadataCopyTags(currentMeta) as? [CGImageMetadataTag] ?? []
+            log("currentMetaTags=\(tags.count) version=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "hdrgm:Version" as CFString) ?? "nil") appleVersion=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapVersion" as CFString) ?? "nil") appleHeadroom=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapHeadroom" as CFString) ?? "nil")")
+            if let xmpCF = CGImageMetadataCreateXMPData(currentMeta, nil) {
+                let xmp = xmpCF as Data
+                log("serializedXMP=\(String(data: xmp, encoding: .utf8) ?? "nonutf8")")
+            } else {
+                log("serializedXMP=nil")
+            }
+        }
+        let auxCurrent = HDRGainMapExporter.auxiliaryDataInfo(for: bitmap)
+        log("auxCurrentNil=\(auxCurrent == nil)")
+        if let auxCurrent {
+            log("auxCurrentKeys=\((auxCurrent as NSDictionary).allKeys)")
+        }
+
+        func makeXMP(_ xml: String) -> CGImageMetadata? {
+            CGImageMetadataCreateFromXMPData(Data(xml.utf8) as CFData)
+        }
+        let hdrgmXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+           xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+           hdrgm:Version="1.0"
+           hdrgm:GainMapMin="0"
+           hdrgm:GainMapMax="2.5"
+           hdrgm:Gamma="1"
+           hdrgm:OffsetSDR="0"
+           hdrgm:OffsetHDR="0"
+           hdrgm:HDRCapacityMin="0"
+           hdrgm:HDRCapacityMax="2.5"
+           hdrgm:BaseRenditionIsHDR="False"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let appleXML = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+           xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"
+           HDRGainMap:HDRGainMapVersion="131072"
+           HDRGainMap:HDRGainMapHeadroom="5.656854"/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        """
+        let metaHDRGMOnly = makeXMP(hdrgmXML)
+        let metaAppleOnly = makeXMP(appleXML)
+        log("metaHDRGMOnlyNil=\(metaHDRGMOnly == nil) metaAppleOnlyNil=\(metaAppleOnly == nil)")
+
+        let progHDRGM = CGImageMetadataCreateMutable()
+        let hdrgmNS = "http://ns.adobe.com/hdr-gain-map/1.0/" as CFString
+        let regOK = CGImageMetadataRegisterNamespaceForPrefix(progHDRGM, hdrgmNS, "hdrgm" as CFString, nil)
+        var setOK: [Bool] = []
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:Version" as CFString, "1.0" as CFString as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:GainMapMin" as CFString, NSNumber(value: 0.0) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:GainMapMax" as CFString, NSNumber(value: 2.5) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:Gamma" as CFString, NSNumber(value: 1.0) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:OffsetSDR" as CFString, NSNumber(value: 0.0) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:OffsetHDR" as CFString, NSNumber(value: 0.0) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:HDRCapacityMin" as CFString, NSNumber(value: 0.0) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:HDRCapacityMax" as CFString, NSNumber(value: 2.5) as CFTypeRef))
+        setOK.append(CGImageMetadataSetValueWithPath(progHDRGM, nil, "hdrgm:BaseRenditionIsHDR" as CFString, kCFBooleanFalse as CFTypeRef))
+        log("progHDRGM regOK=\(regOK) setOK=\(setOK) tags=\((CGImageMetadataCopyTags(progHDRGM) as? [CGImageMetadataTag])?.count ?? -1)")
+
+        func desc(_ pixelFormat: OSType, bytesPerRow: Int, extra: [CFString: Any] = [:]) -> CFDictionary {
+            var d: [CFString: Any] = [
+                kCGImagePropertyWidth: 16,
+                kCGImagePropertyHeight: 16,
+                kCGImagePropertyBytesPerRow: bytesPerRow,
+                kCGImagePropertyPixelFormat: pixelFormat
+            ]
+            for (k, v) in extra { d[k] = v }
+            return d as CFDictionary
+        }
+        func aux(_ data: Data, _ desc: CFDictionary, _ meta: CGImageMetadata?, colorSpace: CGColorSpace? = nil) -> CFDictionary {
+            var info: [CFString: Any] = [
+                kCGImageAuxiliaryDataInfoData: data as CFData,
+                kCGImageAuxiliaryDataInfoDataDescription: desc
+            ]
+            if let meta { info[kCGImageAuxiliaryDataInfoMetadata] = meta }
+            if let colorSpace { info[kCGImageAuxiliaryDataInfoColorSpace] = colorSpace }
+            return info as CFDictionary
+        }
+        let grayCS = CGColorSpaceCreateDeviceGray()
+        let rgbCS = CGColorSpaceCreateDeviceRGB()
+        let bgData = Data(count: 16 * 16 * 4)
+        let f32Data = Data(count: 16 * 16 * 4)
+        let descL008 = desc(kCVPixelFormatType_OneComponent8, bytesPerRow: 16)
+        let descBGRA = desc(kCVPixelFormatType_32BGRA, bytesPerRow: 64)
+        let descF32 = desc(kCVPixelFormatType_OneComponent32Float, bytesPerRow: 64)
+
+        func probe(_ label: String, type: CFString, options: CFDictionary?, auxType: CFString?, auxInfo: CFDictionary?) {
+            let output = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(output, type, 1, nil) else {
+                log("\(label) dest=nil")
+                return
+            }
+            CGImageDestinationAddImage(dest, image, options)
+            if let auxType, let auxInfo {
+                CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxInfo)
+            }
+            let ok = CGImageDestinationFinalize(dest)
+            let data = output as Data
+            let src = CGImageSourceCreateWithData(data as CFData, nil)
+            let iso = src.flatMap { CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap) } != nil
+            let hdr = src.flatMap { CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeHDRGainMap) } != nil
+            let text = String(data: data, encoding: .isoLatin1) ?? ""
+            let hasHdrgm = text.contains("hdrgm:Version") || text.contains("hdr-gain-map")
+            let hasApple = text.contains("HDRGainMapVersion")
+            log("\(label) ok=\(ok) bytes=\(data.count) isoRead=\(iso) hdrRead=\(hdr) hasHdrgm=\(hasHdrgm) hasApple=\(hasApple)")
+        }
+
+        let jpeg = UTType.jpeg.identifier as CFString
+        let heic = UTType.heic.identifier as CFString
+        probe("jpg_current", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: auxCurrent)
+        probe("heic_current", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: auxCurrent)
+        probe("jpg_noBaseMeta", type: jpeg, options: nil, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: auxCurrent)
+        probe("heic_noBaseMeta", type: heic, options: nil, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: auxCurrent)
+        if let currentMeta {
+            probe("jpg_hdrgmOnlyMeta", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, metaHDRGMOnly))
+            probe("jpg_appleOnlyMeta", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, metaAppleOnly))
+            probe("jpg_progHDRGM", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, progHDRGM))
+            probe("jpg_currentGrayCS", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, currentMeta, colorSpace: grayCS))
+            probe("jpg_noMeta", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, nil))
+            probe("jpg_bgra", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(bgData, descBGRA, currentMeta, colorSpace: rgbCS))
+            probe("jpg_f32", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(f32Data, descF32, currentMeta))
+            probe("jpg_appleType_old", type: jpeg, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeHDRGainMap, auxInfo: aux(pixels, descL008, metaAppleOnly))
+            probe("heic_hdrgmOnlyMeta", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, metaHDRGMOnly))
+            probe("heic_appleOnlyMeta", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, metaAppleOnly))
+            probe("heic_progHDRGM", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, progHDRGM))
+            probe("heic_currentGrayCS", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(pixels, descL008, currentMeta, colorSpace: grayCS))
+            probe("heic_bgra", type: heic, options: baseProps as CFDictionary, auxType: kCGImageAuxiliaryDataTypeISOGainMap, auxInfo: aux(bgData, descBGRA, currentMeta, colorSpace: rgbCS))
         }
     }
 
