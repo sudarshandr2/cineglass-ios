@@ -174,6 +174,15 @@ struct OpticalRenderRequest: @unchecked Sendable {
     /// pass finishes (before the CoC / Stage 10–23 / Film V2 finishing / encode allocate their
     /// high-resolution heaps). Set by `MasterRenderCoordinator` on full exports.
     var unloadDepthModelAfterGuided: Bool
+    /// Stage 13A: Vision hair-sharp bokeh matte depth fusion before guided upsampling.
+    var hairMatteEnabled: Bool
+    /// Stage 13A: physical volumetric mist density (`0...1`; `<= 0.001` = zero-cost bypass).
+    var mistDensity: Float
+    var mistStartMeters: Float
+    var mistWarmth: Float
+    /// Stage 13A: computational Scheimpflug tilt-shift strength / axis.
+    var tiltStrength: Float
+    var tiltAxisDegrees: Float
 
     init(
         linearTexture: MTLTexture,
@@ -197,7 +206,13 @@ struct OpticalRenderRequest: @unchecked Sendable {
         depthRGBLinear: [Float]? = nil,
         guidedDepthUpsampleStrength: Double = 1.0,
         captureRefinedDepth: Bool = false,
-        unloadDepthModelAfterGuided: Bool = false
+        unloadDepthModelAfterGuided: Bool = false,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0
     ) {
         self.linearTexture = linearTexture
         self.lens = lens
@@ -221,6 +236,12 @@ struct OpticalRenderRequest: @unchecked Sendable {
         self.guidedDepthUpsampleStrength = guidedDepthUpsampleStrength
         self.captureRefinedDepth = captureRefinedDepth
         self.unloadDepthModelAfterGuided = unloadDepthModelAfterGuided
+        self.hairMatteEnabled = hairMatteEnabled
+        self.mistDensity = mistDensity.isFinite ? min(max(mistDensity, 0.0), 1.0) : 0.0
+        self.mistStartMeters = mistStartMeters.isFinite ? min(max(mistStartMeters, 0.5), 15.0) : 2.0
+        self.mistWarmth = mistWarmth.isFinite ? min(max(mistWarmth, -1.0), 1.0) : 0.0
+        self.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        self.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
     }
 }
 
@@ -1233,7 +1254,7 @@ actor OpticalPipeline {
         emit(progress, 3, "Aligning Depth Tiles (Huber IRLS)")
         emit(progress, 4, "Removing Depth Seams (Raised Cosine)")
         emit(progress, 5, "Fusing High-Frequency Depth Contours")
-        let depthMap: MetricDepthMap
+        var depthMap: MetricDepthMap
         if let provided = request.depthMap {
             depthMap = provided
         } else {
@@ -1310,6 +1331,28 @@ actor OpticalPipeline {
             "optical:setup dims=\(width)x\(height) source=\(sourceWidth)x\(sourceHeight) tier=\(qualityTier.rawValue) depth=\(depthMap.width)x\(depthMap.height) depthSource=\(depthMap.source.rawValue) guided=\(String(format: "%.2f", request.guidedDepthUpsampleStrength)) ramMB=\(AppSessionLogger.currentPhysFootprintMB())",
             flushImmediately: true
         )
+
+        // --- Stage 13A: Vision hair-sharp bokeh matte depth fusion (compact depth grid) --------
+        // Runs only when explicitly enabled (per-photo toggle, bypassed for Lens: None); operates on
+        // the ≤768 px Depth Pro 2 probe + coarse depth map (<1.5 MB, zero full-res textures).
+        if request.hairMatteEnabled, depthMap.width > 0, depthMap.height > 0 {
+            try Task.checkCancellation()
+            if let probe = try? await makeDepthRGBProbe(from: workingTexture) {
+                let refined = await VisionHairMatteRefiner.refine(
+                    depthMap: depthMap,
+                    rgbLinear: probe.rgb,
+                    rgbWidth: probe.width,
+                    rgbHeight: probe.height
+                )
+                if let refinedMap = refined.depthMap {
+                    depthMap = refinedMap
+                }
+                AppSessionLogger.shared.log(
+                    .capture,
+                    "optical:hair-matte enabled=\(!refined.bypassed) coverage=\(String(format: "%.3f", refined.coverage)) elapsedMs=\(Int(refined.elapsedMilliseconds.rounded())) dims=\(depthMap.width)x\(depthMap.height)"
+                )
+            }
+        }
 
         // --- Pre-Stage 6: RGB-guided depth edge upsampling ----------------------
         // Refine the coarse Depth Pro 2 metric depth map against the full-resolution cropped RGB
@@ -1423,7 +1466,9 @@ actor OpticalPipeline {
             manualFocalLengthMM: request.manualFocalLengthMM,
             maxCoCPx: request.maxCoCPx,
             tileSize: 16,
-            logsSubStages: qualityTier == .fullCinemaExport
+            logsSubStages: qualityTier == .fullCinemaExport,
+            tiltStrength: request.tiltStrength,
+            tiltAxisDegrees: request.tiltAxisDegrees
         )
         let cocInputs = CoCTextureInputs(
             rgbLinearTexture: workingTexture,
@@ -2160,6 +2205,30 @@ actor OpticalPipeline {
         )
 
         try Task.checkCancellation()
+        // Stage 13A: physical volumetric mist in scene-linear space BEFORE film emulation. Fused
+        // into the finishing final destination (no extra full-res allocation) using the compact
+        // coarse Depth Pro 2 map (bilinearly sampled in the kernel).
+        var mistUniforms: VolumetricMistUniforms?
+        var mistDepthTexture: MTLTexture?
+        if request.mistDensity > VolumetricMistMath.minimumDensity,
+           depthMap.width > 0, depthMap.height > 0 {
+            let depthMeters = Self.depthMeters(from: depthMap, width: depthMap.width, height: depthMap.height)
+            mistDepthTexture = try GuidedDepthUpsampler.makeSharedScalarTexture(
+                device: device,
+                values: depthMeters,
+                width: depthMap.width,
+                height: depthMap.height
+            )
+            mistUniforms = VolumetricMistUniforms.make(
+                workingWidth: width,
+                workingHeight: height,
+                depthWidth: depthMap.width,
+                depthHeight: depthMap.height,
+                density: request.mistDensity,
+                startMeters: request.mistStartMeters,
+                warmth: request.mistWarmth
+            )
+        }
         let resultLinear = try makeResultTexture(width: width, height: height, pixelFormat: .rgba16Float)
         let finalLinear = try await runFinishing(
             composite: compositeForFinishing,
@@ -2174,7 +2243,9 @@ actor OpticalPipeline {
             shared: false,
             buffers: buffers,
             progress: progress,
-            finalDestination: resultLinear
+            finalDestination: resultLinear,
+            mist: mistUniforms,
+            mistDepthTexture: mistDepthTexture
         )
         var displayTexture: MTLTexture?
         if request.produceDisplayOutput {
@@ -4816,7 +4887,9 @@ private extension OpticalPipeline {
         shared: Bool,
         buffers: OpticalBufferCache,
         progress: (@Sendable (OpticalStageProgress) -> Void)?,
-        finalDestination: MTLTexture?
+        finalDestination: MTLTexture?,
+        mist: VolumetricMistUniforms? = nil,
+        mistDepthTexture: MTLTexture? = nil
     ) async throws -> MTLTexture {
         let glareStrength = Float(lens.finishing.veilingGlareStrength)
         let doesGlare = applyGlare && glareStrength > 0
@@ -4824,6 +4897,7 @@ private extension OpticalPipeline {
         let streakStrength = lens.resolvedAnamorphicStreakStrength
         let doesStreak = applyGlare && streakStrength > 0.001
         let lastStage = doesDistortion ? 23 : (doesGlare ? 22 : 21)
+        let doesMist = mist != nil && mistDepthTexture != nil
         func releaseConsumed(_ texture: MTLTexture) {
             guard let arena, !shared else { return }
             arena.makeAliasable([texture])
@@ -4833,7 +4907,7 @@ private extension OpticalPipeline {
         // --- Stage 21: cos^4 + aperture-coupled mechanical vignetting + tint ----
         emit(progress, 21, "Applying Mechanical Vignetting & Glass Tint")
         let stage21Output: MTLTexture
-        if lastStage == 21, !doesStreak, let finalDestination {
+        if lastStage == 21, !doesStreak, !doesMist, let finalDestination {
             stage21Output = finalDestination
         } else {
             stage21Output = try makeWorkingTexture(
@@ -4887,7 +4961,7 @@ private extension OpticalPipeline {
                 downsampleFactor: Float(ds)
             )
             let stage22Output: MTLTexture
-            if lastStage == 22, !doesStreak, let finalDestination {
+            if lastStage == 22, !doesStreak, !doesMist, let finalDestination {
                 stage22Output = finalDestination
             } else {
                 stage22Output = try makeWorkingTexture(
@@ -4975,7 +5049,7 @@ private extension OpticalPipeline {
             let k2 = Float(lens.finishing.distortionK2)
             let lut = try await lutGenerator.lut(width: width, height: height, k1: k1, k2: k2)
             let stage23Output: MTLTexture
-            if let finalDestination, !doesStreak {
+            if let finalDestination, !doesStreak, !doesMist {
                 stage23Output = finalDestination
             } else {
                 stage23Output = try makeWorkingTexture(
@@ -5048,7 +5122,7 @@ private extension OpticalPipeline {
                 shared: shared
             )
             let streakOutput: MTLTexture
-            if let finalDestination {
+            if let finalDestination, !doesMist {
                 streakOutput = finalDestination
             } else {
                 streakOutput = try makeWorkingTexture(
@@ -5087,6 +5161,37 @@ private extension OpticalPipeline {
             }
             releaseConsumed(extracted)
             releaseConsumed(blurred)
+        }
+
+        // --- Stage 13A: volumetric mist (scene-linear, fused into finalDestination) ---
+        if let mist, let mistDepthTexture {
+            let mistOutput: MTLTexture
+            if let finalDestination {
+                mistOutput = finalDestination
+            } else {
+                mistOutput = try makeWorkingTexture(
+                    width: width,
+                    height: height,
+                    pixelFormat: .rgba16Float,
+                    arena: arena,
+                    transient: &transient,
+                    shared: shared,
+                    persistent: true
+                )
+            }
+            let mistBuffer = try makeCommandBuffer()
+            try encode2D(mistBuffer, kernel: "volumetricMistKernel", width: width, height: height) { encoder in
+                encoder.setTexture(finished, index: 0)
+                encoder.setTexture(mistDepthTexture, index: 1)
+                bindUniform(mist, to: encoder, index: 0)
+                encoder.setTexture(mistOutput, index: 2)
+            }
+            try await commitAndWait(mistBuffer, label: "volumetricMist")
+            let consumed = finished
+            finished = mistOutput
+            if consumed !== finalDestination {
+                releaseConsumed(consumed)
+            }
         }
         return finished
     }

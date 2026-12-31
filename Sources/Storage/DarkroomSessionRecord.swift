@@ -87,6 +87,17 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
     var aspectRatio: AspectRatioOption
     /// Interface orientation at capture time (upright crop/rotation reference).
     var captureOrientation: CameraInterfaceOrientation
+    /// Stage 13A: Vision hair-sharp bokeh matte (strictly false when Lens: None).
+    var hairMatteEnabled: Bool
+    /// Stage 13A: volumetric mist density (`0...1`), start plane (m), warmth (`-1...1`).
+    var mistDensity: Float
+    var mistStartMeters: Float
+    var mistWarmth: Float
+    /// Stage 13A: computational Scheimpflug tilt-shift strength / axis degrees.
+    var tiltStrength: Float
+    var tiltAxisDegrees: Float
+    /// Stage 13A: ISO 21496-1 HDR gain map export enabled for this session.
+    var hdrGainMapEnabled: Bool
 
     init(
         id: UUID = UUID(),
@@ -115,7 +126,14 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         physicalCameraBaseFocalMm: Double? = nil,
         cropZoomFactor: Double = 1.0,
         aspectRatio: AspectRatioOption = .native,
-        captureOrientation: CameraInterfaceOrientation = .portrait
+        captureOrientation: CameraInterfaceOrientation = .portrait,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        hdrGainMapEnabled: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -145,6 +163,13 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         self.cropZoomFactor = cropZoomFactor.isFinite ? max(1.0, cropZoomFactor) : 1.0
         self.aspectRatio = aspectRatio
         self.captureOrientation = captureOrientation
+        self.hairMatteEnabled = hairMatteEnabled
+        self.mistDensity = mistDensity.isFinite ? min(max(mistDensity, 0.0), 1.0) : 0.0
+        self.mistStartMeters = mistStartMeters.isFinite ? min(max(mistStartMeters, 0.5), 15.0) : 2.0
+        self.mistWarmth = mistWarmth.isFinite ? min(max(mistWarmth, -1.0), 1.0) : 0.0
+        self.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        self.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
+        self.hdrGainMapEnabled = hdrGainMapEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -156,6 +181,8 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         case filmEditSidecar
         case targetFocalLengthMm, physicalCameraBaseFocalMm, cropZoomFactor
         case aspectRatio, captureOrientation
+        case hairMatteEnabled, mistDensity, mistStartMeters, mistWarmth
+        case tiltStrength, tiltAxisDegrees, hdrGainMapEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -201,6 +228,19 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         // pixel-buffer dimensions so landscape sessions never open rotated 90°.
         captureOrientation = try container.decodeIfPresent(CameraInterfaceOrientation.self, forKey: .captureOrientation)
             ?? (decodedWidth > decodedHeight ? .landscapeRight : .portrait)
+        // Stage 13A backward-compatible neutral defaults for legacy session.json files.
+        hairMatteEnabled = try container.decodeIfPresent(Bool.self, forKey: .hairMatteEnabled) ?? false
+        let decodedMist = try container.decodeIfPresent(Float.self, forKey: .mistDensity) ?? 0.0
+        mistDensity = decodedMist.isFinite ? min(max(decodedMist, 0.0), 1.0) : 0.0
+        let decodedStart = try container.decodeIfPresent(Float.self, forKey: .mistStartMeters) ?? 2.0
+        mistStartMeters = decodedStart.isFinite ? min(max(decodedStart, 0.5), 15.0) : 2.0
+        let decodedWarmth = try container.decodeIfPresent(Float.self, forKey: .mistWarmth) ?? 0.0
+        mistWarmth = decodedWarmth.isFinite ? min(max(decodedWarmth, -1.0), 1.0) : 0.0
+        let decodedTilt = try container.decodeIfPresent(Float.self, forKey: .tiltStrength) ?? 0.0
+        tiltStrength = decodedTilt.isFinite ? min(max(decodedTilt, 0.0), 1.0) : 0.0
+        let decodedAxis = try container.decodeIfPresent(Float.self, forKey: .tiltAxisDegrees) ?? 0.0
+        tiltAxisDegrees = decodedAxis.isFinite ? min(max(decodedAxis, -90.0), 90.0) : 0.0
+        hdrGainMapEnabled = try container.decodeIfPresent(Bool.self, forKey: .hdrGainMapEnabled) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -232,5 +272,12 @@ struct DarkroomSessionRecord: Sendable, Codable, Equatable, Identifiable {
         try container.encode(cropZoomFactor, forKey: .cropZoomFactor)
         try container.encode(aspectRatio, forKey: .aspectRatio)
         try container.encode(captureOrientation, forKey: .captureOrientation)
+        try container.encode(hairMatteEnabled, forKey: .hairMatteEnabled)
+        try container.encode(mistDensity, forKey: .mistDensity)
+        try container.encode(mistStartMeters, forKey: .mistStartMeters)
+        try container.encode(mistWarmth, forKey: .mistWarmth)
+        try container.encode(tiltStrength, forKey: .tiltStrength)
+        try container.encode(tiltAxisDegrees, forKey: .tiltAxisDegrees)
+        try container.encode(hdrGainMapEnabled, forKey: .hdrGainMapEnabled)
     }
 }

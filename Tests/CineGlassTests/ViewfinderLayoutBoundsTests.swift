@@ -52,13 +52,13 @@ struct ViewfinderLayoutBoundsTests {
     ]
 
     private static let portraitControlIDs: [ViewfinderElementID] = [
-        .modeSwitch, .formatPickerPill, .flashButton, .settingsButton,
+        .modeSwitch, .formatPickerPill, .hdrToggle, .flashButton, .settingsButton,
         .lensTile, .filmTile, .manualModeButton, .depthButton,
         .thumbnailButton, .shutterButton
     ]
 
     private static let landscapeControlIDs: [ViewfinderElementID] = [
-        .modeSwitch, .formatPickerPill, .flashButton, .settingsButton,
+        .modeSwitch, .formatPickerPill, .hdrToggle, .flashButton, .settingsButton,
         .landscapeLensTile, .landscapeFilmTile, .landscapeShutterButton,
         .landscapeThumbnailButton, .landscapeManualModeButton, .landscapeDepthButton
     ]
@@ -118,14 +118,18 @@ struct ViewfinderLayoutBoundsTests {
             Self.assertStrictlyInside(layout.topBarRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) topBar")
             Self.assertStrictlyInside(layout.portraitDeckRect, safeArea: fixture.safeArea, screen: fixture.size, label: "\(fixture) portraitDeck")
 
-            // Single top bar: [ Film | Normal ] · format key · Flash · Settings — zero overlap.
+            // Single top bar: [ Film | Normal ] · format key · HDR · Flash · Settings — zero overlap.
             Self.assertNoOverlap(layout.modeSwitch, layout.formatPickerPill, "\(fixture) mode/format")
-            Self.assertNoOverlap(layout.formatPickerPill, layout.flashButton, "\(fixture) format/flash")
+            Self.assertNoOverlap(layout.formatPickerPill, layout.hdrToggle, "\(fixture) format/hdr")
+            Self.assertNoOverlap(layout.hdrToggle, layout.flashButton, "\(fixture) hdr/flash")
             Self.assertNoOverlap(layout.flashButton, layout.settingsButton, "\(fixture) flash/settings")
             #expect(layout.modeSwitch.width >= 88 && layout.modeSwitch.height == 44)
             #expect(layout.formatPickerPill.width >= 44 && layout.formatPickerPill.height == 44)
+            #expect(layout.hdrToggle.width >= 44 && layout.hdrToggle.height >= 44)
             #expect(layout.flashButton.width >= 44 && layout.flashButton.height >= 44)
             #expect(layout.settingsButton.width >= 44 && layout.settingsButton.height >= 44)
+            #expect(layout.formatPopoverRect.height >= 224, "\(fixture) format popover must fit four 44 pt rows")
+            #expect(layout.formatPopoverRect.height <= layout.panelRegion.height + 0.001)
 
             // Transient warning banners float 16 pt INSIDE the viewfinder top-centre.
             let toast = layout.toastRect
@@ -221,8 +225,12 @@ struct ViewfinderLayoutBoundsTests {
                 #expect(rect.height >= 44 - 0.001, "\(fixture) AX \(id.rawValue) height \(rect.height) below 44 pt")
             }
             Self.assertNoOverlap(layout.modeSwitch, layout.formatPickerPill, "\(fixture) AX mode/format")
-            Self.assertNoOverlap(layout.formatPickerPill, layout.flashButton, "\(fixture) AX format/flash")
+            Self.assertNoOverlap(layout.formatPickerPill, layout.hdrToggle, "\(fixture) AX format/hdr")
+            Self.assertNoOverlap(layout.hdrToggle, layout.flashButton, "\(fixture) AX hdr/flash")
             Self.assertNoOverlap(layout.flashButton, layout.settingsButton, "\(fixture) AX flash/settings")
+            #expect(layout.formatPickerPill.width >= 44, "\(fixture) AX format key stays tappable")
+            #expect(layout.hdrToggle.width >= 44 && layout.hdrToggle.height >= 44)
+            #expect(layout.formatPopoverRect.height <= layout.panelRegion.height + 0.001)
             #expect(!layout.viewfinderRect.intersects(layout.topBarRect))
             #expect(!layout.viewfinderRect.intersects(layout.portraitDeckRect))
             #expect(layout.shutterButton.width >= 72)
@@ -255,9 +263,11 @@ struct ViewfinderLayoutBoundsTests {
 
             // Top bar row order.
             Self.assertNoOverlap(layout.modeSwitch, layout.formatPickerPill, "\(fixture) mode/format")
-            Self.assertNoOverlap(layout.formatPickerPill, layout.flashButton, "\(fixture) format/flash")
+            Self.assertNoOverlap(layout.formatPickerPill, layout.hdrToggle, "\(fixture) format/hdr")
+            Self.assertNoOverlap(layout.hdrToggle, layout.flashButton, "\(fixture) hdr/flash")
             Self.assertNoOverlap(layout.flashButton, layout.settingsButton, "\(fixture) flash/settings")
             #expect(layout.formatPickerPill.width >= 44, "\(fixture) landscape format key stays tappable")
+            #expect(layout.formatPopoverRect.height <= layout.panelRegion.height + 0.001, "\(fixture) format popover must fit the panel region")
 
             // Right thumb rail: LENS / FILM tiles, 72 pt shutter, bottom row thumbnail + A/M + depth.
             Self.assertNoOverlap(layout.landscapeLensTile, layout.landscapeFilmTile, "\(fixture) rail lens/film")

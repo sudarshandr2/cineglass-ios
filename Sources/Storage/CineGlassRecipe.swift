@@ -12,6 +12,14 @@ struct CineGlassRecipe: Sendable, Codable, Equatable, Identifiable {
     var pipelineMode: PipelineMode
     var createdAt: Date
     var updatedAt: Date
+    /// Stage 13A optional recipe fields (nil for legacy recipes -> neutral defaults).
+    var hairMatteEnabled: Bool?
+    var mistDensity: Float?
+    var mistStartMeters: Float?
+    var mistWarmth: Float?
+    var tiltStrength: Float?
+    var tiltAxisDegrees: Float?
+    var hdrGainMapEnabled: Bool?
 
     init(
         id: UUID = UUID(),
@@ -22,7 +30,14 @@ struct CineGlassRecipe: Sendable, Codable, Equatable, Identifiable {
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
         pipelineMode: PipelineMode = .cinemaFull,
         createdAt: Date = Date(),
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        hairMatteEnabled: Bool? = nil,
+        mistDensity: Float? = nil,
+        mistStartMeters: Float? = nil,
+        mistWarmth: Float? = nil,
+        tiltStrength: Float? = nil,
+        tiltAxisDegrees: Float? = nil,
+        hdrGainMapEnabled: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -33,5 +48,12 @@ struct CineGlassRecipe: Sendable, Codable, Equatable, Identifiable {
         self.pipelineMode = pipelineMode
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.hairMatteEnabled = hairMatteEnabled
+        self.mistDensity = mistDensity
+        self.mistStartMeters = mistStartMeters
+        self.mistWarmth = mistWarmth
+        self.tiltStrength = tiltStrength
+        self.tiltAxisDegrees = tiltAxisDegrees
+        self.hdrGainMapEnabled = hdrGainMapEnabled
     }
 }

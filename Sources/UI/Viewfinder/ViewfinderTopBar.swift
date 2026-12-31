@@ -5,7 +5,8 @@ import SwiftUI
 ///   (`tactileKey` active thumb, subtle `signalAmber` dot + text on Film, `boneWhite` on Normal).
 /// * **Center:** tappable optical format key (`12MP · 3:2`) opening the compact resolution/aspect
 ///   popover.
-/// * **Right:** 44 × 44 pt Flash and Settings matte icon keys.
+/// * **Right:** quiet 44 pt `HDR` gain map toggle pill, then 44 × 44 pt Flash and Settings matte
+///   icon keys.
 struct ViewfinderTopBar: View {
     let layout: ViewfinderLayoutMetrics
     let appState: AppState
@@ -21,6 +22,9 @@ struct ViewfinderTopBar: View {
 
             formatButton
                 .viewfinderPlacement(layout.formatPickerPill)
+
+            hdrButton
+                .viewfinderPlacement(layout.hdrToggle)
 
             flashButton
                 .viewfinderPlacement(layout.flashButton)
@@ -127,6 +131,34 @@ struct ViewfinderTopBar: View {
         appState.selectedAspectRatio == .native
             ? "lens native \(appState.activeLensNativeGuide)"
             : appState.selectedAspectRatio.accessibilityName
+    }
+
+    // MARK: - Stage 13A HDR gain map toggle pill
+
+    private var hdrButton: some View {
+        let isOn = appState.proOpticsSettings.hdrGainMapEnabled
+        return Button {
+            appState.toggleHDRGainMap()
+        } label: {
+            Text("HDR")
+                .font(ThemeTokens.monoDigits(.caption2, weight: .bold))
+                .foregroundStyle(isOn ? ThemeTokens.signalAmber : ThemeTokens.graphite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ramsTile(
+                    cornerRadius: ThemeTokens.Radius.key,
+                    fill: isOn ? ThemeTokens.tactileKey : Color.clear,
+                    isActive: isOn,
+                    showsHairline: false
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel("HDR gain map")
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityHint("Embeds an ISO 21496-1 HDR gain map in exported photos.")
+        .accessibilityAddTraits(isOn ? [.isSelected] : [])
     }
 
     // MARK: - Flash & Settings keys

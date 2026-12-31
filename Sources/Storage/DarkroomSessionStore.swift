@@ -114,7 +114,14 @@ actor DarkroomSessionStore {
         aspectRatio: AspectRatioOption = .native,
         captureOrientation: CameraInterfaceOrientation = .portrait,
         captureMode: CaptureProcessingMode? = nil,
-        cameraMode: CameraMode? = nil
+        cameraMode: CameraMode? = nil,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        hdrGainMapEnabled: Bool = false
     ) throws -> DarkroomSessionRecord {
         let rawData = payload.rawDNGData.flatMap { $0.isEmpty ? nil : $0 }
         let companionData = payload.heifData.flatMap { $0.isEmpty ? nil : $0 }
@@ -190,7 +197,14 @@ actor DarkroomSessionStore {
                 physicalCameraBaseFocalMm: resolvedBase,
                 cropZoomFactor: resolvedCropZoom,
                 aspectRatio: aspectRatio,
-                captureOrientation: captureOrientation
+                captureOrientation: captureOrientation,
+                hairMatteEnabled: hairMatteEnabled,
+                mistDensity: mistDensity,
+                mistStartMeters: mistStartMeters,
+                mistWarmth: mistWarmth,
+                tiltStrength: tiltStrength,
+                tiltAxisDegrees: tiltAxisDegrees,
+                hdrGainMapEnabled: hdrGainMapEnabled
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -226,7 +240,14 @@ actor DarkroomSessionStore {
         captureOrientation: CameraInterfaceOrientation = .portrait,
         focusPoint: FocusPointRecord? = nil,
         captureMode: CaptureProcessingMode? = nil,
-        cameraMode: CameraMode? = nil
+        cameraMode: CameraMode? = nil,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        hdrGainMapEnabled: Bool = false
     ) throws -> DarkroomSessionRecord {
         guard !imageData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -265,7 +286,14 @@ actor DarkroomSessionStore {
                 physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
                 cropZoomFactor: cropZoomFactor,
                 aspectRatio: aspectRatio,
-                captureOrientation: captureOrientation
+                captureOrientation: captureOrientation,
+                hairMatteEnabled: hairMatteEnabled,
+                mistDensity: mistDensity,
+                mistStartMeters: mistStartMeters,
+                mistWarmth: mistWarmth,
+                tiltStrength: tiltStrength,
+                tiltAxisDegrees: tiltAxisDegrees,
+                hdrGainMapEnabled: hdrGainMapEnabled
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -297,7 +325,14 @@ actor DarkroomSessionStore {
         physicalCameraBaseFocalMm: Double? = nil,
         cropZoomFactor: Double = 1.0,
         aspectRatio: AspectRatioOption = .native,
-        captureOrientation: CameraInterfaceOrientation = .portrait
+        captureOrientation: CameraInterfaceOrientation = .portrait,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        hdrGainMapEnabled: Bool = false
     ) throws -> (record: DarkroomSessionRecord, negativeURL: URL) {
         guard !dngData.isEmpty else {
             throw DarkroomSessionStoreError.missingSourceImage
@@ -327,7 +362,14 @@ actor DarkroomSessionStore {
                 physicalCameraBaseFocalMm: physicalCameraBaseFocalMm,
                 cropZoomFactor: cropZoomFactor,
                 aspectRatio: aspectRatio,
-                captureOrientation: captureOrientation
+                captureOrientation: captureOrientation,
+                hairMatteEnabled: hairMatteEnabled,
+                mistDensity: mistDensity,
+                mistStartMeters: mistStartMeters,
+                mistWarmth: mistWarmth,
+                tiltStrength: tiltStrength,
+                tiltAxisDegrees: tiltAxisDegrees,
+                hdrGainMapEnabled: hdrGainMapEnabled
             )
             try writeRecord(record, in: directory)
             try enforceStorageLimits(protecting: [id])
@@ -443,7 +485,14 @@ actor DarkroomSessionStore {
         previewJPEGData: Data? = nil,
         filmEditSidecar: FilmEditSidecar? = nil,
         aspectRatio: AspectRatioOption? = nil,
-        depthTelemetry: DepthSessionTelemetry? = nil
+        depthTelemetry: DepthSessionTelemetry? = nil,
+        hairMatteEnabled: Bool? = nil,
+        mistDensity: Float? = nil,
+        mistStartMeters: Float? = nil,
+        mistWarmth: Float? = nil,
+        tiltStrength: Float? = nil,
+        tiltAxisDegrees: Float? = nil,
+        hdrGainMapEnabled: Bool? = nil
     ) throws -> DarkroomSessionRecord {
         let directory = directory(for: id)
         var record = try loadRecordOrThrow(id: id, in: directory)
@@ -457,6 +506,27 @@ actor DarkroomSessionStore {
         record.pipelineMode = pipelineMode
         if let aspectRatio {
             record.aspectRatio = aspectRatio
+        }
+        if let hairMatteEnabled {
+            record.hairMatteEnabled = hairMatteEnabled
+        }
+        if let mistDensity {
+            record.mistDensity = mistDensity.isFinite ? min(max(mistDensity, 0.0), 1.0) : 0.0
+        }
+        if let mistStartMeters {
+            record.mistStartMeters = mistStartMeters.isFinite ? min(max(mistStartMeters, 0.5), 15.0) : 2.0
+        }
+        if let mistWarmth {
+            record.mistWarmth = mistWarmth.isFinite ? min(max(mistWarmth, -1.0), 1.0) : 0.0
+        }
+        if let tiltStrength {
+            record.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        }
+        if let tiltAxisDegrees {
+            record.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
+        }
+        if let hdrGainMapEnabled {
+            record.hdrGainMapEnabled = hdrGainMapEnabled
         }
         if let filmEditSidecar {
             record.filmEditSidecar = filmEditSidecar

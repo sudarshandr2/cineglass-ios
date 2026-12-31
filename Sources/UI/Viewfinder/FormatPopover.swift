@@ -2,9 +2,10 @@ import SwiftUI
 
 /// Compact matte format popover anchored directly below the top instrument bar: crisp
 /// horizontal pill rows — `RESOLUTION` (`12MP | 24MP | 48MP`), `ASPECT` (`Native | 4:3 | 3:2 |
-/// 16:9 | 1.85:1 | 2.39:1 | 1:1`) and the Stage 12A `ASSISTS` row (`LEVEL | PEAK | ZEBRA`,
-/// preview-only 44 pt `tactileKey` toggles with `signalAmber` active state). Zero prose
-/// descriptions; resolution/aspect dismiss on selection, assists stay open for multi-toggle.
+/// 16:9 | 1.85:1 | 2.39:1 | 1:1`), the Stage 12A `ASSISTS` row (`LEVEL | PEAK | ZEBRA`,
+/// preview-only 44 pt `tactileKey` toggles with `signalAmber` active state) and the Stage 13A
+/// `OPTICS` row (`HDR | HAIR MATTE`, persisted pro-optics defaults). Zero prose descriptions;
+/// resolution/aspect dismiss on selection, assists/optics stay open for multi-toggle.
 struct FormatPopover: View {
     let appState: AppState
 
@@ -36,6 +37,25 @@ struct FormatPopover: View {
                 ForEach(ViewfinderAssistSettings.Assist.allCases) { assist in
                     assistPill(assist)
                 }
+            }
+            .frame(height: ThemeTokens.Layout.minTouchTarget)
+
+            HStack(spacing: ThemeTokens.Spacing.sm) {
+                rowLabel("OPTICS", accessibilityLabel: "Pro optics")
+                opticsPill(
+                    title: "HDR",
+                    isOn: appState.proOpticsSettings.hdrGainMapEnabled,
+                    accessibilityLabel: "HDR gain map",
+                    hint: "Embeds an ISO 21496-1 HDR gain map in exported photos.",
+                    action: { appState.toggleHDRGainMap() }
+                )
+                opticsPill(
+                    title: "HAIR MATTE",
+                    isOn: appState.proOpticsSettings.hairMatteDefaultEnabled,
+                    accessibilityLabel: "Hair-sharp bokeh matte default",
+                    hint: "Refines hair edges in the depth map on new captures with a lens.",
+                    action: { appState.toggleHairMatteDefaultEnabled() }
+                )
             }
             .frame(height: ThemeTokens.Layout.minTouchTarget)
         }
@@ -142,6 +162,35 @@ struct FormatPopover: View {
         .buttonStyle(CineGlassPressStyle())
         .accessibilityLabel(assist.accessibilityLabel)
         .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(isOn ? [.isSelected] : [])
+    }
+
+    private func opticsPill(
+        title: String,
+        isOn: Bool,
+        accessibilityLabel: String,
+        hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(ThemeTokens.monoDigits(.caption, weight: .semibold))
+                .foregroundStyle(isOn ? ThemeTokens.signalAmber : ThemeTokens.boneWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .ramsTile(
+                    cornerRadius: ThemeTokens.Radius.key,
+                    fill: ThemeTokens.tactileKey,
+                    isActive: isOn,
+                    showsHairline: true
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityHint(hint)
         .accessibilityAddTraits(isOn ? [.isSelected] : [])
     }
 }

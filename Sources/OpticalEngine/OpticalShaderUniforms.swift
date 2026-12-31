@@ -174,6 +174,80 @@ struct CoCUniforms: Sendable, Equatable {
     var extra: SIMD4<UInt32>
 }
 
+/// Mirrors `struct VolumetricMistUniforms` (48 bytes) — Stage 13A physical volumetric mist.
+struct VolumetricMistUniforms: Sendable, Equatable {
+    /// x=workingWidth, y=workingHeight, z=depthWidth, w=depthHeight
+    var image: SIMD4<UInt32>
+    /// x=mistDensity, y=mistStartMeters, z=mistWarmth, w=reserved
+    var params: SIMD4<Float>
+    /// x=reserved, y=reserved, z=reserved, w=reserved
+    var options: SIMD4<Float>
+
+    init(
+        image: SIMD4<UInt32> = .zero,
+        params: SIMD4<Float> = .zero,
+        options: SIMD4<Float> = .zero
+    ) {
+        self.image = image
+        self.params = params
+        self.options = options
+    }
+
+    static func make(
+        workingWidth: Int,
+        workingHeight: Int,
+        depthWidth: Int,
+        depthHeight: Int,
+        density: Float,
+        startMeters: Float,
+        warmth: Float
+    ) -> VolumetricMistUniforms {
+        VolumetricMistUniforms(
+            image: SIMD4<UInt32>(
+                UInt32(clamping: max(workingWidth, 0)),
+                UInt32(clamping: max(workingHeight, 0)),
+                UInt32(clamping: max(depthWidth, 0)),
+                UInt32(clamping: max(depthHeight, 0))
+            ),
+            params: SIMD4<Float>(
+                density.isFinite ? min(max(density, 0), 1) : 0,
+                startMeters.isFinite ? min(max(startMeters, 0.5), 15) : 2.0,
+                warmth.isFinite ? min(max(warmth, -1), 1) : 0,
+                0
+            ),
+            options: .zero
+        )
+    }
+}
+
+/// Mirrors `struct HairMatteFusionUniforms` (32 bytes) — Stage 13A Vision hair matte depth fusion.
+struct HairMatteFusionUniforms: Sendable, Equatable {
+    /// x=width, y=height, z=radius (<=3), w=reserved
+    var image: SIMD4<UInt32>
+    /// x=leakRatio(1.45), y=minAlpha(0.1), z=confidentAlpha(0.5), w=fullAlpha(0.95)
+    var params: SIMD4<Float>
+
+    init(
+        image: SIMD4<UInt32> = .zero,
+        params: SIMD4<Float> = SIMD4<Float>(1.45, 0.1, 0.5, 0.95)
+    ) {
+        self.image = image
+        self.params = params
+    }
+
+    static func make(width: Int, height: Int, radius: Int = 3) -> HairMatteFusionUniforms {
+        HairMatteFusionUniforms(
+            image: SIMD4<UInt32>(
+                UInt32(clamping: max(width, 0)),
+                UInt32(clamping: max(height, 0)),
+                UInt32(clamping: min(max(radius, 1), 3)),
+                0
+            ),
+            params: SIMD4<Float>(1.45, 0.1, 0.5, 0.95)
+        )
+    }
+}
+
 /// Mirrors `struct GuidedDepthUniforms` (64 bytes) — RGB-guided depth upsampler.
 struct GuidedDepthUniforms: Sendable, Equatable {
     /// x=fullWidth, y=fullHeight, z=coarseWidth, w=coarseHeight

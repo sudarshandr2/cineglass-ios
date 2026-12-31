@@ -556,7 +556,10 @@ struct CineGlassGalleryView: View {
             if let sessionId = sessionLinks[asset.localIdentifier]?.sessionId,
                let record = recordBySession[sessionId] {
                 let usesOptical = !CameraNoneSelection.isNone(record.lensId) && record.pipelineMode != .filmOnly
-                requiresDepth = usesOptical && !(depthBySession[sessionId] ?? false)
+                // Stage 13A: Mist lazily requires Depth Pro 2 even when Lens: None; Hair Matte only
+                // runs with an optical lens (strictly bypassed for Lens: None).
+                let needsDepth = usesOptical || record.mistDensity > 0.001
+                requiresDepth = needsDepth && !(depthBySession[sessionId] ?? false)
             }
             return BatchRenderItem(id: asset.localIdentifier, requiresDepth: requiresDepth)
         }

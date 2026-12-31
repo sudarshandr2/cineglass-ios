@@ -41,6 +41,19 @@ struct CoCUniforms {
     uint4 extra;      // x=dilationSearchRadiusTiles, y=histogramBins, z=reserved, w=reserved
 };
 
+// Stage 13A — volumetric mist / haze pass (48 bytes).
+struct VolumetricMistUniforms {
+    uint4 image;    // x=workingWidth, y=workingHeight, z=depthWidth, w=depthHeight
+    float4 params;  // x=mistDensity, y=mistStartMeters, z=mistWarmth, w=reserved
+    float4 options; // x=reserved, y=reserved, z=reserved, w=reserved
+};
+
+// Stage 13A — Vision hair-sharp bokeh matte depth fusion (32 bytes).
+struct HairMatteFusionUniforms {
+    uint4 image;    // x=width, y=height, z=radius (<=3), w=reserved
+    float4 params;  // x=leakRatio(1.45), y=minAlpha(0.1), z=confidentAlpha(0.5), w=fullAlpha(0.95)
+};
+
 // Per-16x16-tile signed CoC bounds (16 bytes).
 struct TileBoundsRecord {
     float4 bounds;    // x=maxBgRadius(px), y=maxFgRadius(px), z=minCoC(px), w=maxCoC(px)

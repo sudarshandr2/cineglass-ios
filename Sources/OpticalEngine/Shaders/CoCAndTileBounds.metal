@@ -204,9 +204,52 @@ kernel void cocSignedKernel(
     // Stage 9B-Fix-3: `u.focus.y` is the soft-knee asymptote (`softMaxCoC`, ~4% of the long edge).
     float softMaxCoCPx = max(u.focus.y, 1e-3f);
     float deadzonePx = max(u.options.w, 0.0f);
+    float cocPx = 0.0f;
+    // Stage 13A: computational Scheimpflug tilt-shift. The reserved CoCUniforms slots carry the
+    // tilt parameters with zero ABI change: image.w = bitcast(tiltStrength), lens.w = tiltAxis
+    // radians, extra.z/extra.w = bitcast(focus point u0/v0). When tiltStrength <= 0.0001 the
+    // branch is skipped entirely, so the flat-plane CoC path is bit-identical to Stage 9B.
+    float tiltStrength = as_type<float>(u.image.w);
+    if (tiltStrength > 0.0001f) {
+        float widthF = float(max(width, 1u));
+        float heightF = float(max(height, 1u));
+        float uNorm = (float(gid.x) + 0.5f) / widthF;
+        float vNorm = (float(gid.y) + 0.5f) / heightF;
+        float u0 = as_type<float>(u.extra.z);
+        float v0 = as_type<float>(u.extra.w);
+        float axisAngle = u.lens.w;
+        float2 axis = float2(cos(axisAngle), sin(axisAngle));
+        float coord = (uNorm - u0) * axis.x + (vNorm - v0) * axis.y;
+        float invZ_pixel = 1.0f / max(depthM, 0.05f);
+        float invZ_focus = 1.0f / max(focusM, 0.05f);
+        // Real-device fix: unclamped signed diopter space. Negative image-space diopters are
+        // valid (focused past infinity) so distant landscapes defocus symmetrically on BOTH sides
+        // of the tilted plane while pixels on the plane (invZ_pixel == invZ_plane) stay exact 0.
+        float invZ_plane = invZ_focus + tiltStrength * 5.0f * coord;
+        float deltaDiopter = invZ_pixel - invZ_plane;
+        if (nEq > 1e-6f && focalMM > 1e-6f) {
+            float fMeters = focalMM / 1000.0f;
+            float denom = 1.0f - fMeters * invZ_focus;
+            if (denom > 1e-6f) {
+                // Exact thin-lens signed CoC scaling: -(f^2 / (N * (1 - f/Z_focus))) * delta
+                // (focalMM in mm, deltaDiopter in 1/m, result in mm), then sensor-to-pixel width.
+                float cocMM = -(focalMM * focalMM) / (nEq * 1000.0f * denom) * deltaDiopter;
+                float linearPx = cocMM * float(width) / 36.0f;
+                if (isfinite(linearPx)) {
+                    float magnitude = max(fabs(linearPx) - deadzonePx, 0.0f);
+                    float compressed = softMaxCoCPx * tanh(magnitude / softMaxCoCPx);
+                    cocPx = (linearPx < 0.0f) ? -compressed : compressed;
+                    if (!isfinite(cocPx)) {
+                        cocPx = 0.0f;
+                    }
+                }
+            }
+        }
+        cocTexture.write(float4(cocPx, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
     float zfMM = focusM * 1000.0f;
     float zMM = depthM * 1000.0f;
-    float cocPx = 0.0f;
     if (nEq > 1e-6f && focalMM > 1e-6f && zfMM > focalMM + 1e-6f && zMM > 1e-6f) {
         // Linear in the focus-relative disparity delta = (1/z_f - 1/z):
         //   (z - z_f)/z = z_f * delta,  CoC_mm = f²/(N(z_f - f)) * z_f * delta.

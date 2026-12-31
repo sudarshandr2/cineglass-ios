@@ -62,6 +62,8 @@ final class AppState {
     var showsRuleOfThirds = false
     /// Stage 12A persisted preview-only assists (horizon level / focus peaking / zebras; all off).
     var assistSettings: ViewfinderAssistSettings = ViewfinderAssistSettings.load()
+    /// Stage 13A persisted pro-optics defaults (HDR gain map + headroom + hair matte default).
+    var proOpticsSettings: ProOpticsSettings = ProOpticsSettings.load()
     /// Stage 12A active film engine mirrored from UserDefaults for live Spectral LUT parity.
     var filmEngineVersion: FilmEngineVersion = FilmEngineVersion.current
     /// Stage 12A lifecycle-gated CoreMotion horizon level monitor.
@@ -933,10 +935,43 @@ final class AppState {
         setAssist(assist, enabled: !assistSettings.isEnabled(assist))
     }
 
+    // MARK: - Stage 13A pro optics settings (HDR gain map / hair matte default)
+
+    func setHDRGainMapEnabled(_ enabled: Bool) {
+        guard proOpticsSettings.hdrGainMapEnabled != enabled else { return }
+        proOpticsSettings.hdrGainMapEnabled = enabled
+        ProOpticsSettings.save(proOpticsSettings)
+        haptics.play(.manualTick)
+    }
+
+    func toggleHDRGainMap() {
+        setHDRGainMapEnabled(!proOpticsSettings.hdrGainMapEnabled)
+    }
+
+    func setHairMatteDefaultEnabled(_ enabled: Bool) {
+        guard proOpticsSettings.hairMatteDefaultEnabled != enabled else { return }
+        proOpticsSettings.hairMatteDefaultEnabled = enabled
+        ProOpticsSettings.save(proOpticsSettings)
+        haptics.play(.manualTick)
+    }
+
+    func toggleHairMatteDefaultEnabled() {
+        setHairMatteDefaultEnabled(!proOpticsSettings.hairMatteDefaultEnabled)
+    }
+
+    func setHDRHeadroomStops(_ stops: Float) {
+        let sanitized = ProOpticsSettings.sanitizedHeadroom(stops)
+        guard proOpticsSettings.hdrHeadroomStops != sanitized else { return }
+        proOpticsSettings.hdrHeadroomStops = sanitized
+        ProOpticsSettings.save(proOpticsSettings)
+        haptics.play(.manualTick)
+    }
+
     /// Reloads persisted Settings / FormatPopover values after the Settings sheet closes so the
-    /// live configuration (film engine + assists) updates immediately.
+    /// live configuration (film engine + assists + pro optics) updates immediately.
     func reloadPersistedSettings() {
         assistSettings = ViewfinderAssistSettings.load()
+        proOpticsSettings = ProOpticsSettings.load()
         filmEngineVersion = FilmEngineVersion.current
         syncHorizonLevelMonitor()
     }
@@ -1100,6 +1135,7 @@ final class AppState {
         let filmOverrides: LabTimingOverrides
         let filmEditSidecar: FilmEditSidecar
         let quickPreviewJPEGData: Data?
+        let proOptics: ProOpticsSettings
     }
 
     /// Canonical `FramingGeometry` for a captured payload (single source of truth shared with the
@@ -2609,6 +2645,7 @@ final class AppState {
         shutterGeneration += 1
         let shutterGen = shutterGeneration
         let tapTime = ContinuousClock.now
+        let proOpticsSnapshot = proOpticsSettings
         let mode = captureMode
         let activeCameraMode = cameraMode
         let resolution = effectiveCaptureResolution
@@ -2721,7 +2758,8 @@ final class AppState {
                     manualFocusDistanceMeters: manualFocusSnapshot,
                     filmOverrides: overridesSnapshot,
                     filmEditSidecar: sidecarSnapshot,
-                    quickPreviewJPEGData: quickPreview
+                    quickPreviewJPEGData: quickPreview,
+                    proOptics: proOpticsSnapshot
                 )
                 // Stage 9C: unlock the shutter immediately (< 250 ms after capture:photo-ok)
                 // before spilling the payload to disk and enqueueing the background render.
@@ -3139,7 +3177,14 @@ final class AppState {
             physicalCameraBaseFocalMm: framing.physicalBaseFocalMm,
             cropZoomFactor: framing.cropZoomFactor,
             sidecars: sidecars,
-            capturedAt: payload.metadata.timestamp
+            capturedAt: payload.metadata.timestamp,
+            hairMatteEnabled: context.lens != nil && context.proOptics.hairMatteDefaultEnabled,
+            mistDensity: 0.0,
+            mistStartMeters: 2.0,
+            mistWarmth: 0.0,
+            tiltStrength: 0.0,
+            tiltAxisDegrees: 0.0,
+            hdrGainMapEnabled: context.proOptics.hdrGainMapEnabled
         )
     }
 
@@ -3218,7 +3263,15 @@ final class AppState {
             fullFrameFocalLength35mm: framing.physicalBaseFocalMm,
             applyOptical: applyOptical,
             applyFilm: applyFilm,
-            filmEngineVersion: FilmEngineVersion.current
+            filmEngineVersion: FilmEngineVersion.current,
+            hairMatteEnabled: applyOptical && context.proOptics.hairMatteDefaultEnabled,
+            mistDensity: 0.0,
+            mistStartMeters: 2.0,
+            mistWarmth: 0.0,
+            tiltStrength: 0.0,
+            tiltAxisDegrees: 0.0,
+            hdrGainMapEnabled: context.proOptics.hdrGainMapEnabled,
+            hdrHeadroomStops: context.proOptics.hdrHeadroomStops
         )
         // Scope the full-resolution render result inside this block so its 48 MP Metal textures
         // (rgba32 linear + rgba16 display ≈ 765 MB) are released before the session persist and
@@ -3416,7 +3469,14 @@ final class AppState {
                 aspectRatio: framing.aspectRatio,
                 captureOrientation: framing.orientation,
                 captureMode: context.mode,
-                cameraMode: context.cameraMode
+                cameraMode: context.cameraMode,
+                hairMatteEnabled: lensID != CameraNoneSelection.id && context.proOptics.hairMatteDefaultEnabled,
+                mistDensity: 0.0,
+                mistStartMeters: 2.0,
+                mistWarmth: 0.0,
+                tiltStrength: 0.0,
+                tiltAxisDegrees: 0.0,
+                hdrGainMapEnabled: context.proOptics.hdrGainMapEnabled
             )
             recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
         } catch {
@@ -3439,7 +3499,14 @@ final class AppState {
                     aspectRatio: framing.aspectRatio,
                     captureOrientation: framing.orientation,
                     captureMode: context.mode,
-                    cameraMode: context.cameraMode
+                    cameraMode: context.cameraMode,
+                    hairMatteEnabled: lensID != CameraNoneSelection.id && context.proOptics.hairMatteDefaultEnabled,
+                    mistDensity: 0.0,
+                    mistStartMeters: 2.0,
+                    mistWarmth: 0.0,
+                    tiltStrength: 0.0,
+                    tiltAxisDegrees: 0.0,
+                    hdrGainMapEnabled: context.proOptics.hdrGainMapEnabled
                 )
                 recordCompletedCaptureSession(sequence: context.sequence, sessionId: record.id)
             } catch {
@@ -3510,7 +3577,15 @@ final class AppState {
                 lensNativeGuide: framing.lensNativeGuide,
                 captureOrientation: framing.orientation,
                 focusPointNormalized: nil,
-                fullFrameFocalLength35mm: framing.physicalBaseFocalMm
+                fullFrameFocalLength35mm: framing.physicalBaseFocalMm,
+                hairMatteEnabled: false,
+                mistDensity: 0.0,
+                mistStartMeters: 2.0,
+                mistWarmth: 0.0,
+                tiltStrength: 0.0,
+                tiltAxisDegrees: 0.0,
+                hdrGainMapEnabled: context.proOptics.hdrGainMapEnabled,
+                hdrHeadroomStops: context.proOptics.hdrHeadroomStops
             )
             // Scope the render result so its full-resolution Metal textures are released before
             // session persistence and the PhotoKit save.

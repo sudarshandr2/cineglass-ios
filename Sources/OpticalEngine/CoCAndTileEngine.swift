@@ -60,6 +60,10 @@ struct CoCRequest: Sendable, Equatable {
     /// `coc:post-tiles` sub-stage breadcrumbs. Enabled only for `.fullCinemaExport` renders so
     /// Darkroom preview scrubbing stays quiet.
     let logsSubStages: Bool
+    /// Stage 13A: computational Scheimpflug tilt-shift strength (`0...1`; `0` = flat focus plane).
+    let tiltStrength: Float
+    /// Stage 13A: tilt-shift plane axis in degrees (`-90...90`; 0 = horizontal u axis).
+    let tiltAxisDegrees: Float
 
     init(
         lens: LensProfile,
@@ -70,7 +74,9 @@ struct CoCRequest: Sendable, Equatable {
         manualFocalLengthMM: Double? = nil,
         maxCoCPx: Double? = nil,
         tileSize: Int = 16,
-        logsSubStages: Bool = false
+        logsSubStages: Bool = false,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0
     ) {
         self.lens = lens
         self.aperture = aperture
@@ -81,6 +87,8 @@ struct CoCRequest: Sendable, Equatable {
         self.maxCoCPx = maxCoCPx
         self.tileSize = tileSize
         self.logsSubStages = logsSubStages
+        self.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        self.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
     }
 }
 
@@ -268,13 +276,12 @@ actor CoCAndTileEngine {
             throw CoCAndTileError.invalidInput("Equivalent focal length must be positive.")
         }
         let equivalentAperture: Double
-        let apertureFactor: Double
         do {
             equivalentAperture = try SignedCoCMath.equivalentAperture(
                 lens: lens,
                 aperture: request.aperture
             )
-            apertureFactor = try SignedCoCMath.apertureFactor(
+            _ = try SignedCoCMath.apertureFactor(
                 lens: lens,
                 aperture: request.aperture
             )
@@ -311,6 +318,16 @@ actor CoCAndTileEngine {
             64
         )
 
+        // Stage 13A: pack the tilt-shift parameters into the reserved CoCUniforms slots so the
+        // 96-byte Metal ABI stays untouched. When `tiltStrength <= 0` all reserved slots stay 0
+        // (bit-identical to the flat-plane path).
+        let tiltActive = request.tiltStrength > 1e-4
+        let tiltAxisRadians = Float(request.tiltAxisDegrees * .pi / 180.0)
+        // The tilted focal plane pivots through the active focus tap (same normalized pivot used
+        // by Stage 6 focus selection).
+        let focusU0 = (Float(max(tapX, 0)) + 0.5) / Float(max(width, 1))
+        let focusV0 = (Float(max(tapY, 0)) + 0.5) / Float(max(height, 1))
+
         func makeUniforms(
             focusMeters: Double,
             guideScale: Float,
@@ -321,7 +338,7 @@ actor CoCAndTileEngine {
                     UInt32(width),
                     UInt32(height),
                     UInt32(tileSize),
-                    0
+                    tiltActive ? request.tiltStrength.bitPattern : 0
                 ),
                 tap: SIMD4<UInt32>(
                     UInt32(max(tapX, 0)),
@@ -339,7 +356,7 @@ actor CoCAndTileEngine {
                     Float(focalMM),
                     Float(equivalentAperture),
                     Float(physicalAperture),
-                    Float(apertureFactor)
+                    tiltActive ? tiltAxisRadians : 0
                 ),
                 options: SIMD4<Float>(
                     Float(Self.bilateralSigmaS),
@@ -350,8 +367,8 @@ actor CoCAndTileEngine {
                 extra: SIMD4<UInt32>(
                     UInt32(searchRadiusTiles),
                     UInt32(Self.histogramBins),
-                    0,
-                    0
+                    tiltActive ? focusU0.bitPattern : 0,
+                    tiltActive ? focusV0.bitPattern : 0
                 )
             )
         }

@@ -61,6 +61,12 @@ final class DarkroomState {
         var lab: FilmLabSettings
         var aspectRatio: AspectRatioOption
         var exportOrientation: CameraInterfaceOrientation
+        var hairMatteEnabled: Bool
+        var mistDensity: Float
+        var mistStartMeters: Float
+        var mistWarmth: Float
+        var tiltStrength: Float
+        var tiltAxisDegrees: Float
     }
 
     /// Snapshot of the edit parameters at the moment the photo was opened (persisted record or
@@ -74,6 +80,13 @@ final class DarkroomState {
         var pipelineMode: PipelineMode
         var lab: FilmLabSettings
         var aspectRatio: AspectRatioOption
+        var hairMatteEnabled: Bool
+        var mistDensity: Float
+        var mistStartMeters: Float
+        var mistWarmth: Float
+        var tiltStrength: Float
+        var tiltAxisDegrees: Float
+        var hdrGainMapEnabled: Bool
     }
 
     // MARK: - Dependencies
@@ -184,6 +197,17 @@ final class DarkroomState {
     var selectedAspectRatio: AspectRatioOption = .native
     /// Orientation assumed when resolving the orientation-aware export crop.
     var exportOrientation: CameraInterfaceOrientation = .portrait
+    /// Stage 13A: Vision hair-sharp bokeh matte (per photo; strictly false when Lens: None).
+    var hairMatteEnabled = false
+    /// Stage 13A: physical volumetric mist density (`0...1`), start plane (m), warmth (`-1...1`).
+    var mistDensity: Float = 0.0
+    var mistStartMeters: Float = 2.0
+    var mistWarmth: Float = 0.0
+    /// Stage 13A: computational Scheimpflug tilt-shift strength (`0...1`) and axis degrees (`-90...90`).
+    var tiltStrength: Float = 0.0
+    var tiltAxisDegrees: Float = 0.0
+    /// Stage 13A: per-photo ISO 21496-1 HDR gain map export flag.
+    var hdrGainMapEnabled = false
 
     // MARK: - Preview / export state
 
@@ -369,7 +393,13 @@ final class DarkroomState {
             pipelineMode: pipelineMode,
             lab: effectiveLabSettings,
             aspectRatio: selectedAspectRatio,
-            exportOrientation: exportOrientation
+            exportOrientation: exportOrientation,
+            hairMatteEnabled: hairMatteEnabled,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            tiltStrength: tiltStrength,
+            tiltAxisDegrees: tiltAxisDegrees
         )
     }
 
@@ -382,6 +412,13 @@ final class DarkroomState {
         if selectedFilmStockId != baseline.filmStockId { return true }
         if pipelineMode != baseline.pipelineMode { return true }
         if selectedAspectRatio != baseline.aspectRatio { return true }
+        if hairMatteEnabled != baseline.hairMatteEnabled { return true }
+        if abs(mistDensity - baseline.mistDensity) > 1e-4 { return true }
+        if abs(mistStartMeters - baseline.mistStartMeters) > 1e-4 { return true }
+        if abs(mistWarmth - baseline.mistWarmth) > 1e-4 { return true }
+        if abs(tiltStrength - baseline.tiltStrength) > 1e-4 { return true }
+        if abs(tiltAxisDegrees - baseline.tiltAxisDegrees) > 1e-4 { return true }
+        if hdrGainMapEnabled != baseline.hdrGainMapEnabled { return true }
         return effectiveLabSettings != baseline.lab
     }
 
@@ -399,7 +436,14 @@ final class DarkroomState {
             filmStockId: selectedFilmStockId,
             pipelineMode: pipelineMode,
             lab: effectiveLabSettings,
-            aspectRatio: selectedAspectRatio
+            aspectRatio: selectedAspectRatio,
+            hairMatteEnabled: hairMatteEnabled,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            tiltStrength: tiltStrength,
+            tiltAxisDegrees: tiltAxisDegrees,
+            hdrGainMapEnabled: hdrGainMapEnabled
         )
     }
 
@@ -419,6 +463,13 @@ final class DarkroomState {
         selectedFilmStockId = baseline.filmStockId
         pipelineMode = baseline.pipelineMode
         selectedAspectRatio = baseline.aspectRatio
+        hairMatteEnabled = baseline.hairMatteEnabled && selectedLens != nil
+        mistDensity = baseline.mistDensity
+        mistStartMeters = baseline.mistStartMeters
+        mistWarmth = baseline.mistWarmth
+        tiltStrength = baseline.tiltStrength
+        tiltAxisDegrees = baseline.tiltAxisDegrees
+        hdrGainMapEnabled = baseline.hdrGainMapEnabled
         applyLabSettings(baseline.lab)
         refreshDerivedDepthView()
         refreshFocusDistanceFromDepth()
@@ -680,6 +731,13 @@ final class DarkroomState {
         sceneIlluminantKelvinOverride = nil
         selectedAspectRatio = .native
         exportOrientation = .portrait
+        hairMatteEnabled = false
+        mistDensity = 0.0
+        mistStartMeters = 2.0
+        mistWarmth = 0.0
+        tiltStrength = 0.0
+        tiltAxisDegrees = 0.0
+        hdrGainMapEnabled = false
         activeTab = .film
         isCompareEnabled = false
         isDepthMapViewEnabled = false
@@ -847,6 +905,13 @@ final class DarkroomState {
         cameraMode = record.cameraMode
         selectedAspectRatio = record.aspectRatio
         exportOrientation = record.captureOrientation
+        hairMatteEnabled = record.hairMatteEnabled && selectedLens != nil
+        mistDensity = record.mistDensity
+        mistStartMeters = record.mistStartMeters
+        mistWarmth = record.mistWarmth
+        tiltStrength = record.tiltStrength
+        tiltAxisDegrees = record.tiltAxisDegrees
+        hdrGainMapEnabled = record.hdrGainMapEnabled || ProOpticsSettings.load().hdrGainMapEnabled
         sceneIlluminantKelvinOverride = record.labTimingOverrides.sceneIlluminantKelvinOverride.map(Double.init)
         applyLabSettings(FilmLabSettings(record.labTimingOverrides))
         // Re-estimate a heuristic-plane cache when Depth Pro 2 has since been installed.
@@ -979,6 +1044,8 @@ final class DarkroomState {
     func selectLensNone() {
         guard selectedLensId != CameraNoneSelection.id else { return }
         selectedLensId = CameraNoneSelection.id
+        // Hair matte is strictly bypassed when Lens: None.
+        hairMatteEnabled = false
         refreshDerivedDepthView()
         haptics.play(.manualTick)
     }
@@ -1216,6 +1283,13 @@ final class DarkroomState {
         }
         pipelineMode = recipe.pipelineMode
         applyLabSettings(FilmLabSettings(recipe.labTimingOverrides))
+        hairMatteEnabled = (recipe.hairMatteEnabled ?? false) && selectedLens != nil
+        mistDensity = recipe.mistDensity ?? 0.0
+        mistStartMeters = recipe.mistStartMeters ?? 2.0
+        mistWarmth = recipe.mistWarmth ?? 0.0
+        tiltStrength = recipe.tiltStrength ?? 0.0
+        tiltAxisDegrees = recipe.tiltAxisDegrees ?? 0.0
+        hdrGainMapEnabled = recipe.hdrGainMapEnabled ?? false
         haptics.play(.lensDetent)
     }
 
@@ -1230,7 +1304,13 @@ final class DarkroomState {
             lensProfileId: selectedLensId,
             aperture: aperture,
             aspect: selectedAspectRatio,
-            toneSettings: CopiedLookToneSettings(lab)
+            toneSettings: CopiedLookToneSettings(lab),
+            tiltStrength: tiltStrength,
+            tiltAxisDegrees: tiltAxisDegrees,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            hairMatteEnabled: hairMatteEnabled && selectedLens != nil
         )
     }
 
@@ -1293,7 +1373,14 @@ final class DarkroomState {
                 aperture: aperture,
                 filmStockId: selectedFilmStockId,
                 labTimingOverrides: effectiveLabSettings.toOverrides(),
-                pipelineMode: pipelineMode
+                pipelineMode: pipelineMode,
+                hairMatteEnabled: hairMatteEnabled && selectedLens != nil,
+                mistDensity: mistDensity,
+                mistStartMeters: mistStartMeters,
+                mistWarmth: mistWarmth,
+                tiltStrength: tiltStrength,
+                tiltAxisDegrees: tiltAxisDegrees,
+                hdrGainMapEnabled: hdrGainMapEnabled
             )
             recipes = await presetStore.listRecipes()
             errorMessage = nil
@@ -1475,7 +1562,15 @@ final class DarkroomState {
                 captureOrientation: importOrientation,
                 focusPoint: restoredPayload?.focusPoint,
                 captureMode: restoredPayload?.captureMode,
-                cameraMode: (restoredPayload?.captureMode).map(CameraMode.init(legacyProcessingMode:))
+                cameraMode: (restoredPayload?.captureMode).map(CameraMode.init(legacyProcessingMode:)),
+                hairMatteEnabled: restoredPayload?.hairMatteEnabled
+                    ?? (ProOpticsSettings.load().hairMatteDefaultEnabled && lensResolution.lens != nil),
+                mistDensity: restoredPayload?.mistDensity ?? 0.0,
+                mistStartMeters: restoredPayload?.mistStartMeters ?? 2.0,
+                mistWarmth: restoredPayload?.mistWarmth ?? 0.0,
+                tiltStrength: restoredPayload?.tiltStrength ?? 0.0,
+                tiltAxisDegrees: restoredPayload?.tiltAxisDegrees ?? 0.0,
+                hdrGainMapEnabled: restoredPayload?.hdrGainMapEnabled ?? ProOpticsSettings.load().hdrGainMapEnabled
             )
             guard importGeneration == openGeneration, !Task.isCancelled else { return }
             if let assetIdentifier {
@@ -1593,7 +1688,14 @@ final class DarkroomState {
             physicalCameraBaseFocalMm: physicalBase,
             cropZoomFactor: capturedCropZoomFactor,
             sidecars: sidecars,
-            capturedAt: activeRecord?.createdAt
+            capturedAt: activeRecord?.createdAt,
+            hairMatteEnabled: hairMatteEnabled && selectedLens != nil,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            tiltStrength: tiltStrength,
+            tiltAxisDegrees: tiltAxisDegrees,
+            hdrGainMapEnabled: hdrGainMapEnabled
         )
     }
 
@@ -1804,7 +1906,14 @@ final class DarkroomState {
                 pipelineMode: pipelineMode,
                 previewJPEGData: previewData,
                 aspectRatio: selectedAspectRatio,
-                depthTelemetry: recordedDepthTelemetry
+                depthTelemetry: recordedDepthTelemetry,
+                hairMatteEnabled: hairMatteEnabled && selectedLens != nil,
+                mistDensity: mistDensity,
+                mistStartMeters: mistStartMeters,
+                mistWarmth: mistWarmth,
+                tiltStrength: tiltStrength,
+                tiltAxisDegrees: tiltAxisDegrees,
+                hdrGainMapEnabled: hdrGainMapEnabled
             )
             guard sessionId == activeSessionId else { return }
             activeRecord = updated
@@ -2004,7 +2113,8 @@ final class DarkroomState {
                 printerLights: printerLights,
                 lensIdOverride: isLensNoneSelected ? CameraNoneSelection.id : nil,
                 filmStockIdOverride: isFilmNoneSelected ? CameraNoneSelection.id : nil,
-                printStockOverride: isFilmNoneSelected ? CameraNoneSelection.displayName : nil
+                printStockOverride: isFilmNoneSelected ? CameraNoneSelection.displayName : nil,
+                gainMap: result.hdrGainMap
             )
             exportProgress = .savingPhase
             ActionBreadcrumb.write("export:save")
@@ -2097,7 +2207,8 @@ final class DarkroomState {
         printerLights: SIMD3<Float> = SIMD3<Float>(25, 25, 25),
         lensIdOverride: String? = nil,
         filmStockIdOverride: String? = nil,
-        printStockOverride: String? = nil
+        printStockOverride: String? = nil,
+        gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let tag = FilmExifTag(
             lensId: lensIdOverride ?? lens.id,
@@ -2109,7 +2220,12 @@ final class DarkroomState {
         // Darkroom export is written as a Display P3 JPEG: `PHContentEditingOutput.renderedContentURL`
         // only accepts JPEG (PhotoKit rejects HEIC with error 3300).
         if let p3 = PhotoKitSaver.makeDisplayP3Image(from: result.cgImage) {
-            return try PhotoKitSaver.encodeJPEGWithMetadata(p3, metadata: metadata, filmTag: tag)
+            return try PhotoKitSaver.encodeJPEGWithMetadata(
+                p3,
+                metadata: metadata,
+                filmTag: tag,
+                gainMap: gainMap
+            )
         }
         if let encoded = result.encodedData, !encoded.isEmpty {
             return encoded
@@ -2209,7 +2325,15 @@ final class DarkroomState {
             fullFrameFocalLength35mm: activeRecord?.physicalCameraBaseFocalMm,
             applyOptical: flags.applyOptical,
             applyFilm: flags.applyFilm,
-            filmEngineVersion: FilmEngineVersion.current
+            filmEngineVersion: FilmEngineVersion.current,
+            hairMatteEnabled: hairMatteEnabled && flags.applyOptical,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            tiltStrength: flags.applyOptical ? tiltStrength : 0.0,
+            tiltAxisDegrees: tiltAxisDegrees,
+            hdrGainMapEnabled: hdrGainMapEnabled,
+            hdrHeadroomStops: ProOpticsSettings.load().hdrHeadroomStops
         )
     }
 

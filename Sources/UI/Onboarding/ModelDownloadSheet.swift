@@ -41,6 +41,8 @@ struct ModelDownloadSheet: View {
     @State private var developerHUDEnabled = DeveloperHUDSetting.isEnabled()
     /// Stage 12A preview-only viewfinder assists (persisted, all default OFF).
     @State private var assistSettings = ViewfinderAssistSettings.load()
+    /// Stage 13A pro-optics defaults (HDR gain map + headroom stops + hair matte default).
+    @State private var proOpticsSettings = ProOpticsSettings.load()
 
     private enum ScrollAnchor: Hashable {
         case advanced
@@ -101,6 +103,9 @@ struct ModelDownloadSheet: View {
         }
         .onChange(of: assistSettings) { _, newValue in
             ViewfinderAssistSettings.save(newValue)
+        }
+        .onChange(of: proOpticsSettings) { _, newValue in
+            ProOpticsSettings.save(newValue)
         }
         .onChange(of: installer.downloadURLString) { _, _ in
             importErrorMessage = nil
@@ -494,9 +499,97 @@ struct ModelDownloadSheet: View {
                 depthEngineBlock
                 rowSeparator.padding(.leading, 16)
                 detailLevelBlock
+                rowSeparator.padding(.leading, 16)
+                hdrGainMapBlock
+                rowSeparator.padding(.leading, 16)
+                hairMatteDefaultRow
             }
             .settingsCard()
         }
+    }
+
+    // MARK: - Stage 13A pro optics (HDR gain map / hair matte default)
+
+    private var hdrGainMapBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $proOpticsSettings.hdrGainMapEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("HDR Gain Map")
+                        .font(.body)
+                        .foregroundStyle(ThemeTokens.boneWhite)
+                    Text("Embeds an ISO 21496-1 gain map in full exports; the SDR base stays exact.")
+                        .font(.footnote)
+                        .foregroundStyle(ThemeTokens.graphite)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(ThemeTokens.signalAmber)
+            .frame(minHeight: Self.controlHeight)
+            .accessibilityLabel("HDR Gain Map")
+            .accessibilityValue(proOpticsSettings.hdrGainMapEnabled ? "On" : "Off")
+            .accessibilityHint("Embeds an ISO 21496-1 gain map in full exports; the SDR base stays exact.")
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Headroom")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    ForEach(ProOpticsSettings.headroomChoices, id: \.self) { stops in
+                        headroomPill(stops)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func headroomPill(_ stops: Float) -> some View {
+        let isSelected = abs(proOpticsSettings.hdrHeadroomStops - stops) < 0.01
+        let label = String(format: "%.1f stops", stops)
+        return Button {
+            proOpticsSettings.hdrHeadroomStops = stops
+        } label: {
+            Text(label)
+                .font(ThemeTokens.monoDigits(.footnote, weight: .semibold))
+                .foregroundStyle(isSelected ? ThemeTokens.signalAmber : ThemeTokens.boneWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
+                .ramsTile(
+                    cornerRadius: ThemeTokens.Radius.key,
+                    fill: ThemeTokens.tactileKey,
+                    isActive: isSelected,
+                    showsHairline: true
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel(label)
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private var hairMatteDefaultRow: some View {
+        Toggle(isOn: $proOpticsSettings.hairMatteDefaultEnabled) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Hair-Sharp Bokeh Matte")
+                    .font(.body)
+                    .foregroundStyle(ThemeTokens.boneWhite)
+                Text("Default for new captures; refines hair edges on the depth map when a lens is mounted.")
+                    .font(.footnote)
+                    .foregroundStyle(ThemeTokens.graphite)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(ThemeTokens.signalAmber)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: Self.controlHeight)
+        .accessibilityLabel("Hair-Sharp Bokeh Matte")
+        .accessibilityValue(proOpticsSettings.hairMatteDefaultEnabled ? "On" : "Off")
+        .accessibilityHint("Default for new captures; refines hair edges on the depth map when a lens is mounted.")
     }
 
     private var hairRefinementRow: some View {

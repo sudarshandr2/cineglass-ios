@@ -38,6 +38,14 @@ struct CopiedLook: Equatable, Sendable, Codable {
     let aperture: Double
     let aspect: AspectRatioOption
     let toneSettings: CopiedLookToneSettings
+    /// Stage 13A: Lens category carries Tilt-Shift (`tiltStrength` / `tiltAxisDegrees`).
+    let tiltStrength: Float
+    let tiltAxisDegrees: Float
+    /// Stage 13A: Tone/Depth category carries Mist + Hair Matte.
+    let mistDensity: Float
+    let mistStartMeters: Float
+    let mistWarmth: Float
+    let hairMatteEnabled: Bool
 
     init(
         filmStockId: String,
@@ -45,7 +53,13 @@ struct CopiedLook: Equatable, Sendable, Codable {
         lensProfileId: String,
         aperture: Double,
         aspect: AspectRatioOption,
-        toneSettings: CopiedLookToneSettings
+        toneSettings: CopiedLookToneSettings,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        hairMatteEnabled: Bool = false
     ) {
         self.filmStockId = filmStockId
         self.filmSettings = filmSettings
@@ -53,6 +67,12 @@ struct CopiedLook: Equatable, Sendable, Codable {
         self.aperture = aperture.isFinite ? aperture : 2.8
         self.aspect = aspect
         self.toneSettings = toneSettings
+        self.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        self.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
+        self.mistDensity = mistDensity.isFinite ? min(max(mistDensity, 0.0), 1.0) : 0.0
+        self.mistStartMeters = mistStartMeters.isFinite ? min(max(mistStartMeters, 0.5), 15.0) : 2.0
+        self.mistWarmth = mistWarmth.isFinite ? min(max(mistWarmth, -1.0), 1.0) : 0.0
+        self.hairMatteEnabled = hairMatteEnabled
     }
 }
 
@@ -75,6 +95,12 @@ struct CopiedLookState: Equatable, Sendable {
     var aperture: Double
     var aspect: AspectRatioOption
     var lab: FilmLabSettings
+    var tiltStrength: Float = 0.0
+    var tiltAxisDegrees: Float = 0.0
+    var mistDensity: Float = 0.0
+    var mistStartMeters: Float = 2.0
+    var mistWarmth: Float = 0.0
+    var hairMatteEnabled: Bool = false
 }
 
 extension CopiedLook {
@@ -109,11 +135,19 @@ extension CopiedLook {
                 result.aperture = min(max(aperture, range.lowerBound), range.upperBound)
                 result.aspect = aspect
             }
+            // Lens category copies Tilt-Shift (independent of which lens is mounted).
+            result.tiltStrength = tiltStrength
+            result.tiltAxisDegrees = tiltAxisDegrees
         }
         if categories.contains(.tone) {
             result.lab.negativeExposureEV = toneSettings.negativeExposureEV
             result.lab.printerLights = toneSettings.printerLights
             result.lab.printContrast = toneSettings.printContrast
+            // Tone/Depth category copies Mist + Hair Matte.
+            result.mistDensity = mistDensity
+            result.mistStartMeters = mistStartMeters
+            result.mistWarmth = mistWarmth
+            result.hairMatteEnabled = hairMatteEnabled
         }
         return result
     }

@@ -8,6 +8,8 @@ enum ViewfinderElementID: String, Sendable, CaseIterable {
     case modeSwitch
     /// Center optical format button (resolution + aspect popover trigger).
     case formatPickerPill
+    /// Stage 13A quiet 44 pt HDR gain map toggle pill.
+    case hdrToggle
     case flashButton
     case settingsButton
 

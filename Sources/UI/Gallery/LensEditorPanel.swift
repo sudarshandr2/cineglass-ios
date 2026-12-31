@@ -1,15 +1,34 @@
 import SwiftUI
 
-/// Gallery Photo Mode `Lens` tab: clean matte lens cards (`None` strictly first, tabular focal
-/// length + max aperture + concise name — no cramped cartoon barrels), the canonical precision
-/// aperture ruler, an aspect-ratio pill row and the pipeline mode menu.
+/// Gallery Photo Mode `Lens` tab: `Lens | Tilt-Shift` sub-pills. `Lens` holds clean matte lens
+/// cards (`None` strictly first, tabular focal length + max aperture + concise name — no cramped
+/// cartoon barrels), the canonical precision aperture ruler, an aspect-ratio pill row and the
+/// pipeline mode menu. `Tilt-Shift` (Stage 13A) holds computational Scheimpflug TILT / AXIS
+/// sliders with a degree readout and double-tap reset (disabled when `Lens: None`).
 struct LensEditorPanel: View {
+    private enum SubTab: String, CaseIterable, Identifiable {
+        case lens
+        case tiltShift
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .lens: "Lens"
+            case .tiltShift: "Tilt-Shift"
+            }
+        }
+    }
+
     @Bindable var darkroom: DarkroomState
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var subTab: SubTab = .lens
 
     private let cardWidth: CGFloat = 104
     private let cardHeight: CGFloat = 56
+
+    private var lens: LensProfile? { darkroom.selectedLens }
 
     private var orderedLenses: [LensProfile] {
         darkroom.lensCatalog.sorted { lhs, rhs in
@@ -21,6 +40,27 @@ struct LensEditorPanel: View {
     }
 
     var body: some View {
+        VStack(spacing: ThemeTokens.Spacing.xs) {
+            GallerySubTabBar(
+                titles: SubTab.allCases.map(\.title),
+                selectedIndex: SubTab.allCases.firstIndex(of: subTab) ?? 0
+            ) { index in
+                let tab = SubTab.allCases[index]
+                guard tab != subTab else { return }
+                subTab = tab
+            }
+            switch subTab {
+            case .lens:
+                lensContent
+            case .tiltShift:
+                tiltShiftContent
+            }
+        }
+    }
+
+    // MARK: - Lens
+
+    private var lensContent: some View {
         VStack(spacing: ThemeTokens.Spacing.xs) {
             lensStrip
             GalleryApertureRuler(darkroom: darkroom)
@@ -134,6 +174,66 @@ struct LensEditorPanel: View {
             isValid: isValid,
             animated: animated,
             reduceMotion: reduceMotion
+        )
+    }
+
+    // MARK: - Tilt-Shift (Stage 13A)
+
+    private var tiltShiftContent: some View {
+        let isAvailable = lens != nil
+        let isActive = isAvailable && darkroom.tiltStrength > 1e-4
+        return VStack(alignment: .leading, spacing: ThemeTokens.Spacing.xs) {
+            GalleryDeckHeaderRow(
+                title: "SCHEIMPFLUG TILT-SHIFT",
+                readout: tiltReadout,
+                readoutColor: isActive ? ThemeTokens.boneWhite : ThemeTokens.graphite
+            )
+            GalleryProSlider(
+                title: "TILT",
+                valueText: String(format: "%.2f", darkroom.tiltStrength),
+                value: tiltStrengthBinding,
+                range: 0...1,
+                resetValue: 0,
+                accessibilityLabel: "Tilt-shift strength",
+                accessibilityHint: "Swipe up or down to tilt the focal plane from flat to full Scheimpflug. Double-tap to reset."
+            )
+            GalleryProSlider(
+                title: "AXIS",
+                valueText: String(format: "%+.0f°", darkroom.tiltAxisDegrees),
+                value: tiltAxisBinding,
+                range: -90...90,
+                resetValue: 0,
+                accessibilityLabel: "Tilt-shift axis",
+                accessibilityHint: "Swipe up or down to rotate the tilt axis from minus ninety to plus ninety degrees. Double-tap to reset."
+            )
+            GalleryDeckCaption(
+                text: isAvailable
+                    ? "Tilts the focal plane through the focus point; zero tilt keeps the flat-plane CoC bit-identical."
+                    : "Mount a lens to use Tilt-Shift."
+            )
+        }
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1 : 0.45)
+    }
+
+    private var tiltReadout: String {
+        let axis = String(format: "%+.0f°", darkroom.tiltAxisDegrees)
+        guard darkroom.tiltStrength > 1e-4 else { return "FLAT · AXIS \(axis)" }
+        let tilt = String(format: "%.0f%%", darkroom.tiltStrength * 100)
+        return "TILT \(tilt) · AXIS \(axis)"
+    }
+
+    private var tiltStrengthBinding: Binding<Double> {
+        Binding(
+            get: { Double(darkroom.tiltStrength) },
+            set: { darkroom.tiltStrength = Float(min(max($0, 0), 1)) }
+        )
+    }
+
+    private var tiltAxisBinding: Binding<Double> {
+        Binding(
+            get: { Double(darkroom.tiltAxisDegrees) },
+            set: { darkroom.tiltAxisDegrees = Float(min(max($0, -90), 90)) }
         )
     }
 

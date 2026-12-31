@@ -135,6 +135,22 @@ struct RenderRequest: Sendable, Equatable {
     /// Stage 12B batch export: keep the Depth Pro 2 model resident between serial items;
     /// `BatchRenderCoordinator` owns the single unload teardown at batch completion/cancellation.
     let retainDepthModelAfterGuided: Bool
+    /// Stage 13A: per-photo Vision hair-sharp bokeh matte (strictly bypassed when `applyOptical == false`).
+    let hairMatteEnabled: Bool
+    /// Stage 13A: physical volumetric mist density (`0...1`; `<= 0.001` = zero-cost bypass).
+    let mistDensity: Float
+    /// Stage 13A: mist start plane in meters (`0.5...25.0`).
+    let mistStartMeters: Float
+    /// Stage 13A: mist warmth (`-1` cool blue-gray ... `+1` warm golden haze).
+    let mistWarmth: Float
+    /// Stage 13A: computational Scheimpflug tilt-shift strength (`0...1`; `0` = flat focus plane).
+    let tiltStrength: Float
+    /// Stage 13A: tilt-shift plane axis in degrees (`-90...90`).
+    let tiltAxisDegrees: Float
+    /// Stage 13A: embed an ISO 21496-1 HDR gain map in capture / Gallery export output.
+    let hdrGainMapEnabled: Bool
+    /// Stage 13A: HDR highlight headroom in stops (`2.0` / `2.5` / `3.0`).
+    let hdrHeadroomStops: Float
 
     /// Resolved `0...1` guided depth upsampler strength for this request.
     var resolvedGuidedDepthUpsampleStrength: Double {
@@ -145,6 +161,15 @@ struct RenderRequest: Sendable, Equatable {
         guard raw.isFinite else { return 1.0 }
         return min(max(raw, 0.0), 1.0)
     }
+
+    /// `true` when volumetric mist must run (`mistDensity > 0.001`).
+    var hasMist: Bool { mistDensity > 0.001 }
+
+    /// `true` when the Scheimpflug tilted focal plane must run (`tiltStrength > 0`).
+    var hasTiltShift: Bool { tiltStrength > 1e-4 }
+
+    /// `true` when the HDR gain map is requested for a full-resolution export / capture encode.
+    var wantsHDRGainMap: Bool { hdrGainMapEnabled && qualityTier == .fullCinemaExport }
 
     init(
         mode: PipelineMode = .cinemaFull,
@@ -173,7 +198,15 @@ struct RenderRequest: Sendable, Equatable {
         applyOptical: Bool = true,
         applyFilm: Bool = true,
         filmEngineVersion: FilmEngineVersion = .v2,
-        retainDepthModelAfterGuided: Bool = false
+        retainDepthModelAfterGuided: Bool = false,
+        hairMatteEnabled: Bool = false,
+        mistDensity: Float = 0.0,
+        mistStartMeters: Float = 2.0,
+        mistWarmth: Float = 0.0,
+        tiltStrength: Float = 0.0,
+        tiltAxisDegrees: Float = 0.0,
+        hdrGainMapEnabled: Bool = false,
+        hdrHeadroomStops: Float = ProOpticsSettings.defaultHeadroomStops
     ) {
         self.mode = mode
         self.stock = stock
@@ -202,6 +235,14 @@ struct RenderRequest: Sendable, Equatable {
         self.applyFilm = applyFilm
         self.filmEngineVersion = filmEngineVersion
         self.retainDepthModelAfterGuided = retainDepthModelAfterGuided
+        self.hairMatteEnabled = hairMatteEnabled
+        self.mistDensity = mistDensity.isFinite ? min(max(mistDensity, 0.0), 1.0) : 0.0
+        self.mistStartMeters = mistStartMeters.isFinite ? min(max(mistStartMeters, 0.5), 15.0) : 2.0
+        self.mistWarmth = mistWarmth.isFinite ? min(max(mistWarmth, -1.0), 1.0) : 0.0
+        self.tiltStrength = tiltStrength.isFinite ? min(max(tiltStrength, 0.0), 1.0) : 0.0
+        self.tiltAxisDegrees = tiltAxisDegrees.isFinite ? min(max(tiltAxisDegrees, -90.0), 90.0) : 0.0
+        self.hdrGainMapEnabled = hdrGainMapEnabled
+        self.hdrHeadroomStops = ProOpticsSettings.sanitizedHeadroom(hdrHeadroomStops)
     }
 
     /// True when neither optical nor film effect is active (clean neutral pass-through).

@@ -68,8 +68,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     static let lensDrawerHeight: CGFloat = 420
     static let filmDrawerHeight: CGFloat = 184
     static let filmDrawerHeightAccessibility: CGFloat = 196
-    static let formatPopoverHeight: CGFloat = 172
-    static let formatPopoverHeightAccessibility: CGFloat = 188
+    static let formatPopoverHeight: CGFloat = 224
+    static let formatPopoverHeightAccessibility: CGFloat = 248
 
     // MARK: - Inputs
 
@@ -92,6 +92,8 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
     let modeSwitch: CGRect
     /// Center optical format button (`12MP · 3:2`) opening the resolution / aspect popover.
     let formatPickerPill: CGRect
+    /// Stage 13A quiet 44 pt `HDR` gain map toggle pill (right of the format key, left of Flash).
+    let hdrToggle: CGRect
     let flashButton: CGRect
     let settingsButton: CGRect
 
@@ -155,13 +157,19 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             width: topButton,
             height: Self.topBarHeight
         )
+        let hdr = CGRect(
+            x: max(flash.minX - Self.topBarSpacing - topButton, left),
+            y: topY,
+            width: topButton,
+            height: Self.topBarHeight
+        )
         let modeWidth = min(
             isAccessibilitySize ? Self.modeSwitchWidthAccessibility : Self.modeSwitchWidth,
             contentWidth
         )
         let modeSwitch = CGRect(x: left, y: topY, width: modeWidth, height: Self.topBarHeight)
         let gapStart = modeSwitch.maxX + Self.topBarSpacing
-        let gapEnd = max(flash.minX - Self.topBarSpacing, gapStart)
+        let gapEnd = max(hdr.minX - Self.topBarSpacing, gapStart)
         let gapWidth = max(gapEnd - gapStart, 0)
         let preferredFormat = isAccessibilitySize ? Self.preferredFormatWidthAccessibility : Self.preferredFormatWidth
         let formatWidth = min(preferredFormat, gapWidth)
@@ -342,6 +350,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
         self.topBarRect = topBar
         self.modeSwitch = modeSwitch
         self.formatPickerPill = formatPicker
+        self.hdrToggle = hdr
         self.flashButton = flash
         self.settingsButton = settings
         self.viewfinderRect = isLandscape ? landscapeViewfinder : portraitViewfinder
@@ -371,6 +380,7 @@ struct ViewfinderLayoutMetrics: Sendable, Equatable {
             .topBar: topBarRect,
             .modeSwitch: modeSwitch,
             .formatPickerPill: formatPickerPill,
+            .hdrToggle: hdrToggle,
             .flashButton: flashButton,
             .settingsButton: settingsButton
         ]

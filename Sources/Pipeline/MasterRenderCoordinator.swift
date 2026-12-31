@@ -44,6 +44,9 @@ struct MasterRenderResult: @unchecked Sendable {
     let filmMilliseconds: Double
     let totalMilliseconds: Double
     let pipelineTag: String
+    /// Stage 13A: ISO 21496-1 HDR gain map bitmap computed for this full export (nil when off /
+    /// no specular content). The SDR `cgImage` / `encodedData` base is untouched.
+    let hdrGainMap: HDRGainMapBitmap?
 }
 
 /// Non-`MainActor` actor implementing the master radiometric render pipeline:
@@ -492,7 +495,7 @@ final class MasterRenderCoordinator: Sendable {
             let resolvedDepth: MetricDepthMap?
             if let depthMap {
                 resolvedDepth = Self.derivedCroppedDepthMap(depthMap, geometry: geometry)
-            } else if request.applyOptical, request.mode != .filmOnly {
+            } else if (request.applyOptical && request.mode != .filmOnly) || request.hasMist {
                 breadcrumb?("depth")
                 resolvedDepth = try await opticalPipeline.estimateMetricDepth(
                     from: QueueConfinedBox(textureToRender),
@@ -583,7 +586,7 @@ final class MasterRenderCoordinator: Sendable {
                     }
                 )
                 var legacyDepth = depthMap
-                if legacyDepth == nil, workingRequest.applyOptical, workingRequest.mode != .filmOnly {
+                if legacyDepth == nil, (workingRequest.applyOptical && workingRequest.mode != .filmOnly) || workingRequest.hasMist {
                     breadcrumb?("depth")
                     let targetFocal35mm = metadata?.exifFocalLength35mm
                         ?? workingRequest.lens.equivalentFocalLength35mm
@@ -613,7 +616,7 @@ final class MasterRenderCoordinator: Sendable {
             }
         }
         var resolvedLegacyDepth = depthMap
-        if resolvedLegacyDepth == nil, request.applyOptical, request.mode != .filmOnly {
+        if resolvedLegacyDepth == nil, (request.applyOptical && request.mode != .filmOnly) || request.hasMist {
             breadcrumb?("depth")
             let targetFocal35mm = metadata?.exifFocalLength35mm
                 ?? request.lens.equivalentFocalLength35mm
@@ -690,7 +693,8 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: rendered.opticalMilliseconds,
             filmMilliseconds: rendered.filmMilliseconds,
             totalMilliseconds: rendered.totalMilliseconds,
-            pipelineTag: rendered.pipelineTag
+            pipelineTag: rendered.pipelineTag,
+            hdrGainMap: rendered.hdrGainMap
         )
     }
 
@@ -726,7 +730,15 @@ final class MasterRenderCoordinator: Sendable {
             applyOptical: request.applyOptical,
             applyFilm: request.applyFilm,
             filmEngineVersion: request.filmEngineVersion,
-            retainDepthModelAfterGuided: request.retainDepthModelAfterGuided
+            retainDepthModelAfterGuided: request.retainDepthModelAfterGuided,
+            hairMatteEnabled: request.hairMatteEnabled,
+            mistDensity: request.mistDensity,
+            mistStartMeters: request.mistStartMeters,
+            mistWarmth: request.mistWarmth,
+            tiltStrength: request.tiltStrength,
+            tiltAxisDegrees: request.tiltAxisDegrees,
+            hdrGainMapEnabled: request.hdrGainMapEnabled,
+            hdrHeadroomStops: request.hdrHeadroomStops
         )
     }
 
@@ -749,6 +761,7 @@ final class MasterRenderCoordinator: Sendable {
                 return try await runNeutral(
                     inputTexture: inputTexture,
                     metadata: metadata,
+                    depthMap: depthMap,
                     request: request,
                     demosaicMilliseconds: demosaicMilliseconds,
                     breadcrumb: breadcrumb
@@ -769,6 +782,7 @@ final class MasterRenderCoordinator: Sendable {
             return try await runFilmOnly(
                 inputTexture: inputTexture,
                 metadata: metadata,
+                depthMap: depthMap,
                 request: request,
                 demosaicMilliseconds: demosaicMilliseconds,
                 breadcrumb: breadcrumb
@@ -778,6 +792,7 @@ final class MasterRenderCoordinator: Sendable {
                 return try await runNeutral(
                     inputTexture: inputTexture,
                     metadata: metadata,
+                    depthMap: depthMap,
                     request: request,
                     demosaicMilliseconds: demosaicMilliseconds,
                     breadcrumb: breadcrumb
@@ -798,6 +813,7 @@ final class MasterRenderCoordinator: Sendable {
                 return try await runNeutral(
                     inputTexture: inputTexture,
                     metadata: metadata,
+                    depthMap: depthMap,
                     request: request,
                     demosaicMilliseconds: demosaicMilliseconds,
                     breadcrumb: breadcrumb
@@ -807,6 +823,7 @@ final class MasterRenderCoordinator: Sendable {
                 return try await runFilmOnly(
                     inputTexture: inputTexture,
                     metadata: metadata,
+                    depthMap: depthMap,
                     request: request,
                     demosaicMilliseconds: demosaicMilliseconds,
                     breadcrumb: breadcrumb
@@ -842,6 +859,7 @@ final class MasterRenderCoordinator: Sendable {
     private func runNeutral(
         inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
         request: RenderRequest,
         demosaicMilliseconds: Double,
         breadcrumb: (@Sendable (String) -> Void)?
@@ -851,7 +869,7 @@ final class MasterRenderCoordinator: Sendable {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw MasterRenderError.metalUnavailable
         }
-        let resized: (rgb: [Float], width: Int, height: Int)
+        var resized: (rgb: [Float], width: Int, height: Int)
         do {
             let edge = max(inputTexture.width, inputTexture.height)
             resized = try await opticalPipeline.readDownsampledTextureRGB(
@@ -860,6 +878,20 @@ final class MasterRenderCoordinator: Sendable {
             )
         } catch {
             throw MasterRenderError.renderingFailed(error.localizedDescription)
+        }
+        // Stage 13A: volumetric mist in scene-linear space before the sRGB OETF (CPU mirror; the
+        // depth map was lazily estimated by the coordinator when `request.hasMist` is true).
+        if request.hasMist, let depthMap {
+            // In-place CPU mirror avoids duplicating the full working-res RGB buffer at 48 MP.
+            VolumetricMistMath.applyInPlace(
+                rgb: &resized.rgb,
+                width: resized.width,
+                height: resized.height,
+                depthMap: depthMap,
+                density: request.mistDensity,
+                startMeters: request.mistStartMeters,
+                warmth: request.mistWarmth
+            )
         }
         let placeholderTexture = try Self.makeLinearTexture(
             rgb: [0, 0, 0],
@@ -870,6 +902,15 @@ final class MasterRenderCoordinator: Sendable {
         let displayRGB = resized.rgb
             .map(Self.linearToSRGB)
             .map(PhotoKitSaver.sanitizedDisplayValue)
+        let gainMap: HDRGainMapBitmap? = request.wantsHDRGainMap
+            ? HDRGainMapExporter.makeGainMapCPU(
+                hdrLinearRGB: resized.rgb,
+                sdrDisplayRGB: displayRGB,
+                width: resized.width,
+                height: resized.height,
+                headroomStops: request.hdrHeadroomStops
+            )
+            : nil
         let cgImage: CGImage
         do {
             cgImage = try autoreleasepool {
@@ -896,7 +937,8 @@ final class MasterRenderCoordinator: Sendable {
                 width: resized.width,
                 height: resized.height,
                 metadata: metadata,
-                filmTag: tag
+                filmTag: tag,
+                gainMap: gainMap
             )
         }
         let total = demosaicMilliseconds + OpticalPipeline.milliseconds(from: start, to: ContinuousClock.now)
@@ -916,7 +958,8 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: 0,
             filmMilliseconds: 0,
             totalMilliseconds: total,
-            pipelineTag: "Neutral"
+            pipelineTag: "Neutral",
+            hdrGainMap: gainMap
         )
     }
 
@@ -930,6 +973,7 @@ final class MasterRenderCoordinator: Sendable {
     private func runFilmOnly(
         inputTexture: sending MTLTexture,
         metadata: CaptureMetadata?,
+        depthMap: MetricDepthMap?,
         request: RenderRequest,
         demosaicMilliseconds: Double,
         breadcrumb: (@Sendable (String) -> Void)?
@@ -937,6 +981,15 @@ final class MasterRenderCoordinator: Sendable {
         let engine = Self.resolvedFilmEngine(applyFilm: request.applyFilm, version: request.filmEngineVersion) ?? .v2
         breadcrumb?("film")
         let pipelineTag = Self.filmPipelineTag(for: .filmOnly, version: engine)
+        let filmInput = try await applyMistIfNeeded(
+            inputTexture: inputTexture,
+            depthMap: depthMap,
+            request: request
+        )
+        // Keep a pre-display scene-linear reference across the `sending` film-pipeline handoff ONLY
+        // when an HDR gain map is requested; released immediately after the gain map is computed so
+        // HDR-off Film Only renders keep the exact baseline 48 MP memory profile.
+        var filmInputBox: RenderTextureBox? = request.wantsHDRGainMap ? RenderTextureBox(filmInput) : nil
         let film: FilmRenderOutput
         do {
             if engine == .v3 || engine == .v4 {
@@ -948,7 +1001,7 @@ final class MasterRenderCoordinator: Sendable {
                 // whites stay genuinely clean and all stock colour comes from the 3D spectral +
                 // OKLab pipeline. V2's own prepare path below is untouched.
                 let prepared = try await filmPipeline.prepareNeutralExposure(
-                    linearTexture: inputTexture,
+                    linearTexture: filmInput,
                     stock: request.stock,
                     overrides: request.overrides
                 )
@@ -971,7 +1024,7 @@ final class MasterRenderCoordinator: Sendable {
                 await filmPipeline.releaseNeutralExposure(prepared)
             } else {
                 film = try await filmPipeline.render(
-                    linearTexture: inputTexture,
+                    linearTexture: filmInput,
                     stock: request.stock,
                     metadata: metadata,
                     overrides: request.overrides,
@@ -990,6 +1043,45 @@ final class MasterRenderCoordinator: Sendable {
             elapsedMilliseconds: film.renderMilliseconds,
             tier: request.qualityTier
         )
+        var encodedData = film.encodedData
+        var gainMap: HDRGainMapBitmap?
+        if let box = filmInputBox {
+            gainMap = await hdrGainMapIfNeeded(
+                hdrLinearTexture: box.texture,
+                sdrDisplayTexture: film.displayTexture,
+                request: request
+            )
+        }
+        filmInputBox = nil
+        if let gainMap, let metadata {
+            let filmTag = FilmExifTag(
+                lensId: metadata.lensID,
+                filmStockId: request.stock.id,
+                printStock: request.stock.printStock.name,
+                printerLightsRGB: [
+                    film.timing.printerLightsRGB.x,
+                    film.timing.printerLightsRGB.y,
+                    film.timing.printerLightsRGB.z
+                ],
+                pipeline: pipelineTag
+            )
+            // Re-encode through the same 10-bit deep HEIC path (displayRGB) so enabling HDR never
+            // downgrades the SDR base to the 8-bit preview `cgImage`.
+            if let hdrEncoded = try? autoreleasepool(invoking: { () -> Data in
+                let displayRGB = film.displayRGB()
+                guard !displayRGB.isEmpty else { throw PhotoKitSaveError.encodingFailed }
+                return try PhotoKitSaver.encodeImageWithMetadata(
+                    displayRGB: displayRGB,
+                    width: film.width,
+                    height: film.height,
+                    metadata: metadata,
+                    filmTag: filmTag,
+                    gainMap: gainMap
+                )
+            }) {
+                encodedData = hdrEncoded
+            }
+        }
         return MasterRenderResult(
             mode: .filmOnly,
             width: film.width,
@@ -997,16 +1089,17 @@ final class MasterRenderCoordinator: Sendable {
             displayTexture: film.displayTexture,
             linearOutTexture: film.linearOutTexture,
             cgImage: film.cgImage,
-            encodedData: film.encodedData,
+            encodedData: encodedData,
             filmRender: film,
             optical: nil,
-            depthSource: nil,
-            depthMap: nil,
+            depthSource: depthMap?.source,
+            depthMap: depthMap,
             refinedDepthMap: nil,
             opticalMilliseconds: 0,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + film.renderMilliseconds,
-            pipelineTag: pipelineTag
+            pipelineTag: pipelineTag,
+            hdrGainMap: gainMap
         )
     }
 
@@ -1042,7 +1135,13 @@ final class MasterRenderCoordinator: Sendable {
             depthRGBLinear: nil,
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
             captureRefinedDepth: request.qualityTier == .interactivePreview,
-            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided,
+            hairMatteEnabled: request.hairMatteEnabled,
+            mistDensity: request.mistDensity,
+            mistStartMeters: request.mistStartMeters,
+            mistWarmth: request.mistWarmth,
+            tiltStrength: request.tiltStrength,
+            tiltAxisDegrees: request.tiltAxisDegrees
         )
         if request.resolvedGuidedDepthUpsampleStrength > 1e-4 {
             breadcrumb?("guided")
@@ -1064,6 +1163,14 @@ final class MasterRenderCoordinator: Sendable {
         }
         // Stage 9A P0: clamp every display sample to a finite [0, 1] before CGImage / HEIC encoding.
         let displayRGB = OpticalPipeline.rgbFromRGBA(displayRGBA).map(PhotoKitSaver.sanitizedDisplayValue)
+        var gainMap: HDRGainMapBitmap?
+        if request.wantsHDRGainMap, let displayTex = optical.displayTexture {
+            gainMap = await hdrGainMapIfNeeded(
+                hdrLinearTexture: optical.linearTexture,
+                sdrDisplayTexture: displayTex,
+                request: request
+            )
+        }
         breadcrumb?("encode")
         let cgImage: CGImage
         do {
@@ -1087,7 +1194,8 @@ final class MasterRenderCoordinator: Sendable {
                 width: optical.width,
                 height: optical.height,
                 metadata: metadata,
-                filmTag: filmTag
+                filmTag: filmTag,
+                gainMap: gainMap
             )
         }
         return MasterRenderResult(
@@ -1106,7 +1214,8 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: 0,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds,
-            pipelineTag: PipelineMode.opticalOnly.pipelineTag
+            pipelineTag: PipelineMode.opticalOnly.pipelineTag,
+            hdrGainMap: gainMap
         )
     }
 
@@ -1237,6 +1346,39 @@ final class MasterRenderCoordinator: Sendable {
             elapsedMilliseconds: film.renderMilliseconds,
             tier: request.qualityTier
         )
+        var encodedData = film.encodedData
+        let gainMap = await hdrGainMapIfNeeded(
+            hdrLinearTexture: optical.linearTexture,
+            sdrDisplayTexture: film.displayTexture,
+            request: request
+        )
+        if let gainMap, let metadata {
+            let filmTag = FilmExifTag(
+                lensId: request.applyOptical ? metadata.lensID : CameraNoneSelection.id,
+                filmStockId: request.applyFilm ? request.stock.id : CameraNoneSelection.id,
+                printStock: request.applyFilm ? request.stock.printStock.name : CameraNoneSelection.displayName,
+                printerLightsRGB: [
+                    film.timing.printerLightsRGB.x,
+                    film.timing.printerLightsRGB.y,
+                    film.timing.printerLightsRGB.z
+                ],
+                pipeline: pipelineTag
+            )
+            if let hdrEncoded = try? autoreleasepool(invoking: { () -> Data in
+                let displayRGB = film.displayRGB()
+                guard !displayRGB.isEmpty else { throw PhotoKitSaveError.encodingFailed }
+                return try PhotoKitSaver.encodeImageWithMetadata(
+                    displayRGB: displayRGB,
+                    width: film.width,
+                    height: film.height,
+                    metadata: metadata,
+                    filmTag: filmTag,
+                    gainMap: gainMap
+                )
+            }) {
+                encodedData = hdrEncoded
+            }
+        }
         return MasterRenderResult(
             mode: .cinemaFull,
             width: film.width,
@@ -1244,7 +1386,7 @@ final class MasterRenderCoordinator: Sendable {
             displayTexture: film.displayTexture,
             linearOutTexture: film.linearOutTexture,
             cgImage: film.cgImage,
-            encodedData: film.encodedData,
+            encodedData: encodedData,
             filmRender: film,
             optical: optical,
             depthSource: optical.depthSource,
@@ -1253,7 +1395,8 @@ final class MasterRenderCoordinator: Sendable {
             opticalMilliseconds: optical.renderMilliseconds,
             filmMilliseconds: film.renderMilliseconds,
             totalMilliseconds: demosaicMilliseconds + optical.renderMilliseconds + film.renderMilliseconds,
-            pipelineTag: pipelineTag
+            pipelineTag: pipelineTag,
+            hdrGainMap: gainMap
         )
     }
 
@@ -1286,11 +1429,79 @@ final class MasterRenderCoordinator: Sendable {
             depthRGBLinear: nil,
             guidedDepthUpsampleStrength: request.resolvedGuidedDepthUpsampleStrength,
             captureRefinedDepth: request.qualityTier == .interactivePreview,
-            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided
+            unloadDepthModelAfterGuided: request.qualityTier == .fullCinemaExport && !request.retainDepthModelAfterGuided,
+            hairMatteEnabled: request.hairMatteEnabled,
+            mistDensity: request.mistDensity,
+            mistStartMeters: request.mistStartMeters,
+            mistWarmth: request.mistWarmth,
+            tiltStrength: request.tiltStrength,
+            tiltAxisDegrees: request.tiltAxisDegrees
         )
     }
 
+    // MARK: - Stage 13A helpers
+
+    /// Applies volumetric mist to a scene-linear texture when requested (0-cost identity otherwise).
+    private func applyMistIfNeeded(
+        inputTexture: MTLTexture,
+        depthMap: MetricDepthMap?,
+        request: RenderRequest
+    ) async throws -> MTLTexture {
+        guard request.hasMist else { return inputTexture }
+        guard let depthMap, let mistPass = VolumetricMistPass.shared else {
+            throw MasterRenderError.renderingFailed("Volumetric mist pass or depth map is unavailable.")
+        }
+        return try await mistPass.apply(
+            to: inputTexture,
+            depthMap: depthMap,
+            density: request.mistDensity,
+            startMeters: request.mistStartMeters,
+            warmth: request.mistWarmth
+        )
+    }
+
+    /// Computes the compact quarter-res HDR gain map for full exports when enabled (nil otherwise
+    /// or when the scene has no specular content above SDR white).
+    private func hdrGainMapIfNeeded(
+        hdrLinearTexture: MTLTexture,
+        sdrDisplayTexture: MTLTexture,
+        request: RenderRequest
+    ) async -> HDRGainMapBitmap? {
+        guard request.wantsHDRGainMap, let hdrExporter = HDRGainMapExporter.shared else { return nil }
+        do {
+            let bitmap = try await hdrExporter.makeGainMap(
+                hdrLinearTexture: hdrLinearTexture,
+                sdrDisplayTexture: sdrDisplayTexture,
+                headroomStops: request.hdrHeadroomStops
+            )
+            if let bitmap {
+                AppSessionLogger.shared.log(
+                    .export,
+                    "hdr:gainmap dims=\(bitmap.width)x\(bitmap.height) stops=\(String(format: "%.1f", bitmap.headroomStops)) mapBytes=\(bitmap.pixels.count) specular=true"
+                )
+            }
+            return bitmap
+        } catch {
+            AppSessionLogger.shared.log(
+                .export,
+                level: .warning,
+                "hdr:gainmap-failed \(error.localizedDescription)"
+            )
+            return nil
+        }
+    }
+
     // MARK: - Helpers
+
+    /// Sendable reference box for an immutable Metal texture that must stay readable after being
+    /// handed to an actor as a `sending` parameter (Stage 13A HDR gain map pre-display input).
+    private final class RenderTextureBox: @unchecked Sendable {
+        let texture: MTLTexture
+
+        init(_ texture: MTLTexture) {
+            self.texture = texture
+        }
+    }
 
     /// Single-owner slot for the full-sensor demosaiced frame so the coordinator can drop it as
     /// soon as the centered crop / working-cap texture exists (frees ≈390 MB for a 48 MP capture

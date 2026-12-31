@@ -70,7 +70,14 @@ actor PresetStore {
         aperture: Double,
         filmStockId: String,
         labTimingOverrides: LabTimingOverrides = LabTimingOverrides(),
-        pipelineMode: PipelineMode = .cinemaFull
+        pipelineMode: PipelineMode = .cinemaFull,
+        hairMatteEnabled: Bool? = nil,
+        mistDensity: Float? = nil,
+        mistStartMeters: Float? = nil,
+        mistWarmth: Float? = nil,
+        tiltStrength: Float? = nil,
+        tiltAxisDegrees: Float? = nil,
+        hdrGainMapEnabled: Bool? = nil
     ) throws -> CineGlassRecipe {
         let trimmed = try Self.validatedName(name)
         var recipes = loadRecipes()
@@ -83,6 +90,13 @@ actor PresetStore {
             recipes[index].filmStockId = filmStockId
             recipes[index].labTimingOverrides = labTimingOverrides
             recipes[index].pipelineMode = pipelineMode
+            recipes[index].hairMatteEnabled = hairMatteEnabled
+            recipes[index].mistDensity = mistDensity
+            recipes[index].mistStartMeters = mistStartMeters
+            recipes[index].mistWarmth = mistWarmth
+            recipes[index].tiltStrength = tiltStrength
+            recipes[index].tiltAxisDegrees = tiltAxisDegrees
+            recipes[index].hdrGainMapEnabled = hdrGainMapEnabled
             recipes[index].updatedAt = now
             try persist(recipes)
             return recipes[index]
@@ -97,7 +111,14 @@ actor PresetStore {
             filmStockId: filmStockId,
             labTimingOverrides: labTimingOverrides,
             pipelineMode: pipelineMode,
-            createdAt: now
+            createdAt: now,
+            hairMatteEnabled: hairMatteEnabled,
+            mistDensity: mistDensity,
+            mistStartMeters: mistStartMeters,
+            mistWarmth: mistWarmth,
+            tiltStrength: tiltStrength,
+            tiltAxisDegrees: tiltAxisDegrees,
+            hdrGainMapEnabled: hdrGainMapEnabled
         )
         recipes.append(recipe)
         try persist(recipes)
@@ -113,7 +134,14 @@ actor PresetStore {
             aperture: recipe.aperture,
             filmStockId: recipe.filmStockId,
             labTimingOverrides: recipe.labTimingOverrides,
-            pipelineMode: recipe.pipelineMode
+            pipelineMode: recipe.pipelineMode,
+            hairMatteEnabled: recipe.hairMatteEnabled,
+            mistDensity: recipe.mistDensity,
+            mistStartMeters: recipe.mistStartMeters,
+            mistWarmth: recipe.mistWarmth,
+            tiltStrength: recipe.tiltStrength,
+            tiltAxisDegrees: recipe.tiltAxisDegrees,
+            hdrGainMapEnabled: recipe.hdrGainMapEnabled
         )
     }
 

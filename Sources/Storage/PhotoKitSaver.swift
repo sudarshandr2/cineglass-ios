@@ -639,11 +639,19 @@ actor PhotoKitSaver {
         }
         let image = try uprightEditImage(from: source)
         let properties: [CFString: Any] = [kCGImagePropertyOrientation: 1]
+        // Stage 13A: preserve an embedded ISO 21496-1 HDR gain map across the JPEG edit transcode
+        // (same upright dimensions; the gain map is attached as auxiliary data, SDR pixels untouched).
+        let gainMapAuxiliary = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source,
+            0,
+            kCGImageAuxiliaryDataTypeISOGainMap
+        )
         guard let jpeg = encode(
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
-            quality: 0.95
+            quality: 0.95,
+            auxiliaryGainMap: gainMapAuxiliary
         ),
               encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier else {
             throw PhotoKitSaveError.encodingFailed
@@ -1154,15 +1162,18 @@ actor PhotoKitSaver {
         width: Int,
         height: Int,
         metadata: CaptureMetadata,
-        filmTag: FilmExifTag
+        filmTag: FilmExifTag,
+        gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         if let deepImage = makeDeepSRGBImage(fromRGB: displayRGB, width: width, height: height),
            let heic = encode(
                deepImage,
                typeIdentifier: UTType.heic.identifier as CFString,
                properties: properties,
-               quality: 0.95
+               quality: 0.95,
+               auxiliaryGainMap: auxiliaryGainMap
            ) {
             return heic
         }
@@ -1171,7 +1182,8 @@ actor PhotoKitSaver {
             flatImage,
             typeIdentifier: UTType.heic.identifier as CFString,
             properties: properties,
-            quality: 0.95
+            quality: 0.95,
+            auxiliaryGainMap: auxiliaryGainMap
         ) {
             return heic
         }
@@ -1179,7 +1191,8 @@ actor PhotoKitSaver {
             flatImage,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
-            quality: 0.95
+            quality: 0.95,
+            auxiliaryGainMap: auxiliaryGainMap
         ) {
             return jpeg
         }
@@ -1190,14 +1203,17 @@ actor PhotoKitSaver {
     static func encodeImageWithMetadata(
         _ image: CGImage,
         metadata: CaptureMetadata,
-        filmTag: FilmExifTag
+        filmTag: FilmExifTag,
+        gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         if let heic = encode(
             image,
             typeIdentifier: UTType.heic.identifier as CFString,
             properties: properties,
-            quality: 0.95
+            quality: 0.95,
+            auxiliaryGainMap: auxiliaryGainMap
         ) {
             return heic
         }
@@ -1205,7 +1221,8 @@ actor PhotoKitSaver {
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
-            quality: 0.95
+            quality: 0.95,
+            auxiliaryGainMap: auxiliaryGainMap
         ) {
             return jpeg
         }
@@ -1218,14 +1235,17 @@ actor PhotoKitSaver {
         _ image: CGImage,
         metadata: CaptureMetadata,
         filmTag: FilmExifTag,
-        quality: Double = 0.95
+        quality: Double = 0.95,
+        gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
+        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         guard let jpeg = encode(
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
-            quality: quality
+            quality: quality,
+            auxiliaryGainMap: auxiliaryGainMap
         ) else {
             throw PhotoKitSaveError.encodingFailed
         }
@@ -1451,7 +1471,8 @@ actor PhotoKitSaver {
         _ image: CGImage,
         typeIdentifier: CFString,
         properties: [CFString: Any],
-        quality: Double
+        quality: Double,
+        auxiliaryGainMap: CFDictionary? = nil
     ) -> Data? {
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, typeIdentifier, 1, nil) else {
@@ -1460,10 +1481,28 @@ actor PhotoKitSaver {
         var options = properties
         options[kCGImageDestinationLossyCompressionQuality] = quality
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
+        if let auxiliaryGainMap {
+            CGImageDestinationAddAuxiliaryDataInfo(
+                destination,
+                kCGImageAuxiliaryDataTypeISOGainMap,
+                auxiliaryGainMap
+            )
+        }
+        if CGImageDestinationFinalize(destination) {
+            return output as Data
+        }
+        // Robustness fallback: never fail an entire capture if an auxiliary gain map is rejected by
+        // the encoder — retry the exact same SDR base encode without auxiliary data.
+        guard auxiliaryGainMap != nil else { return nil }
+        let retryOutput = NSMutableData()
+        guard let retryDestination = CGImageDestinationCreateWithData(retryOutput, typeIdentifier, 1, nil) else {
             return nil
         }
-        return output as Data
+        CGImageDestinationAddImage(retryDestination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(retryDestination) else {
+            return nil
+        }
+        return retryOutput as Data
     }
 
     /// Clamps any display-encoded sample to a finite `[0, 1]` value: NaN → 0, +Inf → 1, −Inf → 0.

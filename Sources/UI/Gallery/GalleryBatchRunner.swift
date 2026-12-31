@@ -141,7 +141,13 @@ final class GalleryBatchRunner: BatchRenderRunner {
                 lensProfileId: record.lensId,
                 aperture: record.aperture,
                 aspect: record.aspectRatio,
-                lab: FilmLabSettings(record.labTimingOverrides)
+                lab: FilmLabSettings(record.labTimingOverrides),
+                tiltStrength: record.tiltStrength,
+                tiltAxisDegrees: record.tiltAxisDegrees,
+                mistDensity: record.mistDensity,
+                mistStartMeters: record.mistStartMeters,
+                mistWarmth: record.mistWarmth,
+                hairMatteEnabled: record.hairMatteEnabled
             )
             let applied = look.applying(
                 to: state,
@@ -154,6 +160,12 @@ final class GalleryBatchRunner: BatchRenderRunner {
             record.filmStockId = applied.filmStockId
             record.aspectRatio = applied.aspect
             record.labTimingOverrides = applied.lab.toOverrides()
+            record.tiltStrength = applied.tiltStrength
+            record.tiltAxisDegrees = applied.tiltAxisDegrees
+            record.mistDensity = applied.mistDensity
+            record.mistStartMeters = applied.mistStartMeters
+            record.mistWarmth = applied.mistWarmth
+            record.hairMatteEnabled = applied.hairMatteEnabled && !CameraNoneSelection.isNone(record.lensId)
         }
 
         switch operation {
@@ -169,7 +181,14 @@ final class GalleryBatchRunner: BatchRenderRunner {
                     labTimingOverrides: record.labTimingOverrides,
                     pipelineMode: record.pipelineMode,
                     previewJPEGData: nil,
-                    aspectRatio: record.aspectRatio
+                    aspectRatio: record.aspectRatio,
+                    hairMatteEnabled: record.hairMatteEnabled,
+                    mistDensity: record.mistDensity,
+                    mistStartMeters: record.mistStartMeters,
+                    mistWarmth: record.mistWarmth,
+                    tiltStrength: record.tiltStrength,
+                    tiltAxisDegrees: record.tiltAxisDegrees,
+                    hdrGainMapEnabled: record.hdrGainMapEnabled
                 )
                 updatedLinks[itemID] = updated.id
             }
@@ -214,7 +233,15 @@ final class GalleryBatchRunner: BatchRenderRunner {
                 applyOptical: resolved.applyOptical,
                 applyFilm: resolved.applyFilm,
                 filmEngineVersion: FilmEngineVersion.current,
-                retainDepthModelAfterGuided: true
+                retainDepthModelAfterGuided: true,
+                hairMatteEnabled: resolved.applyOptical && record.hairMatteEnabled,
+                mistDensity: record.mistDensity,
+                mistStartMeters: record.mistStartMeters,
+                mistWarmth: record.mistWarmth,
+                tiltStrength: resolved.applyOptical ? record.tiltStrength : 0.0,
+                tiltAxisDegrees: record.tiltAxisDegrees,
+                hdrGainMapEnabled: record.hdrGainMapEnabled || ProOpticsSettings.load().hdrGainMapEnabled,
+                hdrHeadroomStops: ProOpticsSettings.load().hdrHeadroomStops
             )
             let result = try await coordinator.render(
                 payload: payload,
@@ -230,7 +257,8 @@ final class GalleryBatchRunner: BatchRenderRunner {
                 printerLights: lights,
                 lensIdOverride: resolved.applyOptical ? nil : CameraNoneSelection.id,
                 filmStockIdOverride: resolved.applyFilm ? nil : CameraNoneSelection.id,
-                printStockOverride: resolved.applyFilm ? nil : CameraNoneSelection.displayName
+                printStockOverride: resolved.applyFilm ? nil : CameraNoneSelection.displayName,
+                gainMap: result.hdrGainMap
             )
             switch operation {
             case .exportToPhotos:

@@ -137,7 +137,7 @@ struct GalleryPhotoEditorView: View {
             // Landscape / compact height: keep the photo visible; the deck scrolls vertically.
             return min(220, max(150, availableHeight * 0.42))
         }
-        return min(304, max(264, availableHeight * 0.34))
+        return min(304, max(284, availableHeight * 0.34))
     }
 
     // MARK: - Single 44 pt top bar
