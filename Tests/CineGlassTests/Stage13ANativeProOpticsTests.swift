@@ -511,7 +511,8 @@ struct Stage13ANativeProOpticsTests {
             Issue.record("missing ISO gain map auxiliary data info on encoded JPEG")
             return
         }
-        #expect(aux[kCGImageAuxiliaryDataInfoMetadata] != nil)
+        #expect(HDRGainMapExporter.encodedDataContainsGainMapMetadata(jpegWith), "encoded JPEG must carry ISO 21496-1 hdrgm XMP")
+        #expect(HDRGainMapExporter.encodedDataContainsGainMapMetadata(heifWith), "encoded HEIF must carry ISO 21496-1 hdrgm XMP")
         if let description = aux[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any] {
             #expect((description[kCGImagePropertyWidth] as? NSNumber)?.intValue == 16)
             #expect((description[kCGImagePropertyHeight] as? NSNumber)?.intValue == 16)

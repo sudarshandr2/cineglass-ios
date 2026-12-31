@@ -437,7 +437,10 @@ enum VisionHairMatteRefiner {
         guard isMaskValid(matte) else {
             return Array(depthMeters.prefix(width * height))
         }
-        let fusion = try HairMatteDepthFusion(device: device)
+        guard let resolvedDevice = device ?? MTLCreateSystemDefaultDevice() else {
+            throw HairMatteFusionError.metalUnavailable
+        }
+        let fusion = try HairMatteDepthFusion(device: resolvedDevice)
         let alpha = resampleAlpha(matte: matte, targetWidth: width, targetHeight: height)
         return try await fusion.fuse(
             depthMeters: Array(depthMeters.prefix(width * height)),
