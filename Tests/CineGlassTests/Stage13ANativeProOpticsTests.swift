@@ -524,11 +524,11 @@ struct Stage13ANativeProOpticsTests {
         }
     }
 
-    @Test("DIAG3 HDR gain map aux encode variants")
-    func hdrGainMapAuxDiagnostics3() throws {
+    @Test("DIAG4 HDR gain map aux encode variants")
+    func hdrGainMapAuxDiagnostics4() throws {
         func log(_ line: String) {
-            print("DIAG3 \(line)")
-            try? FileHandle.standardError.write(contentsOf: Data(("DIAG3 \(line)\n").utf8))
+            print("DIAG4 \(line)")
+            try? FileHandle.standardError.write(contentsOf: Data(("DIAG4 \(line)\n").utf8))
         }
         let width = 64
         let height = 64
@@ -541,7 +541,7 @@ struct Stage13ANativeProOpticsTests {
         let jpeg = UTType.jpeg.identifier as CFString
         let heic = UTType.heic.identifier as CFString
 
-        func summarize(_ label: String, _ data: Data, ok: Bool) {
+        func summarize(_ label: String, _ data: Data, ok: Bool) -> [CFString: Any]? {
             let src = CGImageSourceCreateWithData(data as CFData, nil)
             let isoInfo = src.flatMap { CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeISOGainMap) } as? [CFString: Any]
             let hdrInfo = src.flatMap { CGImageSourceCopyAuxiliaryDataInfoAtIndex($0, 0, kCGImageAuxiliaryDataTypeHDRGainMap) } as? [CFString: Any]
@@ -555,105 +555,104 @@ struct Stage13ANativeProOpticsTests {
             log("\(label) ok=\(ok) bytes=\(data.count) iso=\(isoInfo != nil) hdr=\(hdrInfo != nil) isoDims=\(dw)x\(dh) isoPF=\(dpf) hasHdrgm=\(hasHdrgm) hasApple=\(hasApple)")
             if let isoInfo {
                 log("\(label) isoKeys=\((isoInfo as NSDictionary).allKeys) desc=\(String(describing: desc))")
-                if let raw = isoInfo[kCGImageAuxiliaryDataInfoMetadata] {
-                    let cf = raw as CFTypeRef
-                    let isMeta = CFGetTypeID(cf) == CGImageMetadataGetTypeID()
-                    log("\(label) isoMetaIsCGImageMetadata=\(isMeta) type=\(CFGetTypeID(cf))")
-                    if isMeta {
-                        let meta = unsafeBitCast(cf, to: CGImageMetadata.self)
-                        if let xmpCF = CGImageMetadataCreateXMPData(meta, nil) {
-                            let xmp = String(data: xmpCF as Data, encoding: .utf8) ?? "nonutf8"
-                            log("\(label) isoMetaXMP=\(xmp.replacingOccurrences(of: "\n", with: " "))")
-                        }
-                    }
-                }
-                if let cs = isoInfo[kCGImageAuxiliaryDataInfoColorSpace] {
-                    log("\(label) isoColorSpaceType=\(CFGetTypeID(cs as CFTypeRef))")
-                }
             }
+            return isoInfo
         }
 
-        // Build HDR CGImage: extended linear Display P3, float32 RGBA, left half 4.0, right half 0.5.
-        guard let linearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) else {
-            log("linearP3=nil")
-            return
-        }
+        guard let linearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+              let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return }
         var hdrPixels = [Float](repeating: 0, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
                 let v: Float = x < width / 2 ? 4.0 : 0.5
                 let i = (y * width + x) * 4
-                hdrPixels[i] = v
-                hdrPixels[i + 1] = v
-                hdrPixels[i + 2] = v
-                hdrPixels[i + 3] = 1.0
+                hdrPixels[i] = v; hdrPixels[i + 1] = v; hdrPixels[i + 2] = v; hdrPixels[i + 3] = 1.0
             }
         }
         let hdrData = hdrPixels.withUnsafeBufferPointer { Data(buffer: $0) }
-        guard let hdrProvider = CGDataProvider(data: hdrData as CFData) else {
-            log("hdrProvider=nil")
-            return
-        }
-        let hdrBitmapInfo = CGBitmapInfo(
-            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
-                | CGBitmapInfo.floatComponents.rawValue
-                | CGBitmapInfo.byteOrder32Little.rawValue
-        )
-        guard let hdrRaw = CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 32,
-            bitsPerPixel: 128,
-            bytesPerRow: width * 16,
-            space: linearP3,
-            bitmapInfo: hdrBitmapInfo,
-            provider: hdrProvider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        ) else {
-            log("hdrRaw=nil")
-            return
-        }
-        let hdrImage = CGImageCreateCopyWithContentHeadroom(4.0, hdrRaw)
-        log("hdrRawHeadroom=\(hdrRaw.contentHeadroom) hdrImageNil=\(hdrImage == nil) hdrHeadroom=\(hdrImage?.contentHeadroom ?? -1)")
+        guard let hdrProvider = CGDataProvider(data: hdrData as CFData) else { return }
+        let hdrBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let hdrRaw = CGImage(width: width, height: height, bitsPerComponent: 32, bitsPerPixel: 128, bytesPerRow: width * 16, space: linearP3, bitmapInfo: hdrBitmapInfo, provider: hdrProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let hdrImage = CGImageCreateCopyWithContentHeadroom(4.0, hdrRaw) else { return }
 
-        func encode(_ label: String, type: CFString, image: CGImage, options: [CFString: Any]) -> Data? {
+        func encodeData(_ label: String, type: CFString, image: CGImage, options: [CFString: Any], aux: CFDictionary? = nil) -> Data? {
             let output = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(output, type, 1, nil) else {
-                log("\(label) dest=nil")
-                return nil
-            }
+            guard let dest = CGImageDestinationCreateWithData(output, type, 1, nil) else { return nil }
             CGImageDestinationAddImage(dest, image, options as CFDictionary)
+            if let aux { CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeISOGainMap, aux) }
             let ok = CGImageDestinationFinalize(dest)
             let data = output as Data
-            summarize(label, data, ok: ok)
+            _ = summarize(label, data, ok: ok)
             return ok ? data : nil
         }
-        let isoOpts: [CFString: Any] = [kCGImageDestinationEncodeRequest: kCGImageDestinationEncodeToISOGainmap]
-        var hdrJpegOpts = isoOpts
-        hdrJpegOpts[kCGImageDestinationLossyCompressionQuality] = 0.95
-        if let hdrImage {
-            let jpgData = encode("hdr_jpg_isoGainmap", type: jpeg, image: hdrImage, options: hdrJpegOpts)
-            let heicData = encode("hdr_heic_isoGainmap", type: heic, image: hdrImage, options: isoOpts)
-            _ = jpgData
-            _ = heicData
+        func encodeURL(_ label: String, type: CFString, image: CGImage, options: [CFString: Any], aux: CFDictionary? = nil) -> Data? {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ((type as String) == (heic as String) ? ".heic" : ".jpg"))
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, type, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, image, options as CFDictionary)
+            if let aux { CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeISOGainMap, aux) }
+            let ok = CGImageDestinationFinalize(dest)
+            let data = (try? Data(contentsOf: url)) ?? Data()
+            _ = summarize(label, data, ok: ok)
+            try? FileManager.default.removeItem(at: url)
+            return ok ? data : nil
         }
-        // Try EncodeToISOGainmap on SDR image too.
-        _ = encode("sdr_jpg_isoGainmap", type: jpeg, image: sdrImage, options: isoOpts)
-        _ = encode("sdr_heic_isoGainmap", type: heic, image: sdrImage, options: isoOpts)
 
-        // Core Image SDR+HDR strategy.
+        // Build our own aux info variants.
+        var pixels16 = Data(count: 16 * 16)
+        for i in 0..<pixels16.count { pixels16[i] = UInt8((i * 7) % 256) }
+        var pixels64 = Data(count: 64 * 64)
+        for i in 0..<pixels64.count { pixels64[i] = UInt8((i * 7) % 256) }
+        func desc(_ w: Int, _ h: Int, _ bpr: Int) -> CFDictionary {
+            [
+                kCGImagePropertyWidth: w,
+                kCGImagePropertyHeight: h,
+                kCGImagePropertyBytesPerRow: bpr,
+                kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
+            ] as CFDictionary
+        }
+        func aux(_ data: Data, _ desc: CFDictionary, _ meta: CGImageMetadata?, colorSpace: CGColorSpace?) -> CFDictionary {
+            var info: [CFString: Any] = [
+                kCGImageAuxiliaryDataInfoData: data as CFData,
+                kCGImageAuxiliaryDataInfoDataDescription: desc
+            ]
+            if let meta { info[kCGImageAuxiliaryDataInfoMetadata] = meta }
+            if let colorSpace { info[kCGImageAuxiliaryDataInfoColorSpace] = colorSpace }
+            return info as CFDictionary
+        }
+        let grayCS = CGColorSpaceCreateDeviceGray()
+        let currentMeta = HDRGainMapExporter.makeGainMapMetadata(headroomStops: 2.5, maxLinearGain: Float(pow(2.0, 2.5)))
+        let auxNoMetaGray = aux(pixels16, desc(16, 16, 16), nil, colorSpace: grayCS)
+        let auxMetaGray = aux(pixels16, desc(16, 16, 16), currentMeta, colorSpace: grayCS)
+        let auxFullNoMetaGray = aux(pixels64, desc(64, 64, 64), nil, colorSpace: grayCS)
+        let auxFullMetaGray = aux(pixels64, desc(64, 64, 64), currentMeta, colorSpace: grayCS)
+
+        let isoOpts: [CFString: Any] = [kCGImageDestinationEncodeRequest: kCGImageDestinationEncodeToISOGainmap]
+        var jpgOpts = baseProps
+        jpgOpts[kCGImageDestinationLossyCompressionQuality] = 0.95
+        // URL destination tests for ImageIO EncodeToISOGainmap HDR.
+        var urlJpgOpts = isoOpts
+        urlJpgOpts[kCGImageDestinationLossyCompressionQuality] = 0.95
+        _ = encodeURL("url_hdr_jpg_iso", type: jpeg, image: hdrImage, options: urlJpgOpts)
+        _ = encodeURL("url_hdr_heic_iso", type: heic, image: hdrImage, options: isoOpts)
+        // URL destination tests for our aux attach.
+        _ = encodeURL("url_ours_jpg_metaGray", type: jpeg, image: sdrImage, options: jpgOpts, aux: auxMetaGray)
+        _ = encodeURL("url_ours_jpg_noMetaGray", type: jpeg, image: sdrImage, options: jpgOpts, aux: auxNoMetaGray)
+        _ = encodeURL("url_ours_heic_metaGray", type: heic, image: sdrImage, options: jpgOpts, aux: auxMetaGray)
+        _ = encodeURL("url_ours_heic_noMetaGray", type: heic, image: sdrImage, options: jpgOpts, aux: auxNoMetaGray)
+        // Data destination tests for noMetaGray and full-size.
+        _ = encodeData("data_ours_jpg_noMetaGray", type: jpeg, image: sdrImage, options: jpgOpts, aux: auxNoMetaGray)
+        _ = encodeData("data_ours_jpg_fullMetaGray", type: jpeg, image: sdrImage, options: jpgOpts, aux: auxFullMetaGray)
+        _ = encodeData("data_ours_jpg_fullNoMetaGray", type: jpeg, image: sdrImage, options: jpgOpts, aux: auxFullNoMetaGray)
+
+        // Core Image SDR+HDR outputs (known working ISO gain map).
         var ciProps: [String: Any] = [:]
         for (k, v) in baseProps { ciProps[k as String] = v }
         let ciContext = CIContext()
         let sdrCI = CIImage(cgImage: sdrImage).settingProperties(ciProps)
-        let hdrCI = CIImage(cgImage: hdrImage ?? hdrRaw)
-        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else {
-            log("sRGB=nil")
-            return
-        }
-        for (label, isHeic) in [("ci_hdrImage_heic", true), ("ci_hdrImage_jpg", false)] {
+        let hdrCI = CIImage(cgImage: hdrImage)
+        let baseJpeg = encodeData("base_jpg_direct", type: jpeg, image: sdrImage, options: jpgOpts)
+        let baseHeic = encodeData("base_heic_direct", type: heic, image: sdrImage, options: jpgOpts)
+        for (label, isHeic) in [("ci_hdr_jpg", false), ("ci_hdr_heic", true)] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + (isHeic ? ".heic" : ".jpg"))
             do {
                 if isHeic {
@@ -662,46 +661,46 @@ struct Stage13ANativeProOpticsTests {
                     try ciContext.writeJPEGRepresentation(of: sdrCI, to: url, colorSpace: sRGB, options: [.hdrImage: hdrCI])
                 }
                 let data = try Data(contentsOf: url)
-                summarize(label, data, ok: true)
+                let iso = summarize(label, data, ok: true)
+                if let src = CGImageSourceCreateWithData(data as CFData, nil), let baseMeta = CGImageSourceCopyMetadataAtIndex(src, 0, nil) {
+                    if let xmpCF = CGImageMetadataCreateXMPData(baseMeta, nil) {
+                        log("\(label) baseMetaXMP=\((String(data: xmpCF as Data, encoding: .utf8) ?? "nonutf8").replacingOccurrences(of: "\n", with: " "))")
+                    }
+                }
+                if label == "ci_hdr_jpg" {
+                    if let baseJpeg, let a = Self.decodedRGBA(data), let b = Self.decodedRGBA(baseJpeg) {
+                        log("ci_hdr_jpg baseEqualDirect=\(a == b) sizes=\(a.count)/\(b.count)")
+                    }
+                    if let iso {
+                        _ = encodeData("reattach_ci_jpg_aux", type: jpeg, image: sdrImage, options: jpgOpts, aux: iso as CFDictionary)
+                        _ = encodeURL("reattach_ci_jpg_aux_url", type: jpeg, image: sdrImage, options: jpgOpts, aux: iso as CFDictionary)
+                        let out = NSMutableData()
+                        if let dest = CGImageDestinationCreateWithData(out, jpeg, 1, nil) {
+                            CGImageDestinationAddImage(dest, sdrImage, jpgOpts as CFDictionary)
+                            CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeISOGainMap, iso as CFDictionary)
+                            let ok = CGImageDestinationFinalize(dest)
+                            _ = summarize("reattach_ci_jpg_aux_2", out as Data, ok: ok)
+                        }
+                    }
+                }
+                if label == "ci_hdr_heic" {
+                    if let baseHeic, let a = Self.decodedRGBA(data), let b = Self.decodedRGBA(baseHeic) {
+                        log("ci_hdr_heic baseEqualDirect=\(a == b) sizes=\(a.count)/\(b.count)")
+                    }
+                    if let iso {
+                        _ = encodeData("reattach_ci_heic_aux", type: heic, image: sdrImage, options: jpgOpts, aux: iso as CFDictionary)
+                    }
+                }
+                // Try base metadata + aux no metadata.
+                if let src = CGImageSourceCreateWithData(data as CFData, nil), let baseMeta = CGImageSourceCopyMetadataAtIndex(src, 0, nil) {
+                    var optsWithMeta = jpgOpts
+                    optsWithMeta[kCGImageDestinationMetadata] = baseMeta
+                    _ = encodeData("\(label)_baseMeta_plus_auxMetaGray", type: jpeg, image: sdrImage, options: optsWithMeta, aux: auxMetaGray)
+                    _ = encodeData("\(label)_baseMeta_plus_auxNoMetaGray", type: jpeg, image: sdrImage, options: optsWithMeta, aux: auxNoMetaGray)
+                }
                 try? FileManager.default.removeItem(at: url)
             } catch {
                 log("\(label) error=\(error.localizedDescription)")
-            }
-        }
-
-        // Try re-attaching ISO aux info produced by ImageIO (if any) to an SDR base.
-        if let hdrImage,
-           let heicData = encode("hdr_heic_for_reattach", type: heic, image: hdrImage, options: isoOpts),
-           let src = CGImageSourceCreateWithData(heicData as CFData, nil),
-           let isoInfo = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) {
-            let output = NSMutableData()
-            if let dest = CGImageDestinationCreateWithData(output, jpeg, 1, nil) {
-                CGImageDestinationAddImage(dest, sdrImage, baseProps as CFDictionary)
-                CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeISOGainMap, isoInfo)
-                let ok = CGImageDestinationFinalize(dest)
-                summarize("reattach_imageio_iso", output as Data, ok: ok)
-            }
-            // Also try with our own metadata/bitmap but generated metadata.
-            if let isoDict = isoInfo as? [CFString: Any], let genMeta = isoDict[kCGImageAuxiliaryDataInfoMetadata] {
-                var pixels = Data(count: 16 * 16)
-                for i in 0..<pixels.count { pixels[i] = UInt8((i * 7) % 256) }
-                let info: [CFString: Any] = [
-                    kCGImageAuxiliaryDataInfoData: pixels as CFData,
-                    kCGImageAuxiliaryDataInfoDataDescription: [
-                        kCGImagePropertyWidth: 16,
-                        kCGImagePropertyHeight: 16,
-                        kCGImagePropertyBytesPerRow: 16,
-                        kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
-                    ] as CFDictionary,
-                    kCGImageAuxiliaryDataInfoMetadata: genMeta
-                ]
-                let out2 = NSMutableData()
-                if let dest2 = CGImageDestinationCreateWithData(out2, jpeg, 1, nil) {
-                    CGImageDestinationAddImage(dest2, sdrImage, baseProps as CFDictionary)
-                    CGImageDestinationAddAuxiliaryDataInfo(dest2, kCGImageAuxiliaryDataTypeISOGainMap, info as CFDictionary)
-                    let ok2 = CGImageDestinationFinalize(dest2)
-                    summarize("reattach_ours_with_genMeta", out2 as Data, ok: ok2)
-                }
             }
         }
     }
