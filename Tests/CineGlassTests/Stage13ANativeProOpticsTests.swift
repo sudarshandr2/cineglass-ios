@@ -556,7 +556,10 @@ struct Stage13ANativeProOpticsTests {
         log("currentMetaNil=\(currentMeta == nil)")
         if let currentMeta {
             let tags = CGImageMetadataCopyTags(currentMeta) as? [CGImageMetadataTag] ?? []
-            log("currentMetaTags=\(tags.count) version=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "hdrgm:Version" as CFString) ?? "nil") appleVersion=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapVersion" as CFString) ?? "nil") appleHeadroom=\(CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapHeadroom" as CFString) ?? "nil")")
+            let version = (CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "hdrgm:Version" as CFString) as String?) ?? "nil"
+            let appleVersion = (CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapVersion" as CFString) as String?) ?? "nil"
+            let appleHeadroom = (CGImageMetadataCopyStringValueWithPath(currentMeta, nil, "HDRGainMap:HDRGainMapHeadroom" as CFString) as String?) ?? "nil"
+            log("currentMetaTags=\(tags.count) version=\(version) appleVersion=\(appleVersion) appleHeadroom=\(appleHeadroom)")
             if let xmpCF = CGImageMetadataCreateXMPData(currentMeta, nil) {
                 let xmp = xmpCF as Data
                 log("serializedXMP=\(String(data: xmp, encoding: .utf8) ?? "nonutf8")")
