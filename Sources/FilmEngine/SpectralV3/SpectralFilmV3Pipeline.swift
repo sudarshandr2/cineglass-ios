@@ -103,26 +103,20 @@ actor SpectralFilmV3Pipeline {
             throw FilmPipelineError.invalidInput("Spectral V3 input texture has zero dimensions.")
         }
         let resolved = params ?? SpectralFilmV3Stocks.params(for: stock)
-        let evOffset: Float = applyEVOverride
-            ? min(max(resolved.evOffset + (overrides.negativeExposureEV ?? 0), -3), 3)
-            : resolved.evOffset
-        let filter = Self.printerFilterOffsets(printerLightsRGB: overrides.printerLightsRGB)
-        let halationStrength = resolved.halationStrength * Self.clamp(overrides.halationScale, 0, 3)
-        let grainScale = resolved.grainScale * Self.clamp(overrides.grainScale, 0, 3)
-        let saturation = overrides.saturation ?? resolved.saturation
-        let uniforms = SpectralV3Uniforms.make(
+        let bundle = Self.makePointUniforms(
             params: resolved,
             width: width,
             height: height,
+            overrides: overrides,
+            applyEVOverride: applyEVOverride,
             seed: overrides.grainSeed,
-            grainEnabled: overrides.grainEnabled,
-            evOffset: evOffset,
-            filterWarmth: filter.warmth,
-            filterTint: filter.tint,
-            halationStrength: halationStrength,
-            grainScale: grainScale,
-            saturation: saturation
+            grainEnabled: overrides.grainEnabled
         )
+        let evOffset = bundle.evOffset
+        let halationStrength = bundle.halationStrength
+        let grainScale = bundle.grainScale
+        let saturation = bundle.saturation
+        let uniforms = bundle.uniforms
 
         let outputs: (linear: MTLTexture, display: MTLTexture)
         if version == .v4 {
@@ -222,7 +216,7 @@ actor SpectralFilmV3Pipeline {
             autoNegativeExposureEV: 0,
             negativeExposureEV: evOffset,
             printerLightsRGB: overrides.printerLightsRGB ?? SIMD3<Float>(25, 25, 25),
-            printContrast: 1,
+            printContrast: overrides.printContrast ?? 1,
             printSaturation: saturation,
             printStockFamily: stock.printStock.family,
             printStockName: resolved.printStockName,
@@ -266,6 +260,85 @@ actor SpectralFilmV3Pipeline {
         texturePool.purgeLargeTextures(aboveLongEdge: 2048) + texturePool.drain()
     }
 
+    /// Evaluates the exact Stage 10E 4-stage point kernel (`spectralV3PointKernel`) on a
+    /// caller-supplied scene-linear lattice in R-fastest pixel order (`width * height` entries)
+    /// and returns linear sRGB triples in the same order. Used by `CubeLUTExporter` for bit-exact
+    /// 33³ `.cube` bakes; spatial-only halation/grain/DIR passes are naturally excluded.
+    func evaluatePointLUT(
+        linearRGB: [Float],
+        width: Int,
+        height: Int,
+        params: SpectralStockParams,
+        overrides: LabTimingOverrides = LabTimingOverrides(),
+        applyEVOverride: Bool = true
+    ) async throws -> [Float] {
+        guard width > 0, height > 0, linearRGB.count == width * height * 3 else {
+            throw FilmPipelineError.invalidInput("Point LUT lattice dimensions do not match RGB input.")
+        }
+        let device = commandQueue.device
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard let input = device.makeTexture(descriptor: descriptor),
+              let output = device.makeTexture(descriptor: descriptor) else {
+            throw FilmPipelineError.renderFailed("Unable to allocate Spectral V3 LUT lattice texture.")
+        }
+        var rgba = [Float](repeating: 1, count: width * height * 4)
+        for index in 0..<(width * height) {
+            rgba[index * 4] = linearRGB[index * 3]
+            rgba[index * 4 + 1] = linearRGB[index * 3 + 1]
+            rgba[index * 4 + 2] = linearRGB[index * 3 + 2]
+        }
+        let region = MTLRegionMake2D(0, 0, width, height)
+        rgba.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            input.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: width * 4 * MemoryLayout<Float>.stride
+            )
+        }
+        let bundle = Self.makePointUniforms(
+            params: params,
+            width: width,
+            height: height,
+            overrides: overrides,
+            applyEVOverride: applyEVOverride,
+            seed: 0,
+            grainEnabled: false
+        )
+        let commandBuffer = try makeCommandBuffer()
+        try encode2D(commandBuffer, kernel: SpectralV3KernelName.point, width: width, height: height) { encoder in
+            encoder.setTexture(input, index: 0)
+            encoder.setTexture(output, index: 1)
+            bindV3Uniform(bundle.uniforms, to: encoder, index: 0)
+        }
+        try await commitAndWait(commandBuffer)
+        var pixels = [Float](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            output.getBytes(
+                base,
+                bytesPerRow: width * 4 * MemoryLayout<Float>.stride,
+                from: region,
+                mipmapLevel: 0
+            )
+        }
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for index in 0..<(width * height) {
+            rgb[index * 3] = pixels[index * 4]
+            rgb[index * 3 + 1] = pixels[index * 4 + 1]
+            rgb[index * 3 + 2] = pixels[index * 4 + 2]
+        }
+        return rgb
+    }
+
     /// Enlarger R/G/B printer-light trims -> Y/M print-filter balance offsets (in log10 density).
     static func printerFilterOffsets(printerLightsRGB: SIMD3<Float>?) -> (warmth: Float, tint: Float) {
         guard let lights = printerLightsRGB else { return (0, 0) }
@@ -276,6 +349,57 @@ actor SpectralFilmV3Pipeline {
         let warmth = min(max(step * (r - b), -0.5), 0.5)
         let tint = min(max(step * (g - (r + b) * 0.5), -0.5), 0.5)
         return (warmth, tint)
+    }
+
+    // MARK: - Shared point-uniform derivation
+
+    private struct PointUniformsBundle {
+        let uniforms: SpectralV3Uniforms
+        let evOffset: Float
+        let saturation: Float
+        let halationStrength: Float
+        let grainScale: Float
+    }
+
+    /// Single source of truth for the Stage 10E point-kernel uniform block shared by full
+    /// renders and `.cube` LUT bakes (active exposure, printer lights, contrast and saturation).
+    private static func makePointUniforms(
+        params: SpectralStockParams,
+        width: Int,
+        height: Int,
+        overrides: LabTimingOverrides,
+        applyEVOverride: Bool,
+        seed: UInt32,
+        grainEnabled: Bool
+    ) -> PointUniformsBundle {
+        let evOffset: Float = applyEVOverride
+            ? min(max(params.evOffset + (overrides.negativeExposureEV ?? 0), -3), 3)
+            : params.evOffset
+        let filter = printerFilterOffsets(printerLightsRGB: overrides.printerLightsRGB)
+        let halationStrength = params.halationStrength * clamp(overrides.halationScale, 0, 3)
+        let grainScale = params.grainScale * clamp(overrides.grainScale, 0, 3)
+        let saturation = overrides.saturation ?? params.saturation
+        let uniforms = SpectralV3Uniforms.make(
+            params: params,
+            width: width,
+            height: height,
+            seed: seed,
+            grainEnabled: grainEnabled,
+            evOffset: evOffset,
+            filterWarmth: filter.warmth,
+            filterTint: filter.tint,
+            halationStrength: halationStrength,
+            grainScale: grainScale,
+            saturation: saturation,
+            printContrast: overrides.printContrast ?? 1
+        )
+        return PointUniformsBundle(
+            uniforms: uniforms,
+            evOffset: evOffset,
+            saturation: saturation,
+            halationStrength: halationStrength,
+            grainScale: grainScale
+        )
     }
 
     // MARK: - Halation passes

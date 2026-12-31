@@ -729,6 +729,7 @@ final class ModelInstallerModel {
             ("res_640x360", "640×360"),
             ("AVCaptureDepthDataOutput", "hardware depth"),
             ("Jetsam/OOM", "memory pressure"),
+            ("Application Support/CineGlass/Models/DepthPro2", "on-device storage"),
             ("Application Support/Models/DepthPro2", "on-device storage"),
             ("Optical23", "optical pipeline"),
             ("Approach 1", "AI Depth"),

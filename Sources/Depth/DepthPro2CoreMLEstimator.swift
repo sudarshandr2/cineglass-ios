@@ -98,7 +98,7 @@ actor DepthPro2CoreMLEstimator: DepthEstimatorProtocol {
     private var isFOVModelLoading = false
     private let fallback: NativeDepthFallback
     /// Explicit compiled model URL override (tests / custom installs). `nil` = auto-resolve the
-    /// active Depth Pro 2 tier from `Application Support/Models/DepthPro2/`.
+    /// active Depth Pro 2 tier from `Application Support/CineGlass/Models/DepthPro2/`.
     private let modelURL: URL?
     private let physicalMemoryBytes: UInt64
     private let modelsRootDirectory: URL

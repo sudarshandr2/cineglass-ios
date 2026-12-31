@@ -32,6 +32,14 @@ P3_TO_SRGB = np.array(
     ],
     dtype=np.float64,
 )
+SRGB_TO_P3 = np.array(
+    [
+        [0.82246196564, 0.17753803436, 0.0],
+        [0.03319419516, 0.96680580484, 0.0],
+        [0.017082627101, 0.072397444167, 0.910519928732],
+    ],
+    dtype=np.float64,
+)
 
 # Zero-row-sum interlayer DIR coupler (R/G/B rows; diagonal -2c, neighbours +c).
 _COUPLER_ROWS = ([-0.36, 0.18, 0.18], [0.18, -0.36, 0.18], [0.18, 0.18, -0.36])
@@ -1425,6 +1433,7 @@ def make_uniforms(
     halation_strength: float | None = None,
     grain_scale: float | None = None,
     saturation: float | None = None,
+    print_contrast: float = 1.0,
 ) -> dict:
     safe_w = max(int(width), 1)
     safe_h = max(int(height), 1)
@@ -1447,6 +1456,11 @@ def make_uniforms(
         for i in range(3)
     ]
     ev = ev_offset if math.isfinite(ev_offset) else 0.0
+    contrast = (
+        min(max(float(print_contrast), 0.25), 4.0)
+        if math.isfinite(float(print_contrast))
+        else 1.0
+    )
     stock_warmth = float(params["printFilterWarmth"])
     stock_tint = float(params["printFilterTint"])
     warmth = (filter_warmth if math.isfinite(filter_warmth) else 0.0) + (
@@ -1476,7 +1490,7 @@ def make_uniforms(
         "printTone": [
             warmth,
             tint,
-            max(params["printGamma"], 0.1),
+            max(params["printGamma"] * contrast, 0.1),
             min(max(params["printMidTone"], 0.01), 0.99),
         ],
         "printRange": [
@@ -1574,41 +1588,42 @@ HUE_ANCHORS = (0.51, 1.92, 2.48, 3.40, 4.61, 5.75)  # R, Y, G, C, B, M (radians)
 TWO_PI = 2.0 * math.pi
 
 
-def smootherstep01(t: float) -> float:
-    c = min(max(float(t), 0.0), 1.0)
+def smootherstep01(t):
+    c = np.clip(np.asarray(t, dtype=np.float64), 0.0, 1.0)
     return c * c * c * (c * (c * 6.0 - 15.0) + 10.0)
 
 
-def hue_shift_and_sat(h: float, shift_a, shift_b, sat_a, sat_b):
-    """C2 smootherstep blend between adjacent canonical OKLab hue anchors (weights sum to 1)."""
-    a0, a1, a2, a3, a4, a5 = HUE_ANCHORS
-    if h < a0:
-        i0, i1, t = 5, 0, (h + TWO_PI - a5) / (a0 + TWO_PI - a5)
-    elif h < a1:
-        i0, i1, t = 0, 1, (h - a0) / (a1 - a0)
-    elif h < a2:
-        i0, i1, t = 1, 2, (h - a1) / (a2 - a1)
-    elif h < a3:
-        i0, i1, t = 2, 3, (h - a2) / (a3 - a2)
-    elif h < a4:
-        i0, i1, t = 3, 4, (h - a3) / (a4 - a3)
-    elif h < a5:
-        i0, i1, t = 4, 5, (h - a4) / (a5 - a4)
-    else:
-        i0, i1, t = 5, 0, (h - a5) / (a0 + TWO_PI - a5)
+def hue_shift_and_sat(h, shift_a, shift_b, sat_a, sat_b):
+    """C2 smootherstep blend between adjacent canonical OKLab hue anchors (weights sum to 1).
 
-    def value(idx, a, b):
-        if idx == 0: return float(a[0])
-        if idx == 1: return float(a[1])
-        if idx == 2: return float(a[2])
-        if idx == 3: return float(a[3])
-        if idx == 4: return float(b[0])
-        return float(b[1])
-
+    Accepts a scalar or a NumPy array of hue angles (radians); scalar inputs return floats.
+    """
+    scalar = np.ndim(h) == 0
+    angles = np.asarray(h, dtype=np.float64)
+    anchors = np.asarray(HUE_ANCHORS, dtype=np.float64)
+    # Extended anchor axis: [a5 - 2π, a0, a1, a2, a3, a4, a5, a0 + 2π] (7 segments).
+    extended = np.concatenate(([anchors[5] - TWO_PI], anchors, [anchors[0] + TWO_PI]))
+    segment = np.searchsorted(extended, angles, side="right") - 1
+    segment = np.clip(segment, 0, 6)
+    left = extended[segment]
+    right = extended[segment + 1]
+    t = (angles - left) / np.maximum(right - left, 1e-12)
+    i0 = np.where((segment == 0) | (segment == 6), 5, segment - 1)
+    i1 = (i0 + 1) % 6
+    shift_values = np.array(
+        [shift_a[0], shift_a[1], shift_a[2], shift_a[3], shift_b[0], shift_b[1]],
+        dtype=np.float64,
+    )
+    sat_values = np.array(
+        [sat_a[0], sat_a[1], sat_a[2], sat_a[3], sat_b[0], sat_b[1]],
+        dtype=np.float64,
+    )
     w1 = smootherstep01(t)
     w0 = 1.0 - w1
-    dh = w0 * value(i0, shift_a, shift_b) + w1 * value(i1, shift_a, shift_b)
-    hs = w0 * value(i0, sat_a, sat_b) + w1 * value(i1, sat_a, sat_b)
+    dh = w0 * shift_values[i0] + w1 * shift_values[i1]
+    hs = w0 * sat_values[i0] + w1 * sat_values[i1]
+    if scalar:
+        return float(dh), float(hs)
     return dh, hs
 
 
@@ -1689,11 +1704,10 @@ def print_density_process(density_delta, u, process: int):
 
 
 def _shape_oklab(linear, u):
-    """Per-pixel analytical OKLab shaping (vectorized where possible, scalar gamut search)."""
+    """Per-pixel analytical OKLab shaping (fully vectorized, 8-step gamut compression)."""
     lab = linear_to_oklab(linear)
     shape = lab.shape
     flat = lab.reshape(-1, 3)
-    out = np.zeros_like(flat)
     shift_a, shift_b = u["hueShiftA"], u["hueShiftB"]
     sat_a, sat_b = u["hueSatA"], u["hueSatB"]
     sat_tone = u["satTone"]
@@ -1701,30 +1715,50 @@ def _shape_oklab(linear, u):
     mid_tint = u["midTintAB"]
     high_tint = u["highTintAB"]
     global_sat = max(float(u["printLook"][0]), 0.0)
-    for k in range(flat.shape[0]):
-        L = min(max(float(flat[k, 0]), 0.0), 1.0)
-        a = float(flat[k, 1])
-        b = float(flat[k, 2])
-        chroma = math.hypot(a, b)
-        if chroma > 1e-7:
-            h = math.atan2(b, a)
-            if h < 0.0:
-                h += TWO_PI
-            dh, hs = hue_shift_and_sat(h, shift_a, shift_b, sat_a, sat_b)
-            w_shadow = 1.0 - float(smoothstep(0.0, 0.5, L))
-            w_high = float(smoothstep(0.5, 1.0, L))
-            w_mid = max(0.0, 1.0 - w_shadow - w_high)
-            env = w_shadow * sat_tone[0] + w_mid * sat_tone[1] + w_high * sat_tone[2]
-            shaped_chroma = chroma * hs * global_sat * env
-            shaped_hue = h + dh
-            a = shaped_chroma * math.cos(shaped_hue)
-            b = shaped_chroma * math.sin(shaped_hue)
-        w_s = float(smoothstep(0.0, 0.12, L)) * (1.0 - float(smoothstep(0.28, 0.52, L)))
-        w_m = float(smoothstep(0.25, 0.45, L)) * (1.0 - float(smoothstep(0.55, 0.78, L)))
-        w_h = float(smoothstep(0.48, 0.72, L)) * (1.0 - float(smoothstep(0.88, 1.0, L)))
-        a += w_s * shadow_tint[0] + w_m * mid_tint[0] + w_h * high_tint[0]
-        b += w_s * shadow_tint[1] + w_m * mid_tint[1] + w_h * high_tint[1]
-        out[k] = gamut_safe_oklab_to_linear(np.array([L, a, b]))
+    L = np.clip(flat[:, 0], 0.0, 1.0)
+    a = flat[:, 1].copy()
+    b = flat[:, 2].copy()
+    chroma = np.hypot(a, b)
+    colored = chroma > 1e-7
+    if np.any(colored):
+        h = np.arctan2(b[colored], a[colored])
+        h = np.where(h < 0.0, h + TWO_PI, h)
+        dh, hs = hue_shift_and_sat(h, shift_a, shift_b, sat_a, sat_b)
+        w_shadow = 1.0 - smoothstep(0.0, 0.5, L[colored])
+        w_high = smoothstep(0.5, 1.0, L[colored])
+        w_mid = np.maximum(0.0, 1.0 - w_shadow - w_high)
+        env = w_shadow * sat_tone[0] + w_mid * sat_tone[1] + w_high * sat_tone[2]
+        shaped_chroma = chroma[colored] * hs * global_sat * env
+        shaped_hue = h + dh
+        a[colored] = shaped_chroma * np.cos(shaped_hue)
+        b[colored] = shaped_chroma * np.sin(shaped_hue)
+    w_s = smoothstep(0.0, 0.12, L) * (1.0 - smoothstep(0.28, 0.52, L))
+    w_m = smoothstep(0.25, 0.45, L) * (1.0 - smoothstep(0.55, 0.78, L))
+    w_h = smoothstep(0.48, 0.72, L) * (1.0 - smoothstep(0.88, 1.0, L))
+    a = a + w_s * shadow_tint[0] + w_m * mid_tint[0] + w_h * high_tint[0]
+    b = b + w_s * shadow_tint[1] + w_m * mid_tint[1] + w_h * high_tint[1]
+
+    lab2 = np.stack([L, a, b], axis=-1)
+    rgb = oklab_to_linear(lab2)
+    in_gamut = np.all((rgb >= 0.0) & (rgb <= 1.0), axis=-1)
+    out = rgb.copy()
+    if not np.all(in_gamut):
+        bad = ~in_gamut
+        Lb = L[bad]
+        ab = a[bad]
+        bb = b[bad]
+        lo = np.zeros(Lb.shape, dtype=np.float64)
+        hi = np.ones(Lb.shape, dtype=np.float64)
+        zeros = np.zeros_like(Lb)
+        best = oklab_to_linear(np.stack([Lb, zeros, zeros], axis=-1))
+        for _ in range(8):
+            mid = 0.5 * (lo + hi)
+            cand = oklab_to_linear(np.stack([Lb, ab * mid, bb * mid], axis=-1))
+            ok = np.all((cand >= 0.0) & (cand <= 1.0), axis=-1)
+            lo = np.where(ok, mid, lo)
+            hi = np.where(ok, hi, mid)
+            best = np.where(ok[:, None], cand, best)
+        out[bad] = np.clip(best, 0.0, 1.0)
     return out.reshape(shape)
 
 
@@ -1831,6 +1865,89 @@ def point_transform(params: dict, rgb, width: int = 64, ev_offset: float = 0.0,
 def srgb_oetf(x):
     c = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
     return np.where(c <= 0.0031308, 12.92 * c, 1.055 * (c ** (1.0 / 2.4)) - 0.055)
+
+
+def srgb_eotf(x):
+    c = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+# ---------------------------------------------------------------------------
+# Stage 11A — Iridas .cube 3D LUT reference (mirrors CubeLUTExporter.swift)
+# ---------------------------------------------------------------------------
+
+CUBE_LUT_SIZE = 33
+CUBE_LUT_ENTRIES = CUBE_LUT_SIZE ** 3
+
+
+def cube_lut_lattice_linear(size: int = CUBE_LUT_SIZE, target: str = "rec709") -> np.ndarray:
+    """33³ input lattice in scene-linear working space, strict R-fastest order."""
+    coords = np.linspace(0.0, 1.0, size, dtype=np.float64)
+    # indexing='ij' over (b, g, r) => axis0 = b, axis1 = g, axis2 = r (r fastest).
+    b, g, r = np.meshgrid(coords, coords, coords, indexing="ij")
+    encoded = np.stack([r, g, b], axis=-1).reshape(-1, 3)
+    linear = srgb_eotf(encoded)
+    if target == "displayP3":
+        linear = linear @ P3_TO_SRGB.T
+    return linear
+
+
+def cube_lut_entries(
+    stock_id: str,
+    size: int = CUBE_LUT_SIZE,
+    target: str = "rec709",
+    ev_offset: float = 0.0,
+    filter_warmth: float = 0.0,
+    filter_tint: float = 0.0,
+    saturation: float | None = None,
+    print_contrast: float = 1.0,
+) -> np.ndarray:
+    """Encoded display-space RGB rows (N×3, R-fastest) baked by the NumPy Stage 10E engine."""
+    params = STOCKS[stock_id]
+    u = make_uniforms(
+        params,
+        size * size,
+        size,
+        grain_enabled=False,
+        ev_offset=ev_offset,
+        filter_warmth=filter_warmth,
+        filter_tint=filter_tint,
+        saturation=saturation,
+        print_contrast=print_contrast,
+    )
+    linear = point_transform_uniform(cube_lut_lattice_linear(size, target), u)
+    if target == "displayP3":
+        encoded = srgb_oetf(np.clip(linear @ SRGB_TO_P3.T, 0.0, 1.0))
+    else:
+        encoded = srgb_oetf(linear)
+    return np.clip(sanitize(encoded), 0.0, 1.0)
+
+
+def serialize_cube_lut(
+    entries: np.ndarray,
+    stock_id: str,
+    target: str = "rec709",
+    size: int = CUBE_LUT_SIZE,
+) -> str:
+    """Serializes encoded rows into Iridas .cube text with strict R-fastest loop ordering."""
+    params = STOCKS[stock_id]
+    process = {0: "ECN-2", 1: "C-41", 2: "E-6", 3: "B&W"}.get(int(params["processType"]), "ECN-2")
+    space = "sRGB/Rec.709" if target == "rec709" else "Display P3"
+    lines = [
+        "# Generated by CineGlass",
+        f"# Stock: {stock_id} ({stock_id}) | Process: {process} | Space: {space}",
+        f'TITLE "CineGlass {stock_id}"',
+        f"LUT_3D_SIZE {size}",
+        "DOMAIN_MIN 0.000000 0.000000 0.000000",
+        "DOMAIN_MAX 1.000000 1.000000 1.000000",
+    ]
+    for b in range(size):
+        for g in range(size):
+            for r in range(size):
+                index = r + size * g + size * size * b
+                row = entries[index]
+                lines.append(f"{row[0]:.6f} {row[1]:.6f} {row[2]:.6f}")
+    return "\n".join(lines) + "\n"
 
 
 def gaussian_blur_axis(image: np.ndarray, sigma: float, axis: int) -> np.ndarray:
@@ -3247,4 +3364,94 @@ def test_hue_sector_weights_sum_to_one_and_neutral_invariant():
     dark = np.array([[0.001, 0.001, 0.006], [0.003, 0.003, 0.010]])
     out = point_transform(p, dark, width=4)
     assert float(out[0].max() - out[0].min()) < 0.002
+
+
+# ---------------------------------------------------------------------------
+# Stage 11A — .cube LUT serialization, lattice integrity & contrast override
+# ---------------------------------------------------------------------------
+
+
+def test_contrast_override_scales_print_gamma_in_uniforms():
+    params = STOCKS["fuji_classic_neg"]
+    base = make_uniforms(params, 1089, 33, grain_enabled=False)
+    boosted = make_uniforms(params, 1089, 33, grain_enabled=False, print_contrast=1.4)
+    assert base["printTone"][2] == pytest.approx(params["printGamma"], abs=1e-12)
+    assert boosted["printTone"][2] == pytest.approx(params["printGamma"] * 1.4, abs=1e-12)
+    clamped_low = make_uniforms(params, 1089, 33, grain_enabled=False, print_contrast=0.01)
+    clamped_high = make_uniforms(params, 1089, 33, grain_enabled=False, print_contrast=99.0)
+    assert clamped_low["printTone"][2] == pytest.approx(params["printGamma"] * 0.25, abs=1e-12)
+    assert clamped_high["printTone"][2] == pytest.approx(params["printGamma"] * 4.0, abs=1e-12)
+
+
+def test_cube_lut_r_fastest_serialization_and_lattice_integrity():
+    size = CUBE_LUT_SIZE
+    assert size == 33 and CUBE_LUT_ENTRIES == 35937
+    coords = np.linspace(0.0, 1.0, size, dtype=np.float64)
+    b_grid, g_grid, r_grid = np.meshgrid(coords, coords, coords, indexing="ij")
+    identity = np.stack([r_grid, g_grid, b_grid], axis=-1).reshape(-1, 3)
+    assert identity.shape == (35937, 3)
+    # R-fastest identity: row 1 advances R, row 33 advances G, row 1089 advances B.
+    assert np.allclose(identity[0], [0.0, 0.0, 0.0])
+    assert identity[1][0] > 0.0 and identity[1][1] == 0.0 and identity[1][2] == 0.0
+    assert identity[33][1] > 0.0 and identity[33][0] == 0.0 and identity[33][2] == 0.0
+    assert identity[1089][2] > 0.0 and identity[1089][0] == 0.0 and identity[1089][1] == 0.0
+
+    # Full 33³ monochrome lattice: strictly achromatic and finite in [0, 1].
+    mono = cube_lut_entries("kodak_trix_400", size=size)
+    assert mono.shape == (35937, 3)
+    assert np.all(np.isfinite(mono))
+    assert float(mono.min()) >= 0.0 and float(mono.max()) <= 1.0
+    assert float((mono.max(axis=1) - mono.min(axis=1)).max()) < 1e-12
+    assert float(np.abs(mono - identity).max()) > 0.1  # not an identity pass-through
+
+    text = serialize_cube_lut(mono, "kodak_trix_400", "rec709", size)
+    lines = text.splitlines()
+    assert lines[0] == "# Generated by CineGlass"
+    assert lines[1] == "# Stock: kodak_trix_400 (kodak_trix_400) | Process: B&W | Space: sRGB/Rec.709"
+    assert lines[2] == 'TITLE "CineGlass kodak_trix_400"'
+    assert lines[3] == "LUT_3D_SIZE 33"
+    assert lines[4] == "DOMAIN_MIN 0.000000 0.000000 0.000000"
+    assert lines[5] == "DOMAIN_MAX 1.000000 1.000000 1.000000"
+    rows = lines[6:]
+    assert len(rows) == 35937
+    parsed = np.array([[float(v) for v in row.split()] for row in rows], dtype=np.float64)
+    assert np.allclose(parsed, mono, atol=1e-6)
+
+    # R-fastest index mapping matches direct NumPy Stage 10E evaluations at lattice points.
+    lattice = cube_lut_lattice_linear(size, "rec709")
+    u_mono = make_uniforms(STOCKS["kodak_trix_400"], size * size, size, grain_enabled=False)
+    for r, g, b in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (32, 0, 0), (0, 32, 0), (0, 0, 32), (17, 9, 25)]:
+        index = r + size * g + size * size * b
+        direct = srgb_oetf(point_transform_uniform(lattice[index:index + 1], u_mono))[0]
+        assert np.allclose(parsed[index], direct, atol=1e-6)
+
+    # Color stocks: full 33³ finite/in-gamut, distinct non-identity, dark corners never blue-explode.
+    color_entries = {}
+    for stock_id in ["fuji_classic_neg", "kodak_portra_800"]:
+        entries = cube_lut_entries(stock_id, size=size)
+        color_entries[stock_id] = entries
+        assert entries.shape == (35937, 3)
+        assert np.all(np.isfinite(entries)) and np.all(entries >= 0.0) and np.all(entries <= 1.0)
+        assert float(np.abs(entries - identity).max()) > 0.1
+        for r, g, b in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]:
+            index = r + size * g + size * size * b
+            row = entries[index]
+            assert float(row.max()) < 0.08, f"{stock_id} dark corner lifted: {row}"
+            assert float(row.max() - row.min()) < 0.05, f"{stock_id} dark corner chroma: {row}"
+    assert float(np.abs(color_entries["fuji_classic_neg"] - color_entries["kodak_portra_800"]).max()) > 0.05
+
+    # Display P3 target: valid header and distinct encoded output vs Rec.709.
+    p3 = cube_lut_entries("fuji_classic_neg", size=size, target="displayP3")
+    assert float(np.abs(p3 - color_entries["fuji_classic_neg"]).max()) > 1e-3
+    p3_text = serialize_cube_lut(p3, "fuji_classic_neg", "displayP3", size)
+    assert p3_text.splitlines()[1].endswith("| Process: C-41 | Space: Display P3")
+
+    # Active timing overrides (warmth / contrast / exposure) alter the baked lattice.
+    base9 = cube_lut_entries("fuji_classic_neg", size=9)
+    warm9 = cube_lut_entries("fuji_classic_neg", size=9, filter_warmth=0.2)
+    contrast9 = cube_lut_entries("fuji_classic_neg", size=9, print_contrast=1.4)
+    ev9 = cube_lut_entries("fuji_classic_neg", size=9, ev_offset=0.5)
+    assert float(np.abs(warm9 - base9).max()) > 0.005
+    assert float(np.abs(contrast9 - base9).max()) > 0.005
+    assert float(np.abs(ev9 - base9).max()) > 0.005
 

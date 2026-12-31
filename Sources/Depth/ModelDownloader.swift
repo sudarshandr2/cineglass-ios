@@ -442,7 +442,12 @@ private final class ModelArchiveDownloadDelegate: NSObject, URLSessionDownloadDe
 
 /// Swift `actor` managing on-demand download, optional streaming SHA-256 verification, unzip,
 /// local Files import (AirDrop / iCloud Drive / On My iPhone), CoreML compilation into
-/// `Application Support/Models/DepthPro2/`, and storage cleanup.
+/// `Application Support/CineGlass/Models/DepthPro2/`, and storage cleanup.
+///
+/// Stage 11A storage durability: models live under `Library/Application Support` (never
+/// `Library/Caches` or `tmp`, which iOS may purge under storage pressure), every installed model
+/// directory/file is excluded from iCloud Backup (`isExcludedFromBackup = true`), and legacy
+/// `Library/Caches` / `Application Support/Models` artifacts migrate in place without re-download.
 ///
 /// Uses `async/await` + `URLSession` exclusively (zero GCD).
 actor ModelDownloader {
@@ -468,8 +473,16 @@ actor ModelDownloader {
         modelsRootDirectory: URL? = nil,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
-        self.fileManager = FileManager.default
-        let root = modelsRootDirectory ?? Self.defaultModelsRootDirectory()
+        let fileManager = FileManager.default
+        self.fileManager = fileManager
+        let root: URL
+        if let modelsRootDirectory {
+            root = modelsRootDirectory
+            Self.excludeFromBackup(root, fileManager: fileManager)
+        } else {
+            root = Self.defaultModelsRootDirectory()
+            Self.prepareStorage(at: root, fileManager: fileManager)
+        }
         self.modelsRootDirectory = root
         self.physicalMemoryBytes = physicalMemoryBytes
         let recommended = DepthPro2TierPolicy.recommendedTier(forPhysicalMemoryBytes: physicalMemoryBytes)
@@ -484,13 +497,190 @@ actor ModelDownloader {
         }
     }
 
-    /// `Application Support/Models/DepthPro2/`.
+    /// Canonical durable model storage: `Library/Application Support/CineGlass/Models/DepthPro2/`.
+    /// Never `Library/Caches` or `tmp` (iOS purges both under storage pressure).
     nonisolated static func defaultModelsRootDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Application Support", isDirectory: true)
         return base
+            .appendingPathComponent("CineGlass", isDirectory: true)
             .appendingPathComponent("Models", isDirectory: true)
             .appendingPathComponent("DepthPro2", isDirectory: true)
+    }
+
+    /// Legacy model locations migrated once into the durable Application Support root:
+    /// the pre-Stage-11A `Application Support/Models/DepthPro2` directory and any
+    /// `Library/Caches` model artifacts iOS could purge overnight.
+    nonisolated static func defaultLegacyModelRoots(fileManager: FileManager = .default) -> [URL] {
+        var roots: [URL] = []
+        if let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            roots.append(
+                appSupport
+                    .appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent("DepthPro2", isDirectory: true)
+            )
+        }
+        if let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            roots.append(
+                caches
+                    .appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent("DepthPro2", isDirectory: true)
+            )
+            roots.append(
+                caches
+                    .appendingPathComponent("CineGlass", isDirectory: true)
+                    .appendingPathComponent("Models", isDirectory: true)
+                    .appendingPathComponent("DepthPro2", isDirectory: true)
+            )
+        }
+        return roots
+    }
+
+    /// Startup/storage-init entry point: creates the durable model root, migrates any legacy
+    /// model artifacts without re-download, and excludes the root from iCloud Backup.
+    nonisolated static func prepareDefaultStorageIfNeeded(fileManager: FileManager = .default) {
+        prepareStorage(at: defaultModelsRootDirectory(), fileManager: fileManager)
+    }
+
+    /// Safe, idempotent storage preparation. Creates `root`, moves/merges any artifacts from
+    /// `legacyRoots` without overwriting newer files, removes empty legacy folders, and marks the
+    /// root plus every installed model directory/file `isExcludedFromBackup = true`.
+    /// Returns the number of legacy roots that yielded migrated artifacts.
+    @discardableResult
+    nonisolated static func prepareStorage(
+        at root: URL,
+        legacyRoots: [URL]? = nil,
+        fileManager: FileManager = .default
+    ) -> Int {
+        let roots = legacyRoots ?? defaultLegacyModelRoots(fileManager: fileManager)
+        let rootExisted = fileManager.fileExists(atPath: root.path)
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        var migratedRoots = 0
+        var sawLegacyRoot = false
+        for legacy in roots where fileManager.fileExists(atPath: legacy.path) {
+            sawLegacyRoot = true
+            if migrateLegacyContents(from: legacy, to: root, fileManager: fileManager) {
+                migratedRoots += 1
+            }
+            removeEmptyLegacyDirectory(legacy, fileManager: fileManager)
+        }
+        // Recursive enumeration runs on first creation or when legacy artifacts migrated; on
+        // later launches with an already-excluded root only the root URL flag is refreshed.
+        if !rootExisted || sawLegacyRoot {
+            excludeFromBackup(root, fileManager: fileManager)
+        } else {
+            markExcludedFromBackup(root)
+        }
+        return migratedRoots
+    }
+
+    /// Recursively marks `url` and every contained directory/file `isExcludedFromBackup = true`
+    /// so downloaded CoreML weights stay on-device without inflating iCloud Backup.
+    nonisolated static func excludeFromBackup(_ url: URL, fileManager: FileManager = .default) {
+        markExcludedFromBackup(url)
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let enumerator = fileManager.enumerator(
+                  at: url,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: []
+              ) else {
+            return
+        }
+        for case let child as URL in enumerator {
+            markExcludedFromBackup(child)
+        }
+    }
+
+    private nonisolated static func markExcludedFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
+    }
+
+    /// Moves missing items from `legacy` into `destination` (merging same-name directories),
+    /// preserving any existing destination file instead of overwriting it.
+    private nonisolated static func migrateLegacyContents(
+        from legacy: URL,
+        to destination: URL,
+        fileManager: FileManager
+    ) -> Bool {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: legacy,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return false
+        }
+        var movedAny = false
+        for item in items {
+            var isDirectory: ObjCBool = false
+            let itemIsDirectory = fileManager.fileExists(atPath: item.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+            // A legacy folder already named `DepthPro2` merges into the `DepthPro2` root instead
+            // of nesting as `DepthPro2/DepthPro2`.
+            if itemIsDirectory, item.lastPathComponent == destination.lastPathComponent {
+                if migrateLegacyContents(from: item, to: destination, fileManager: fileManager) {
+                    movedAny = true
+                }
+                removeIfEmpty(item, fileManager: fileManager)
+                continue
+            }
+            let target = destination.appendingPathComponent(item.lastPathComponent, isDirectory: itemIsDirectory)
+            if !fileManager.fileExists(atPath: target.path) {
+                do {
+                    try fileManager.moveItem(at: item, to: target)
+                    movedAny = true
+                } catch {
+                    if (try? fileManager.copyItem(at: item, to: target)) != nil {
+                        try? fileManager.removeItem(at: item)
+                        movedAny = true
+                    } else {
+                        try? fileManager.removeItem(at: target)
+                    }
+                }
+            } else if itemIsDirectory {
+                if migrateLegacyContents(from: item, to: target, fileManager: fileManager) {
+                    movedAny = true
+                }
+                removeIfEmpty(item, fileManager: fileManager)
+            } else {
+                // Destination already holds a file with this name; keep it and drop the stale copy.
+                try? fileManager.removeItem(at: item)
+            }
+        }
+        return movedAny
+    }
+
+    private nonisolated static func removeIfEmpty(_ url: URL, fileManager: FileManager) {
+        guard let contents = try? fileManager.contentsOfDirectory(atPath: url.path),
+              contents.isEmpty else {
+            return
+        }
+        try? fileManager.removeItem(at: url)
+    }
+
+    /// Removes a now-empty legacy model folder and empty `Models` / `CineGlass` parents without
+    /// ever touching `Library`, `Caches`, or `Application Support` themselves.
+    private nonisolated static func removeEmptyLegacyDirectory(_ legacy: URL, fileManager: FileManager) {
+        var current = legacy
+        var depth = 0
+        while depth < 3 {
+            guard let contents = try? fileManager.contentsOfDirectory(atPath: current.path),
+                  contents.isEmpty else {
+                return
+            }
+            try? fileManager.removeItem(at: current)
+            let parent = current.deletingLastPathComponent()
+            let name = parent.lastPathComponent
+            guard name == "Models" || name == "CineGlass" else { return }
+            current = parent
+            depth += 1
+        }
     }
 
     /// Destination path for the compiled `.mlmodelc` bundle.
@@ -732,7 +922,7 @@ actor ModelDownloader {
     /// Hugging Face Hub.
     ///
     /// Queries the recursive tree JSON, downloads every regular file under
-    /// `depthpro2-s_w4.mlpackage/` into `Application Support/Models/DepthPro2/depthpro2-s_w4.mlpackage/`
+    /// `depthpro2-s_w4.mlpackage/` into `Application Support/CineGlass/Models/DepthPro2/depthpro2-s_w4.mlpackage/`
     /// while streaming combined byte-level progress (`0% → 100%`) to `.downloading(progress:)`,
     /// verifies Git LFS SHA-256 digests when the Hub reports them, then compiles the package with
     /// `MLModel.compileModel(at:)` and moves the compiled bundle into `depthpro2-s_w4.mlmodelc`.
@@ -858,7 +1048,7 @@ actor ModelDownloader {
             }
             let totalBytes = max(HuggingFaceTreeParser.totalBytes(files), 1)
 
-            // --- 2. Stage every file into Application Support/Models/DepthPro2/<package> ---
+            // --- 2. Stage every file into Application Support/CineGlass/Models/DepthPro2/<package> ---
             if fileManager.fileExists(atPath: stagedPackage.path) {
                 try fileManager.removeItem(at: stagedPackage)
             }
@@ -907,6 +1097,8 @@ actor ModelDownloader {
                 completedBytes += file.size
             }
             setState(.downloading(progress: 1.0))
+
+            Self.excludeFromBackup(stagedPackage, fileManager: fileManager)
 
             // --- 3. Compile with CoreML and move the compiled bundle into place ----
             guard isModelPackage(stagedPackage) else {
@@ -1283,6 +1475,8 @@ actor ModelDownloader {
             } catch {
                 throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
             }
+            Self.excludeFromBackup(destination, fileManager: fileManager)
+            Self.excludeFromBackup(modelsRootDirectory, fileManager: fileManager)
             return destination
         }
         setState(.compiling)
@@ -1306,6 +1500,8 @@ actor ModelDownloader {
         } catch {
             throw ModelDownloaderError.fileSystemFailed(error.localizedDescription)
         }
+        Self.excludeFromBackup(destination, fileManager: fileManager)
+        Self.excludeFromBackup(modelsRootDirectory, fileManager: fileManager)
         return destination
     }
 

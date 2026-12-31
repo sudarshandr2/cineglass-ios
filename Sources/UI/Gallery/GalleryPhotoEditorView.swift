@@ -45,6 +45,8 @@ struct GalleryPhotoEditorView: View {
     @State private var isWorking = false
     @State private var compareFraction: Double = 0.5
     @State private var shareItem: GalleryShareItem?
+    @State private var showsShareOptions = false
+    @State private var pendingShareTemporaryURL: URL?
     @State private var showsDeleteConfirmation = false
     @State private var actionTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
@@ -82,6 +84,11 @@ struct GalleryPhotoEditorView: View {
                     .frame(maxWidth: .infinity, alignment: .top)
                     .allowsHitTesting(false)
 
+                if showsShareOptions {
+                    shareOptionsMenu
+                        .transition(.opacity)
+                }
+
                 if showsDeleteConfirmation {
                     deleteConfirmation
                         .transition(.opacity)
@@ -97,6 +104,7 @@ struct GalleryPhotoEditorView: View {
             actionTask?.cancel()
             exportTask?.cancel()
             toastDismissTask?.cancel()
+            cleanupSharedTemporaryFile()
         }
         .onChange(of: darkroom.renderSignature) { oldSignature, newSignature in
             // Stage 10E P0: tapping any film stock (including every monochrome stock, on any
@@ -113,8 +121,10 @@ struct GalleryPhotoEditorView: View {
         .onChange(of: activeToast) { _, toast in
             scheduleToastDismissal(for: toast)
         }
-        .sheet(item: $shareItem) { item in
-            GalleryActivityView(image: item.image)
+        .sheet(item: $shareItem, onDismiss: {
+            cleanupSharedTemporaryFile()
+        }) { item in
+            GalleryActivityView(activityItems: item.activityItems)
         }
         .accessibilityElement(children: .contain)
     }
@@ -148,9 +158,9 @@ struct GalleryPhotoEditorView: View {
 
             quietIconButton(
                 systemImage: "square.and.arrow.up",
-                label: "Share photo",
+                label: darkroom.selectedFilmStock == nil ? "Share photo" : "Share photo or export LUT",
                 tint: ThemeTokens.boneWhite,
-                action: share
+                action: shareTapped
             )
 
             quietIconButton(
@@ -452,6 +462,124 @@ struct GalleryPhotoEditorView: View {
         }
     }
 
+    // MARK: - Share menu (photo + 33³ .cube LUT export when a film stock is active)
+
+    private var shareOptionsMenu: some View {
+        ZStack {
+            ThemeTokens.opticalCanvas.opacity(0.72)
+                .ignoresSafeArea()
+                .onTapGesture { dismissShareOptions() }
+                .accessibilityHidden(true)
+
+            GeometryReader { proxy in
+                ScrollView {
+                    ZStack(alignment: .center) {
+                        Color.clear
+                            .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture { dismissShareOptions() }
+                            .accessibilityHidden(true)
+
+                        VStack(spacing: ThemeTokens.Spacing.sm) {
+                            Text("Share")
+                            .font(.system(.headline, weight: .semibold))
+                            .foregroundStyle(ThemeTokens.boneWhite)
+                            .multilineTextAlignment(.center)
+                        Text(shareOptionsSubtitle)
+                            .font(.footnote)
+                            .foregroundStyle(ThemeTokens.graphite)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        shareOptionButton(
+                            title: "Share Photo",
+                            accessibilityLabel: "Share photo",
+                            accessibilityHint: "Opens the system share sheet for the rendered photo",
+                            fill: ThemeTokens.tactileKey,
+                            labelColor: ThemeTokens.boneWhite
+                        ) {
+                            dismissShareOptions()
+                            sharePhoto()
+                        }
+                        shareOptionButton(
+                            title: "Export .cube LUT (Rec.709)",
+                            accessibilityLabel: "Export .cube LUT Rec.709",
+                            accessibilityHint: "Bakes this film stock as a 33 point cube LUT for Rec.709 or sRGB",
+                            fill: ThemeTokens.tactileKey,
+                            labelColor: ThemeTokens.boneWhite
+                        ) {
+                            dismissShareOptions()
+                            exportCubeLUT(target: .rec709)
+                        }
+                        shareOptionButton(
+                            title: "Export .cube LUT (Display P3)",
+                            accessibilityLabel: "Export .cube LUT Display P3",
+                            accessibilityHint: "Bakes this film stock as a 33 point cube LUT for Display P3",
+                            fill: ThemeTokens.tactileKey,
+                            labelColor: ThemeTokens.boneWhite
+                        ) {
+                            dismissShareOptions()
+                            exportCubeLUT(target: .displayP3)
+                        }
+                        shareOptionButton(
+                            title: "Cancel",
+                            accessibilityLabel: "Cancel",
+                            accessibilityHint: "Closes the share menu without sharing",
+                            fill: ThemeTokens.chassis,
+                            labelColor: ThemeTokens.graphite
+                        ) {
+                            dismissShareOptions()
+                        }
+                    }
+                        .padding(ThemeTokens.Spacing.xl)
+                        .frame(maxWidth: 420)
+                        .background(
+                            ThemeTokens.recessedWell,
+                            in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.card, style: .continuous)
+                        )
+                        .padding(.horizontal, ThemeTokens.Spacing.xl)
+                        .padding(.vertical, ThemeTokens.Spacing.lg)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var shareOptionsSubtitle: String {
+        guard let stock = darkroom.selectedFilmStock else { return "CineGlass" }
+        let name = Self.compactFilmName(stock)
+        return "\(name) · 33³ .cube LUT with active Film Lab timing"
+    }
+
+    private func shareOptionButton(
+        title: String,
+        accessibilityLabel: String,
+        accessibilityHint: String,
+        fill: Color,
+        labelColor: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(.body, weight: .semibold))
+                .foregroundStyle(labelColor)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, ThemeTokens.Spacing.md)
+                .padding(.vertical, ThemeTokens.Spacing.sm)
+                .frame(maxWidth: .infinity, minHeight: ThemeTokens.Layout.minTouchTarget)
+                .background(fill, in: RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: ThemeTokens.Radius.key, style: .continuous))
+        }
+        .buttonStyle(CineGlassPressStyle())
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(accessibilityHint)
+    }
+
     // MARK: - Destructive delete confirmation
 
     private var deleteConfirmation: some View {
@@ -615,11 +743,30 @@ struct GalleryPhotoEditorView: View {
         onBackToGrid()
     }
 
-    private func share() {
+    private func shareTapped() {
+        guard !isWorking else { return }
+        if darkroom.selectedFilmStock == nil {
+            sharePhoto()
+        } else {
+            actionErrorMessage = nil
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                showsDeleteConfirmation = false
+                showsShareOptions = true
+            }
+        }
+    }
+
+    private func dismissShareOptions() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            showsShareOptions = false
+        }
+    }
+
+    private func sharePhoto() {
         guard !isWorking else { return }
         actionErrorMessage = nil
         if let originalImage {
-            shareItem = GalleryShareItem(image: resolvedShareImage(original: originalImage))
+            shareItem = GalleryShareItem(payload: .image(resolvedShareImage(original: originalImage)))
             return
         }
         isWorking = true
@@ -630,11 +777,54 @@ struct GalleryPhotoEditorView: View {
             isWorking = false
             if let resolved {
                 originalImage = resolved
-                shareItem = GalleryShareItem(image: resolvedShareImage(original: resolved))
+                shareItem = GalleryShareItem(payload: .image(resolvedShareImage(original: resolved)))
             } else {
                 actionErrorMessage = "Couldn't load this photo to share."
             }
         }
+    }
+
+    private func exportCubeLUT(target: CubeLUTExporter.Target) {
+        guard !isWorking, let stock = darkroom.selectedFilmStock else { return }
+        actionErrorMessage = nil
+        isWorking = true
+        actionTask?.cancel()
+        let overrides = darkroom.effectiveLabSettings.toOverrides()
+        actionTask = Task {
+            do {
+                let cube = try await CubeLUTExporter.makeLUT(
+                    stock: stock,
+                    overrides: overrides,
+                    target: target
+                )
+                guard !Task.isCancelled else {
+                    isWorking = false
+                    return
+                }
+                let url = try CubeLUTExporter.writeTemporaryFile(cube, stock: stock, target: target)
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: url)
+                    isWorking = false
+                    return
+                }
+                pendingShareTemporaryURL = url
+                isWorking = false
+                shareItem = GalleryShareItem(payload: .file(url))
+            } catch {
+                guard !Task.isCancelled else {
+                    isWorking = false
+                    return
+                }
+                isWorking = false
+                actionErrorMessage = "Couldn't export LUT: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cleanupSharedTemporaryFile() {
+        guard let url = pendingShareTemporaryURL else { return }
+        try? FileManager.default.removeItem(at: url)
+        pendingShareTemporaryURL = nil
     }
 
     /// Rendered edited image when edits exist, otherwise the original photo immediately.
@@ -655,6 +845,7 @@ struct GalleryPhotoEditorView: View {
     private func presentDeleteConfirmation() {
         guard !isWorking else { return }
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            showsShareOptions = false
             showsDeleteConfirmation = true
         }
     }
@@ -686,16 +877,28 @@ struct GalleryPhotoEditorView: View {
 
 // MARK: - Share sheet
 
+private enum GallerySharePayload {
+    case image(UIImage)
+    case file(URL)
+}
+
 private struct GalleryShareItem: Identifiable {
     let id = UUID()
-    let image: UIImage
+    let payload: GallerySharePayload
+
+    var activityItems: [Any] {
+        switch payload {
+        case .image(let image): [image]
+        case .file(let url): [url]
+        }
+    }
 }
 
 private struct GalleryActivityView: UIViewControllerRepresentable {
-    let image: UIImage
+    let activityItems: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

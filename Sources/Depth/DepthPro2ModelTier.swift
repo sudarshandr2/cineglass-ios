@@ -112,7 +112,7 @@ enum DepthPro2ModelTier: String, CaseIterable, Codable, Sendable, Identifiable {
 
 /// Shared `depthpro2-fov` field-of-view head (`depthpro2-fov_512x896.mlpackage`, 91 MB).
 ///
-/// One single package is installed once in `Application Support/Models/DepthPro2/` and reused by
+/// One single package is installed once in `Application Support/CineGlass/Models/DepthPro2/` and reused by
 /// every depth tier (`S` / `B` / `L` / `H+`) for the rare frames whose EXIF focal length is absent;
 /// it is never duplicated inside each depth package.
 struct DepthPro2FOVModel: Sendable, Equatable, Identifiable {

@@ -5,6 +5,9 @@ struct CineGlassApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // Stage 11A: migrate any legacy model artifacts into Application Support/CineGlass/Models
+        // and exclude them from iCloud Backup before the logger snapshots installed tiers.
+        ModelDownloader.prepareDefaultStorageIfNeeded()
         // Rotate the previous run's log into session-previous.log and start a fresh current
         // session with the structured environment header before any view or pipeline logs.
         AppSessionLogger.shared.startNewSession()

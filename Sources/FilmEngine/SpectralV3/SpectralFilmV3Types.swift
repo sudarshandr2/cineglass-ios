@@ -135,7 +135,8 @@ struct SpectralV3Uniforms: Sendable, Equatable {
         filterTint: Float = 0,
         halationStrength: Float? = nil,
         grainScale: Float? = nil,
-        saturation: Float? = nil
+        saturation: Float? = nil,
+        printContrast: Float = 1
     ) -> SpectralV3Uniforms {
         let safeWidth = max(width, 1)
         let safeHeight = max(height, 1)
@@ -175,7 +176,7 @@ struct SpectralV3Uniforms: Sendable, Equatable {
             printTone: SIMD4<Float>(
                 warmth,
                 tint,
-                max(params.printGamma, 0.1),
+                max(params.printGamma * Self.contrastMultiplier(printContrast), 0.1),
                 min(max(params.printMidTone, 0.01), 0.99)
             ),
             printRange: SIMD4<Float>(
@@ -248,6 +249,12 @@ struct SpectralV3Uniforms: Sendable, Equatable {
         let a = values.count > 0 && values[0].isFinite ? values[0] : 0
         let b = values.count > 1 && values[1].isFinite ? values[1] : 0
         return SIMD4<Float>(a, b, 0, 0)
+    }
+
+    /// Clamps the active Film Lab print-contrast multiplier (1.0 = stock profile) to a safe range.
+    private static func contrastMultiplier(_ value: Float) -> Float {
+        guard value.isFinite else { return 1 }
+        return min(max(value, 0.25), 4.0)
     }
 
     /// Packs a 3-value coupler row into a 16-byte SIMD4 (`w` carries `couplerStrength` on row 0).
