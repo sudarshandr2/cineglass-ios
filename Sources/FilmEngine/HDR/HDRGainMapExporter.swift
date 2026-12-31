@@ -1,5 +1,4 @@
 import CoreGraphics
-import CoreVideo
 import Foundation
 import ImageIO
 import Metal
@@ -312,73 +311,7 @@ final class HDRGainMapExporter: @unchecked Sendable {
         return bitmap.hasSpecularGain ? bitmap : nil
     }
 
-    // MARK: - ISO 21496-1 / Apple HDR gain map metadata & auxiliary data
-
-    /// Builds the ISO 21496-1 (`hdrgm`) + Apple (`HDRGainMap`) XMP metadata for the gain map.
-    ///
-    /// Parsed from a canonical XMP packet rather than `CGImageMetadataSetValueWithPath` because
-    /// ImageIO on iOS 26 rejects programmatically-created custom-namespace tags in auxiliary
-    /// metadata with `kCMPhotoError_InvalidParameter` (-16990) and silently drops the gain map.
-    static func makeGainMapMetadata(
-        headroomStops: Float,
-        maxLinearGain: Float
-    ) -> CGImageMetadata? {
-        let stops = ProOpticsSettings.sanitizedHeadroom(headroomStops)
-        let stopsText = String(format: "%.6f", stops)
-        let headroom = maxLinearGain.isFinite ? maxLinearGain : pow(2.0, stops)
-        let headroomText = String(format: "%.6f", headroom)
-        let xml = """
-        <?xpacket begin="\u{FEFF}" id="W5M0MpCehiHzreSzNTczkc9d"?>
-        <x:xmpmeta xmlns:x="adobe:ns:meta/">
-         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about=""
-           xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
-           hdrgm:Version="1.0"
-           hdrgm:GainMapMin="0"
-           hdrgm:GainMapMax="\(stopsText)"
-           hdrgm:Gamma="1"
-           hdrgm:OffsetSDR="0"
-           hdrgm:OffsetHDR="0"
-           hdrgm:HDRCapacityMin="0"
-           hdrgm:HDRCapacityMax="\(stopsText)"
-           hdrgm:BaseRenditionIsHDR="False"
-           xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"
-           HDRGainMap:HDRGainMapVersion="131072"
-           HDRGainMap:HDRGainMapHeadroom="\(headroomText)"/>
-         </rdf:RDF>
-        </x:xmpmeta>
-        <?xpacket end="w"?>
-        """
-        guard let data = xml.data(using: .utf8) else { return nil }
-        return CGImageMetadataCreateFromXMPData(data as CFData)
-    }
-
-    /// Builds the `kCGImageAuxiliaryDataTypeISOGainMap` auxiliary data info dictionary for ImageIO.
-    static func auxiliaryDataInfo(for bitmap: HDRGainMapBitmap) -> CFDictionary? {
-        guard bitmap.width > 0, bitmap.height > 0,
-              bitmap.pixels.count >= bitmap.bytesPerRow * bitmap.height,
-              let metadata = makeGainMapMetadata(
-                  headroomStops: bitmap.headroomStops,
-                  maxLinearGain: bitmap.maxLinearGain
-              ) else {
-            return nil
-        }
-        let description: [CFString: Any] = [
-            kCGImagePropertyWidth: bitmap.width,
-            kCGImagePropertyHeight: bitmap.height,
-            kCGImagePropertyBytesPerRow: bitmap.bytesPerRow,
-            kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
-        ]
-        // Only the three documented keys are supplied (data, layout description, XMP metadata);
-        // adding an explicit DeviceGray color space makes CMPhoto reject the auxiliary image on
-        // iOS 26 with kCMPhotoError_InvalidParameter (-16990).
-        let info: [CFString: Any] = [
-            kCGImageAuxiliaryDataInfoData: bitmap.pixels as CFData,
-            kCGImageAuxiliaryDataInfoDataDescription: description as CFDictionary,
-            kCGImageAuxiliaryDataInfoMetadata: metadata
-        ]
-        return info as CFDictionary
-    }
+    // MARK: - Gain map readback helpers
 
     /// Checks encoded bytes for ISO 21496-1 / Apple gain-map XMP markers (public ImageIO does
     /// not always return `kCGImageAuxiliaryDataInfoMetadata` on readback).

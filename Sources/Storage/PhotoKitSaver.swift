@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import Photos
@@ -639,19 +640,45 @@ actor PhotoKitSaver {
         }
         let image = try uprightEditImage(from: source)
         let properties: [CFString: Any] = [kCGImagePropertyOrientation: 1]
-        // Stage 13A: preserve an embedded ISO 21496-1 HDR gain map across the JPEG edit transcode
-        // (same upright dimensions; the gain map is attached as auxiliary data, SDR pixels untouched).
-        let gainMapAuxiliary = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+        // Stage 13A: preserve an embedded ISO 21496-1 / Apple HDR gain map across the JPEG edit
+        // transcode. Core Image's SDR+HDR writer regenerates the ISO 21496-1 gain map container
+        // while keeping the SDR base exact (ImageIO's direct ISOGainMap auxiliary path rejects
+        // valid dictionaries on iOS 26 Simulator).
+        let hasGainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
             source,
             0,
             kCGImageAuxiliaryDataTypeISOGainMap
-        )
+        ) != nil || CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source,
+            0,
+            kCGImageAuxiliaryDataTypeHDRGainMap
+        ) != nil
+        if hasGainMap, sourceOrientation == 1 {
+            let sdrCI = CIImage(cgImage: image).settingProperties([kCGImagePropertyOrientation as String: 1])
+            var hdrCI = CIImage(data: data, options: [.expandToHDR: true])
+            if hdrCI == nil, let gainMapCI = CIImage(data: data, options: [.auxiliaryHDRGainMap: true]) {
+                hdrCI = sdrCI.applyingGainMap(gainMapCI)
+            }
+            let colorSpace = image.colorSpace
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+                ?? CGColorSpaceCreateDeviceRGB()
+            if let hdrCI, let jpeg = writeCoreImageRepresentation(
+                sdrCI: sdrCI,
+                hdrCI: hdrCI,
+                typeIdentifier: UTType.jpeg.identifier as CFString,
+                colorSpace: colorSpace,
+                format: .RGBA8,
+                quality: 0.95
+            ), encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier {
+                return jpeg
+            }
+        }
         guard let jpeg = encode(
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
             quality: 0.95,
-            auxiliaryGainMap: gainMapAuxiliary
+            gainMap: nil
         ),
               encodedUniformTypeIdentifier(for: jpeg) == UTType.jpeg.identifier else {
             throw PhotoKitSaveError.encodingFailed
@@ -1166,14 +1193,13 @@ actor PhotoKitSaver {
         gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
-        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         if let deepImage = makeDeepSRGBImage(fromRGB: displayRGB, width: width, height: height),
            let heic = encode(
                deepImage,
                typeIdentifier: UTType.heic.identifier as CFString,
                properties: properties,
                quality: 0.95,
-               auxiliaryGainMap: auxiliaryGainMap
+               gainMap: gainMap
            ) {
             return heic
         }
@@ -1183,7 +1209,7 @@ actor PhotoKitSaver {
             typeIdentifier: UTType.heic.identifier as CFString,
             properties: properties,
             quality: 0.95,
-            auxiliaryGainMap: auxiliaryGainMap
+            gainMap: gainMap
         ) {
             return heic
         }
@@ -1192,7 +1218,7 @@ actor PhotoKitSaver {
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
             quality: 0.95,
-            auxiliaryGainMap: auxiliaryGainMap
+            gainMap: gainMap
         ) {
             return jpeg
         }
@@ -1207,13 +1233,12 @@ actor PhotoKitSaver {
         gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
-        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         if let heic = encode(
             image,
             typeIdentifier: UTType.heic.identifier as CFString,
             properties: properties,
             quality: 0.95,
-            auxiliaryGainMap: auxiliaryGainMap
+            gainMap: gainMap
         ) {
             return heic
         }
@@ -1222,7 +1247,7 @@ actor PhotoKitSaver {
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
             quality: 0.95,
-            auxiliaryGainMap: auxiliaryGainMap
+            gainMap: gainMap
         ) {
             return jpeg
         }
@@ -1239,13 +1264,12 @@ actor PhotoKitSaver {
         gainMap: HDRGainMapBitmap? = nil
     ) throws -> Data {
         let properties = try metadataProperties(metadata: metadata, filmTag: filmTag)
-        let auxiliaryGainMap = gainMap.flatMap { HDRGainMapExporter.auxiliaryDataInfo(for: $0) }
         guard let jpeg = encode(
             image,
             typeIdentifier: UTType.jpeg.identifier as CFString,
             properties: properties,
             quality: quality,
-            auxiliaryGainMap: auxiliaryGainMap
+            gainMap: gainMap
         ) else {
             throw PhotoKitSaveError.encodingFailed
         }
@@ -1472,8 +1496,17 @@ actor PhotoKitSaver {
         typeIdentifier: CFString,
         properties: [CFString: Any],
         quality: Double,
-        auxiliaryGainMap: CFDictionary? = nil
+        gainMap: HDRGainMapBitmap? = nil
     ) -> Data? {
+        if let gainMap, let data = encodeWithHDRGainMap(
+            image,
+            typeIdentifier: typeIdentifier,
+            properties: properties,
+            quality: quality,
+            gainMap: gainMap
+        ) {
+            return data
+        }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, typeIdentifier, 1, nil) else {
             return nil
@@ -1481,28 +1514,140 @@ actor PhotoKitSaver {
         var options = properties
         options[kCGImageDestinationLossyCompressionQuality] = quality
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        if let auxiliaryGainMap {
-            CGImageDestinationAddAuxiliaryDataInfo(
-                destination,
-                kCGImageAuxiliaryDataTypeISOGainMap,
-                auxiliaryGainMap
-            )
-        }
-        if CGImageDestinationFinalize(destination) {
-            return output as Data
-        }
-        // Robustness fallback: never fail an entire capture if an auxiliary gain map is rejected by
-        // the encoder — retry the exact same SDR base encode without auxiliary data.
-        guard auxiliaryGainMap != nil else { return nil }
-        let retryOutput = NSMutableData()
-        guard let retryDestination = CGImageDestinationCreateWithData(retryOutput, typeIdentifier, 1, nil) else {
+        guard CGImageDestinationFinalize(destination) else {
             return nil
         }
-        CGImageDestinationAddImage(retryDestination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(retryDestination) else {
+        return output as Data
+    }
+
+    /// Encodes an SDR base + ISO 21496-1 HDR gain map through Core Image's SDR+HDR writer.
+    ///
+    /// ImageIO's direct `kCGImageAuxiliaryDataTypeISOGainMap` auxiliary path rejects valid
+    /// dictionaries with `kCMPhotoError_InvalidParameter` (-16990) on the iOS 26 Simulator, while
+    /// Core Image's `.hdrImage` path writes the same ISO 21496-1 gain map container and keeps the
+    /// SDR base pixels bit-identical to a plain ImageIO encode.
+    private static func encodeWithHDRGainMap(
+        _ image: CGImage,
+        typeIdentifier: CFString,
+        properties: [CFString: Any],
+        quality: Double,
+        gainMap: HDRGainMapBitmap
+    ) -> Data? {
+        guard image.width > 0, image.height > 0 else { return nil }
+        var ciProperties: [String: Any] = [:]
+        for (key, value) in properties {
+            ciProperties[key as String] = value
+        }
+        let sdrCI = CIImage(cgImage: image).settingProperties(ciProperties)
+        guard let hdrCI = makeHDRGainMapCIImage(sdrCI: sdrCI, gainMap: gainMap) else { return nil }
+        let colorSpace = image.colorSpace
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+        let format: CIFormat
+        if image.bitsPerComponent > 8 {
+            format = image.bitmapInfo.contains(.floatComponents) ? .RGBAh : .RGBA16
+        } else {
+            format = .RGBA8
+        }
+        return writeCoreImageRepresentation(
+            sdrCI: sdrCI,
+            hdrCI: hdrCI,
+            typeIdentifier: typeIdentifier,
+            colorSpace: colorSpace,
+            format: format,
+            quality: quality
+        )
+    }
+
+    /// Builds the HDR CIImage corresponding to the SDR base and the quarter-res encoded gain map:
+    /// `HDR = SDR_linear * 2^(headroomStops * gainByte/255)` with `contentHeadroom = 2^stops`.
+    private static func makeHDRGainMapCIImage(
+        sdrCI: CIImage,
+        gainMap: HDRGainMapBitmap
+    ) -> CIImage? {
+        guard gainMap.width > 0, gainMap.height > 0,
+              gainMap.pixels.count >= gainMap.bytesPerRow * gainMap.height,
+              let extendedLinear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
             return nil
         }
-        return retryOutput as Data
+        let mapSize = CGSize(width: gainMap.width, height: gainMap.height)
+        let baseExtent = sdrCI.extent
+        guard baseExtent.width > 0, baseExtent.height > 0 else { return nil }
+        let gainMapCI = CIImage(
+            bitmapData: gainMap.pixels,
+            bytesPerRow: gainMap.bytesPerRow,
+            size: mapSize,
+            format: .L8,
+            colorSpace: nil
+        )
+        let scale = CGAffineTransform(
+            scaleX: baseExtent.width / mapSize.width,
+            y: baseExtent.height / mapSize.height
+        )
+        let scaledGain = gainMapCI.transformed(by: scale).samplingLinear()
+        let stops = ProOpticsSettings.sanitizedHeadroom(gainMap.headroomStops)
+        let maxGain = Float(pow(2.0, stops))
+        var gradient = [Float](repeating: 1, count: 256 * 4)
+        for index in 0..<256 {
+            let encoded = Float(index) / 255.0
+            let factor = Float(pow(Double(maxGain), Double(encoded)))
+            let offset = index * 4
+            gradient[offset] = factor
+            gradient[offset + 1] = factor
+            gradient[offset + 2] = factor
+            gradient[offset + 3] = 1
+        }
+        let gradientData = gradient.withUnsafeBufferPointer { Data(buffer: $0) }
+        let gradientCI = CIImage(
+            bitmapData: gradientData,
+            bytesPerRow: 256 * 16,
+            size: CGSize(width: 256, height: 1),
+            format: .RGBAf,
+            colorSpace: extendedLinear
+        )
+        guard let mapped = CIFilter(name: "CIColorMap", parameters: [
+            kCIInputImageKey: scaledGain,
+            "inputGradientImage": gradientCI
+        ])?.outputImage,
+              let hdr = CIFilter(name: "CIMultiplyCompositing", parameters: [
+                kCIInputImageKey: mapped,
+                kCIInputBackgroundImageKey: sdrCI
+              ])?.outputImage else {
+            return nil
+        }
+        let headroom = max(gainMap.maxLinearGain, maxGain, 1.0)
+        return hdr.cropped(to: baseExtent).settingContentHeadroom(headroom)
+    }
+
+    /// Writes an SDR + HDR CIImage pair as JPEG/HEIF with an ISO 21496-1 gain map.
+    private static func writeCoreImageRepresentation(
+        sdrCI: CIImage,
+        hdrCI: CIImage,
+        typeIdentifier: CFString,
+        colorSpace: CGColorSpace,
+        format: CIFormat,
+        quality: Double
+    ) -> Data? {
+        let isHEIC = (typeIdentifier as String) == (UTType.heic.identifier as String)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "cineglass-hdr-\(UUID().uuidString).\(isHEIC ? "heic" : "jpg")"
+        )
+        var options: [CIImageRepresentationOption: Any] = [.hdrImage: hdrCI]
+        options[CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)] = quality
+        let context = CIContext(options: nil)
+        do {
+            if isHEIC {
+                try context.writeHEIFRepresentation(of: sdrCI, to: url, format: format, colorSpace: colorSpace, options: options)
+            } else {
+                try context.writeJPEGRepresentation(of: sdrCI, to: url, colorSpace: colorSpace, options: options)
+            }
+            let data = try Data(contentsOf: url)
+            try? FileManager.default.removeItem(at: url)
+            return data
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
     }
 
     /// Clamps any display-encoded sample to a finite `[0, 1]` value: NaN → 0, +Inf → 1, −Inf → 0.
